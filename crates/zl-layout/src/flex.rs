@@ -29,7 +29,9 @@ impl<'a> Layouter<'a> {
     }
 
     /// 布局 flex 容器的子项。
-    pub(super) fn flex_children(&self, node: Option<NodeId>, style: &Style, width: f32, x: f32, y: f32, cb: ContainingBlock) -> Flow {
+    // 节点、容器样式、原点、包含块与显式主轴尺寸都是独立输入，合成结构体没有额外收益。
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn flex_children(&self, node: Option<NodeId>, style: &Style, width: f32, x: f32, y: f32, cb: ContainingBlock, main_axis: Option<f32>) -> Flow {
         let kids: Vec<NodeId> = node.map_or(&[][..], |n| self.dom.children(n))
             .iter().copied().filter(|&k| self.is_flex_item(k)).collect();
         if kids.is_empty() {
@@ -55,7 +57,9 @@ impl<'a> Layouter<'a> {
         }
 
         let row = style.flex_direction.is_row();
-        let main_inner = if row { width } else { cb.height.unwrap_or(0.0) };
+        // 列向的 main_axis 由容器自身样式解析；None 表示 indefinite 轴，不分配 grow/shrink。
+        let definite_main = row || main_axis.is_some();
+        let main_inner = if row { width } else { main_axis.unwrap_or(0.0) };
         let gap = style.gap.max(0.0);
         let measured: Vec<f32> = items.iter().map(|f| if row { f.rect.width + f.margin.sum_h() } else { f.rect.height + f.margin.sum_v() }).collect();
         // flex-basis 是内容盒尺寸；外边距与内边距/边框都要计入外层主轴尺寸。
@@ -70,7 +74,9 @@ impl<'a> Layouter<'a> {
         let mut bases: Vec<f32> = (0..items.len()).map(|i| match styles[i].flex_basis {
             Length::Auto => measured[i],
             Length::Px(v) => v + outer_extra[i],
-            Length::Percent(p) => main_inner * p / 100.0 + outer_extra[i],
+            Length::Percent(p) if definite_main => main_inner * p / 100.0 + outer_extra[i],
+            // indefinite 轴上百分比 flex-basis 退回测量值
+            Length::Percent(_) => measured[i],
         }).collect();
 
         let can_wrap = !matches!(style.flex_wrap, FlexWrap::Nowrap);
@@ -79,7 +85,7 @@ impl<'a> Layouter<'a> {
         let initial_bases = bases.clone();
         for (i, base) in initial_bases.iter().enumerate() {
             let addition = *base + if current.items.is_empty() { 0.0 } else { gap };
-            if can_wrap && !current.items.is_empty() && current.main + addition > main_inner + 0.01 {
+            if definite_main && can_wrap && !current.items.is_empty() && current.main + addition > main_inner + 0.01 {
                 lines.push(std::mem::take(&mut current));
             }
             current.main += addition;
@@ -102,13 +108,13 @@ impl<'a> Layouter<'a> {
         let mut cross_cursor = 0.0f32;
         let mut out = Vec::with_capacity(items.len());
         for line in &mut lines {
-            let free = main_inner - line.main;
+            let free = if definite_main { main_inner - line.main } else { 0.0 };
             let total_grow: f32 = line.items.iter().map(|&i| styles[i].flex_grow.max(0.0)).sum();
-            if free > 0.0 && total_grow > 0.0 {
+            if definite_main && free > 0.0 && total_grow > 0.0 {
                 for &i in &line.items {
                     bases[i] += free * styles[i].flex_grow.max(0.0) / total_grow;
                 }
-            } else if free < 0.0 {
+            } else if definite_main && free < 0.0 {
                 let total_shrink: f32 = line.items.iter().map(|&i| styles[i].flex_shrink.max(0.0)).sum();
                 if total_shrink > 0.0 {
                     for &i in &line.items {
@@ -122,7 +128,8 @@ impl<'a> Layouter<'a> {
                 line.cross = line.cross.max(cross);
             }
             let used: f32 = line.items.iter().map(|&i| bases[i]).sum::<f32>() + gap * (line.items.len().saturating_sub(1)) as f32;
-            let (before, between) = justify_offsets(style.justify_content, main_inner - used, line.items.len());
+            let justify_free = if definite_main { main_inner - used } else { 0.0 };
+            let (before, between) = justify_offsets(style.justify_content, justify_free, line.items.len());
             let mut main_cursor = before;
             for (pos, &i) in line.items.iter().enumerate() {
                 if pos > 0 {

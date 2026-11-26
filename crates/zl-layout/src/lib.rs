@@ -480,8 +480,12 @@ impl<'a> Layouter<'a> {
                     translate(f, 0.0, shift);
                     shift_flow(f, 0.0, shift);
                 }
-                // 首子的上外边距已经合并到父盒之外，不能再计入父的内容高度（S1）。
-                auto_h += shift - first_top;
+                // 不变量：父内容高 = 子片段平移后的流底部 − 父盒最终 top，再扣掉可合并的底外边距。
+                // flow.height 以父内容顶 y 为基准，且可折叠时 y = y_outer + margin.top；
+                // 父盒最终 top = y_outer + used_top；shift = used_top − margin.top − first_top。
+                // 故 (y + flow.height + shift) − (y_outer + used_top) = flow.height − first_top，
+                // shift 抵消掉了：多层合并时不能再扣一次（Round 2 B）。
+                auto_h -= first_top;
             }
         }
         if can_collapse_bottom {
@@ -544,13 +548,27 @@ impl<'a> Layouter<'a> {
     // 容器尺寸、原点、包含块与继承的浮动都是一次布局的独立输入，合成结构体没有额外收益。
     #[allow(clippy::too_many_arguments)]
     fn children(&self, node: Option<NodeId>, style: &Style, width: f32, x: f32, y: f32, cb: ContainingBlock, inherited_floats: &[float::FloatBox]) -> Flow {
-        let item_cb = ContainingBlock { width, height: cb.height };
+        // 列向 flex 的主轴必须是容器自身解析出的高度，不能借父级包含块高度（Round 2 A）。
+        // row 方向保持原行为；column 的 auto 高度视为 indefinite，不分配 grow/shrink。
+        let flex_axis = if style.flex_direction.is_row() {
+            Some(width)
+        } else {
+            match style.height {
+                Length::Px(v) => Some(v),
+                Length::Percent(p) => cb.height.map(|h| h * p / 100.0),
+                Length::Auto => None,
+            }
+        };
+        let item_cb = ContainingBlock {
+            width,
+            height: if style.flex_direction.is_row() { cb.height } else { flex_axis.or(cb.height) },
+        };
         let kids: &[NodeId] = node.map_or(&[], |n| self.dom.children(n));
         let in_flow: Vec<NodeId> = kids.iter().copied().filter(|&k| !self.is_out_of_flow(k)).collect();
         let out_of_flow: Vec<NodeId> = kids.iter().copied().filter(|&k| self.is_out_of_flow(k)).collect();
 
         if self.is_flex_container(style) {
-            let mut flow = self.flex_children(node, style, width, x, y, item_cb);
+            let mut flow = self.flex_children(node, style, width, x, y, item_cb, flex_axis);
             flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, style));
             return flow;
         }
