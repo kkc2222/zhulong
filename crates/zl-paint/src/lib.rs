@@ -243,39 +243,54 @@ pub fn paint_tree(tree: &LayoutTree, text: &dyn TextEngine, canvas: &mut Canvas,
     paint_fragment(&tree.root, text, canvas, -scroll.0, -scroll.1, None);
 }
 
-/// 按 z-index（定位元素）再按树序绘制子片段。
+/// 绘制 / 命中共用的层级键：数值越小越先画，命中时按相反的次序取。
+///
+/// 普通流块在第 0 层；`position != static` 且 z-index:auto/0 的定位盒在第 1 层；
+/// 显式 z-index 按数值顺延。这样定位盒盖住普通流块与 z-index 排序共用同一把尺子（S10）。
+pub fn paint_z(frag: &Fragment) -> i32 {
+    if matches!(frag.style.position, zl_css::Position::Static) {
+        0
+    } else if frag.style.z_index == 0 {
+        1
+    } else if frag.style.z_index > 0 {
+        frag.style.z_index.saturating_add(1)
+    } else {
+        frag.style.z_index
+    }
+}
+
+/// 按层级键升序、同层按树序绘制子片段。
 fn paint_children(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, clip: Option<Rect>) {
     let mut indices: Vec<usize> = (0..frag.children.len()).collect();
-    indices.sort_by_key(|&i| {
-        let child = &frag.children[i];
-        let z = if matches!(child.style.position, zl_css::Position::Static) { 0 } else { child.style.z_index };
-        (z, i as i64)
-    });
+    indices.sort_by_key(|&i| (paint_z(&frag.children[i]), i as i64));
     for i in indices {
         paint_fragment(&frag.children[i], text, canvas, dx, dy, clip);
     }
 }
 
+/// `inherited_clip` 始终是文档坐标里的裁剪盒；每一层按自己的 dx/dy 换算到视口坐标。
+/// `position: fixed` 的子树把 dx/dy 归零，因此滚动不会让它漂移（S5）。
 fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, inherited_clip: Option<Rect>) {
     if frag.style.display == zl_css::Display::None || frag.style.visibility == zl_css::Visibility::Hidden {
         return;
     }
-    let rect = frag.rect.translate(dx, dy);
-    let child_clip = match (inherited_clip, frag.clip) {
-        (Some(a), Some(b)) => Some(intersect_rect(a, b.translate(dx, dy))),
+    let (ddx, ddy) = if frag.style.position == zl_css::Position::Fixed { (0.0, 0.0) } else { (dx, dy) };
+    let rect = frag.rect.translate(ddx, ddy);
+    let clip_doc = match (inherited_clip, frag.clip) {
+        (Some(a), Some(b)) => Some(intersect_rect(a, b)),
         (Some(a), None) => Some(a),
-        (None, Some(b)) => Some(b.translate(dx, dy)),
+        (None, Some(b)) => Some(b),
         (None, None) => None,
     };
     // 自己的背景与边框只受祖先裁剪；自己的 clip 只约束子内容
-    let clip = inherited_clip;
-    if let Some(c) = clip {
+    let own_clip = inherited_clip.map(|c| c.translate(ddx, ddy));
+    if let Some(c) = own_clip {
         if rect.x >= c.right() || rect.y >= c.bottom() || rect.right() <= c.x || rect.bottom() <= c.y {
             return;
         }
     }
     if frag.kind == FragmentKind::Text {
-        let limited = intersect_rect(rect, clip.unwrap_or(rect));
+        let limited = intersect_rect(rect, clip_doc.map(|c| c.translate(ddx, ddy)).unwrap_or(rect));
         if limited.width <= 0.0 || limited.height <= 0.0 {
             return;
         }
@@ -284,28 +299,28 @@ fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, d
             canvas,
             &frag.text,
             limited.x,
-            frag.baseline + dy,
+            frag.baseline + ddy,
             frag.style.font_size,
             frag.style.color,
             zl_text::TextStyle { weight: frag.style.font_weight },
         );
         return;
     }
-    let paint_rect = intersect_rect(rect, clip.unwrap_or(rect));
+    let paint_rect = intersect_rect(rect, own_clip.unwrap_or(rect));
     if paint_rect.width > 0.0 && paint_rect.height > 0.0 {
         if !frag.style.background.is_transparent() {
             canvas.fill_rect(paint_rect.x, paint_rect.y, paint_rect.width, paint_rect.height, frag.style.background);
         }
         draw_border(canvas, paint_rect, frag.border, frag.style.border_style, frag.style.border_color);
     }
-    paint_children(frag, text, canvas, dx, dy, child_clip);
+    paint_children(frag, text, canvas, ddx, ddy, clip_doc);
     // 滚动条占位画在内容之上（B07）
     if let Some(c) = frag.clip {
-        let clip = c.translate(dx, dy);
+        let clip = c.translate(ddx, ddy);
         if matches!(frag.style.overflow, zl_css::Overflow::Scroll | zl_css::Overflow::Auto) {
             let mut content = Rect::ZERO;
             for child in &frag.children {
-                content = content.union(child.rect.translate(dx, dy));
+                content = content.union(child.rect.translate(ddx, ddy));
             }
             if let Some(bar) = zl_layout::overflow::scrollbar(clip, content) {
                 canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, zl_geom::Color::rgb8(222, 222, 222));

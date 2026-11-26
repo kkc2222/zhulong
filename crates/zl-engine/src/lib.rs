@@ -15,7 +15,7 @@ use zl_dom::{Dom, NodeId};
 use zl_geom::{Color, Rect};
 use zl_html::{element_text, parse};
 use zl_layout::{Fragment, FragmentKind, LayoutTree, layout_viewport};
-use zl_paint::{Canvas, paint_tree};
+use zl_paint::{Canvas, paint_tree, paint_z};
 use zl_text::TextEngine;
 
 /// 视口尺寸（CSS 像素）。
@@ -150,8 +150,9 @@ impl Page {
     /// 命中测试：视口坐标 `(x, y)` 处最上层的元素。`scroll` 是当前滚动位置。
     pub fn hit_test(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<Hit> {
         let (dx, dy) = self.clamp_scroll(scroll);
-        // 根片段代表文档本身，不参与命中
-        hit(&self.layout.root.children, x + dx, y + dy, None)
+        // 根片段代表文档本身，不参与命中。dx/dy 是视口相对文档的偏移，
+        // 每一层按自己的坐标空间换算；fixed 子树会把它归零（S5）。
+        hit(&self.layout.root.children, x, y, -dx, -dy, None)
     }
 
     /// 视口坐标处链接的 `href`。
@@ -180,6 +181,7 @@ fn empty_layout(viewport: Viewport) -> LayoutTree {
             text: String::new(),
             baseline: 0.0,
             clip: None,
+            flow_rect: rect,
         },
         content_width: viewport.width,
         content_height: 0.0,
@@ -195,34 +197,53 @@ fn author_stylesheets(dom: &Dom) -> Vec<Stylesheet> {
         .collect()
 }
 
-/// 深度优先、后画的在上：倒序遍历子片段，取最深的命中。
-/// 被祖先裁剪盒挡住的点直接跳过（B07）。
-fn hit(children: &[Fragment], x: f32, y: f32, clip: Option<Rect>) -> Option<Hit> {
+/// 命中顺序与 `zl_paint::paint_children` 严格相反：层级降序、同层树序倒序（S10）。
+/// `x/y` 是视口坐标，`dx/dy` 是本层「视口 = 文档 + 偏移」的偏移；fixed 子树归零（S5）。
+/// 裁剪盒用文档坐标比较，被祖先裁剪挡住的点直接跳过（B07）。
+fn hit(children: &[Fragment], x: f32, y: f32, dx: f32, dy: f32, clip: Option<Rect>) -> Option<Hit> {
+    let (doc_x, doc_y) = (x - dx, y - dy);
     if let Some(c) = clip {
-        if x < c.x || y < c.y || x >= c.right() || y >= c.bottom() {
+        if doc_x < c.x || doc_y < c.y || doc_x >= c.right() || doc_y >= c.bottom() {
             return None;
         }
     }
-    for frag in children.iter().rev() {
+    let mut indices: Vec<usize> = (0..children.len()).collect();
+    indices.sort_by_key(|&i| std::cmp::Reverse((paint_z(&children[i]), i as i64)));
+    for i in indices {
+        let frag = &children[i];
         if frag.style.visibility == zl_css::Visibility::Hidden {
             continue;
         }
-        let nested_clip = frag.clip.or(clip);
+        let (ddx, ddy) = if frag.style.position == zl_css::Position::Fixed { (0.0, 0.0) } else { (dx, dy) };
+        let (fx, fy) = (x - ddx, y - ddy);
+        let nested_clip = match (clip, frag.clip) {
+            (Some(a), Some(b)) => Some(intersect_rect(a, b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
         if let Some(c) = nested_clip {
-            if x < c.x || y < c.y || x >= c.right() || y >= c.bottom() {
+            if fx < c.x || fy < c.y || fx >= c.right() || fy >= c.bottom() {
                 continue;
             }
         }
-        if let Some(h) = hit(&frag.children, x, y, nested_clip) {
+        if let Some(h) = hit(&frag.children, x, y, ddx, ddy, nested_clip) {
             return Some(h);
         }
         let Some(node) = frag.node else { continue };
         let r = frag.rect;
-        if r.width > 0.0 && r.height > 0.0 && x >= r.x && x < r.right() && y >= r.y && y < r.bottom() {
+        if r.width > 0.0 && r.height > 0.0 && fx >= r.x && fx < r.right() && fy >= r.y && fy < r.bottom() {
             return Some(Hit { node, rect: r });
         }
     }
     None
+}
+
+/// 两个文档坐标矩形的交集。
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    Rect::new(x, y, (a.right().min(b.right()) - x).max(0.0), (a.bottom().min(b.bottom()) - y).max(0.0))
 }
 
 #[cfg(test)]

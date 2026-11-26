@@ -58,16 +58,24 @@ impl<'a> Layouter<'a> {
         let main_inner = if row { width } else { cb.height.unwrap_or(0.0) };
         let gap = style.gap.max(0.0);
         let measured: Vec<f32> = items.iter().map(|f| if row { f.rect.width + f.margin.sum_h() } else { f.rect.height + f.margin.sum_v() }).collect();
+        // flex-basis 是内容盒尺寸；外边距与内边距/边框都要计入外层主轴尺寸。
+        let outer_extra: Vec<f32> = items.iter().map(|f| {
+            if row {
+                f.margin.sum_h() + f.padding.sum_h() + f.border.sum_h()
+            } else {
+                f.margin.sum_v() + f.padding.sum_v() + f.border.sum_v()
+            }
+        }).collect();
+        // bases 是外层主轴尺寸：grow / shrink 改的就是它，而不是只改游标（S3）。
         let mut bases: Vec<f32> = (0..items.len()).map(|i| match styles[i].flex_basis {
             Length::Auto => measured[i],
-            Length::Px(v) => v,
-            Length::Percent(p) => main_inner * p / 100.0,
+            Length::Px(v) => v + outer_extra[i],
+            Length::Percent(p) => main_inner * p / 100.0 + outer_extra[i],
         }).collect();
 
         let can_wrap = !matches!(style.flex_wrap, FlexWrap::Nowrap);
         let mut lines: Vec<Line> = Vec::new();
         let mut current = Line { items: Vec::new(), main: 0.0, cross: 0.0 };
-        // 先按 flex-basis 分组，grow/shrink 在分完组之后再改写 bases
         let initial_bases = bases.clone();
         for (i, base) in initial_bases.iter().enumerate() {
             let addition = *base + if current.items.is_empty() { 0.0 } else { gap };
@@ -79,33 +87,41 @@ impl<'a> Layouter<'a> {
         }
         lines.push(current);
 
+        // 行方向的交叉轴取容器解析后的内容高度，列方向取容器内容宽度（S4）。
+        // auto 高度时退回本行最高 item，保证容器仍由内容撑开。
+        let align_cross = if row {
+            match style.height {
+                Length::Px(v) => v,
+                Length::Percent(p) => cb.height.map_or(0.0, |h| h * p / 100.0),
+                Length::Auto => 0.0,
+            }
+        } else {
+            width
+        };
+
         let mut cross_cursor = 0.0f32;
         let mut out = Vec::with_capacity(items.len());
         for line in &mut lines {
-            if line.items.len() > 1 {
-                let free = main_inner - line.main;
-                let total_grow: f32 = line.items.iter().map(|&i| styles[i].flex_grow).sum();
-                if free > 0.0 && total_grow > 0.0 {
+            let free = main_inner - line.main;
+            let total_grow: f32 = line.items.iter().map(|&i| styles[i].flex_grow.max(0.0)).sum();
+            if free > 0.0 && total_grow > 0.0 {
+                for &i in &line.items {
+                    bases[i] += free * styles[i].flex_grow.max(0.0) / total_grow;
+                }
+            } else if free < 0.0 {
+                let total_shrink: f32 = line.items.iter().map(|&i| styles[i].flex_shrink.max(0.0)).sum();
+                if total_shrink > 0.0 {
                     for &i in &line.items {
-                        bases[i] += free * styles[i].flex_grow / total_grow;
-                    }
-                } else if free < 0.0 {
-                    let total_shrink: f32 = line.items.iter().map(|&i| styles[i].flex_shrink).sum();
-                    if total_shrink > 0.0 {
-                        for &i in &line.items {
-                            bases[i] = (bases[i] + free * styles[i].flex_shrink / total_shrink).max(0.0);
-                        }
+                        bases[i] = (bases[i] + free * styles[i].flex_shrink.max(0.0) / total_shrink).max(0.0);
                     }
                 }
             }
-            // 交叉轴尺寸取本行最大的 item；对齐之后再定位
+            // line.cross 只用于推进 cross_cursor；对齐用 align_cross。
             for &i in &line.items {
                 let cross = if row { items[i].rect.height + items[i].margin.sum_v() } else { items[i].rect.width + items[i].margin.sum_h() };
                 line.cross = line.cross.max(cross);
             }
-            let used: f32 = line.items.iter().map(|&i| bases[i]).sum::<f32>() + gap * (line.items.len() - 1) as f32;
-            // 列方向的交叉轴是容器宽度，行方向的交叉轴是本行内容高度
-            let align_cross = if row { line.cross } else { width };
+            let used: f32 = line.items.iter().map(|&i| bases[i]).sum::<f32>() + gap * (line.items.len().saturating_sub(1)) as f32;
             let (before, between) = justify_offsets(style.justify_content, main_inner - used, line.items.len());
             let mut main_cursor = before;
             for (pos, &i) in line.items.iter().enumerate() {
@@ -114,18 +130,19 @@ impl<'a> Layouter<'a> {
                 }
                 let mut f = items[i].clone();
                 let m = f.margin;
-                let extra_main = (bases[i] - measured[i]).max(0.0);
-                let main_size = if row { f.rect.width + extra_main } else { f.rect.height + extra_main };
+                let main_margin = if row { m.sum_h() } else { m.sum_v() };
+                let main_size = (bases[i] - main_margin).max(0.0);
                 let cross_margin = if row { m.sum_v() } else { m.sum_h() };
-                let cross_available = (align_cross - cross_margin).max(0.0);
+                let line_cross = if align_cross > 0.0 { align_cross } else { line.cross };
+                let cross_available = (line_cross - cross_margin).max(0.0);
                 let mut cross_size = if row { f.rect.height } else { f.rect.width };
+                if style.align_items == AlignItems::Stretch {
+                    cross_size = cross_available;
+                }
                 let cross_offset = match style.align_items {
-                    AlignItems::Stretch => {
-                        cross_size = cross_available;
-                        0.0
-                    }
+                    AlignItems::Stretch => 0.0,
                     AlignItems::Center => (cross_available - cross_size) / 2.0,
-                    AlignItems::End => cross_available - cross_size,
+                    AlignItems::End => (cross_available - cross_size).max(0.0),
                     AlignItems::Start | AlignItems::Baseline => 0.0,
                 };
                 let old_rect = f.rect;
@@ -139,12 +156,16 @@ impl<'a> Layouter<'a> {
                 } else {
                     f.rect = Rect::new(new_x, new_y, cross_size, main_size);
                 }
-                // 子片段仍带着测量时的坐标，必须跟着 item 一起平移
+                // 子片段仍带着测量时的坐标，必须跟着 item 一起平移，流位置同步更新。
                 let (dx, dy) = (new_x - old_rect.x, new_y - old_rect.y);
                 for child in &mut f.children {
                     super::translate(child, dx, dy);
                 }
                 f.baseline += dy;
+                if let Some(clip) = f.clip {
+                    f.clip = Some(clip.translate(dx, dy));
+                }
+                super::shift_flow(&mut f, dx, dy);
                 main_cursor += bases[i] + gap;
                 out.push(f);
             }

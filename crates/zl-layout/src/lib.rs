@@ -20,6 +20,8 @@ pub mod margin;
 pub mod overflow;
 pub mod positioned;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::fmt;
 
 use zl_css::{Display, Length, LineHeight, Position, Style, StyleTree, TextAlign, VerticalAlign, WhiteSpace};
@@ -65,6 +67,11 @@ pub struct Fragment {
     pub baseline: f32,
     /// 溢出裁剪盒（页面坐标）；`None` 表示不裁剪。
     pub clip: Option<Rect>,
+    /// 未施加相对定位视觉偏移的边框盒（页面坐标）。
+    ///
+    /// 相对定位只改变 `rect`；兄弟间距、父容器高度等流式计算一律读这个字段，
+    /// 避免视觉偏移污染正常流（S2）。
+    pub flow_rect: Rect,
 }
 
 impl Fragment {
@@ -96,11 +103,31 @@ pub(crate) struct Flow {
     last_bottom: f32,
 }
 
+/// 只改变视觉位置（相对定位）：同时搬动裁剪盒，但不改流位置（S2 / S9）。
 fn translate(fragment: &mut Fragment, dx: f32, dy: f32) {
     fragment.rect = fragment.rect.translate(dx, dy);
     fragment.baseline += dy;
+    if let Some(clip) = fragment.clip {
+        fragment.clip = Some(clip.translate(dx, dy));
+    }
     for child in &mut fragment.children {
         translate(child, dx, dy);
+    }
+}
+
+/// 外边距合并、flex 排布等会改变盒子在流里的位置：同步流位置。
+fn shift_flow(fragment: &mut Fragment, dx: f32, dy: f32) {
+    fragment.flow_rect = fragment.flow_rect.translate(dx, dy);
+    for child in &mut fragment.children {
+        shift_flow(child, dx, dy);
+    }
+}
+
+/// 把视觉位置回写为流位置（脱流元素只关心最终几何）。
+fn sync_flow(fragment: &mut Fragment) {
+    fragment.flow_rect = fragment.rect;
+    for child in &mut fragment.children {
+        sync_flow(child);
     }
 }
 
@@ -327,6 +354,9 @@ struct Layouter<'a> {
     /// 视口尺寸：固定定位的初始包含块需要它。
     viewport_width: f32,
     viewport_height: f32,
+    /// 已定位祖先的内边距盒（页面坐标），供绝对定位查找包含块（S6）。
+    /// 布局本身是纯函数，这个表只在单次布局内部可写。
+    positioned_boxes: RefCell<HashMap<NodeId, Rect>>,
 }
 
 impl<'a> Layouter<'a> {
@@ -375,19 +405,6 @@ impl<'a> Layouter<'a> {
         self.styles.get(node).is_some_and(|s| matches!(s.position, Position::Absolute | Position::Fixed))
     }
 
-    /// 在已经布局好的子树里按节点查找片段。
-    fn find_fragment(fragments: &[Fragment], node: NodeId) -> Option<&Fragment> {
-        for f in fragments {
-            if f.node == Some(node) {
-                return Some(f);
-            }
-            if let Some(found) = Self::find_fragment(&f.children, node) {
-                return Some(found);
-            }
-        }
-        None
-    }
-
     /// 布局一个块级盒子。`(x, y)` 是其外边距盒的左上角。
     fn block(&self, x: f32, y: f32, node: Option<NodeId>, style: &Style, cb: ContainingBlock, inherited_floats: &[float::FloatBox]) -> Fragment {
         let mut margin = style.margin.map(|m| self.resolve(m, cb.width));
@@ -421,6 +438,24 @@ impl<'a> Layouter<'a> {
         let inner_x = left + border.left + padding.left;
         let content_top = y + margin.top + border.top + padding.top;
 
+        // 先登记已定位祖先的内边距盒：子节点布局时就能找到它（S6）。
+        // 高度未知时退化为包含块高度，等盒高确定后再用真实值覆盖。
+        if let Some(n) = node {
+            if style.position != Position::Static {
+                let provisional = Rect::new(
+                    left + border.left,
+                    y + margin.top + border.top,
+                    (box_w - border.sum_h()).max(0.0),
+                    match style.height {
+                        Length::Px(v) => v,
+                        Length::Percent(p) => cb.height.map_or(self.viewport_height, |h| h * p / 100.0),
+                        Length::Auto => cb.height.unwrap_or(self.viewport_height),
+                    },
+                );
+                self.positioned_boxes.borrow_mut().insert(n, provisional);
+            }
+        }
+
         let flow = self.children(node, style, content_w, inner_x, content_top, cb, inherited_floats);
         let mut children = flow.fragments;
         let mut auto_h = flow.height;
@@ -443,8 +478,10 @@ impl<'a> Layouter<'a> {
                 let shift = used_top - margin.top - first_top;
                 for f in &mut children {
                     translate(f, 0.0, shift);
+                    shift_flow(f, 0.0, shift);
                 }
-                auto_h += shift;
+                // 首子的上外边距已经合并到父盒之外，不能再计入父的内容高度（S1）。
+                auto_h += shift - first_top;
             }
         }
         if can_collapse_bottom {
@@ -481,10 +518,24 @@ impl<'a> Layouter<'a> {
             text: String::new(),
             baseline,
             clip,
+            flow_rect: rect,
         };
         if style.position == Position::Relative {
             let (dx, dy) = positioned::relative_offset(style, cb.width, cb.height.unwrap_or(self.viewport_height));
+            // 视觉偏移不写回 flow_rect：兄弟与父高度仍按未平移的流位置计算。
             translate(&mut frag, dx, dy);
+        }
+        if let Some(n) = node {
+            if style.position != Position::Static {
+                let r = frag.rect;
+                let padding_box = Rect::new(
+                    r.x + border.left,
+                    r.y + border.top,
+                    (r.width - border.sum_h()).max(0.0),
+                    (r.height - border.sum_v()).max(0.0),
+                );
+                self.positioned_boxes.borrow_mut().insert(n, padding_box);
+            }
         }
         frag
     }
@@ -500,7 +551,7 @@ impl<'a> Layouter<'a> {
 
         if self.is_flex_container(style) {
             let mut flow = self.flex_children(node, style, width, x, y, item_cb);
-            flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, &flow.fragments, node, style));
+            flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, style));
             return flow;
         }
 
@@ -516,7 +567,7 @@ impl<'a> Layouter<'a> {
             all.extend(fragments);
             let height = height.max(if float_bottom.is_finite() { float_bottom - y } else { 0.0 });
             let mut flow = Flow { fragments: all, height: height.max(0.0), first_top: None, last_bottom: 0.0 };
-            flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, &flow.fragments, node, style));
+            flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, style));
             return flow;
         }
 
@@ -566,6 +617,7 @@ impl<'a> Layouter<'a> {
                 text: String::new(),
                 baseline,
                 clip: None,
+                flow_rect: Rect::new(x, top, width, height),
             });
             *cursor += height;
         };
@@ -584,6 +636,7 @@ impl<'a> Layouter<'a> {
                 };
                 let (dx, dy) = (fx - frag.rect.x, cursor - frag.rect.y);
                 translate(&mut frag, dx, dy);
+                shift_flow(&mut frag, dx, dy);
                 float_bottom = float_bottom.max(frag.rect.bottom() + frag.margin.bottom);
                 floats.push(float::FloatBox::new(item_style.float, frag.rect, frag.margin));
                 out.push(frag);
@@ -596,16 +649,17 @@ impl<'a> Layouter<'a> {
                 // 兄弟外边距合并：把后一个盒子提到「前一个底边 + 合并值」的位置
                 if let Some(prev) = out.last().filter(|p| p.kind == FragmentKind::Block && p.node.is_some() && p.style.float == zl_css::Float::None) {
                     let merged = margin::collapse(prev.margin.bottom, frag.margin.top);
-                    let target_top = prev.rect.bottom() + merged;
-                    let shift = target_top - frag.rect.y;
+                    let target_top = prev.flow_rect.bottom() + merged;
+                    let shift = target_top - frag.flow_rect.y;
                     if shift.abs() > 0.0 {
                         translate(&mut frag, 0.0, shift);
+                        shift_flow(&mut frag, 0.0, shift);
                     }
                 }
                 if first_top.is_none() && out.iter().all(|f| f.kind == FragmentKind::AnonymousBlock) {
                     first_top = Some(frag.margin.top);
                 }
-                cursor = frag.rect.bottom() + frag.margin.bottom;
+                cursor = frag.flow_rect.bottom() + frag.margin.bottom;
                 last_bottom = frag.margin.bottom;
                 out.push(frag);
             } else if let Some(item) = self.inline_item(k) {
@@ -616,7 +670,7 @@ impl<'a> Layouter<'a> {
 
         let height = (cursor - y).max(if float_bottom.is_finite() { float_bottom - y } else { 0.0 });
         let mut flow = Flow { fragments: out, height: height.max(0.0), first_top, last_bottom };
-        flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, &flow.fragments, node, style));
+        flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, style));
         flow
     }
 
@@ -629,13 +683,16 @@ impl<'a> Layouter<'a> {
             match item {
                 Item::Atomic { node, style } if style.float != zl_css::Float::None => {
                     let mut frag = self.atomic(*node, style, width, &[]);
+                    // 每放一个浮动就立刻登记，后续浮动按当前左右内缩继续排（S7）
+                    let (left_inset, right_inset) = float::insets(&floats, x, width, y, frag.rect.height.max(1.0));
                     let fx = if style.float == zl_css::Float::Left {
-                        x
+                        x + left_inset
                     } else {
-                        x + width - frag.rect.width - frag.margin.sum_h()
+                        x + width - right_inset - frag.rect.width - frag.margin.sum_h()
                     };
                     let (dx, dy) = (fx - frag.rect.x, y - frag.rect.y);
                     translate(&mut frag, dx, dy);
+                    shift_flow(&mut frag, dx, dy);
                     floats.push(float::FloatBox::new(style.float, frag.rect, frag.margin));
                     fragments.push(frag);
                     rest.push(Item::FloatPlaceholder);
@@ -647,9 +704,9 @@ impl<'a> Layouter<'a> {
     }
 
     /// 摆放脱离正常流的绝对 / 固定定位子元素。
-    // 参数都是定位所需的独立输入（节点、原点、包含块、兄弟片段），合成结构体只会增加间接层。
+    // 参数都是定位所需的独立输入（节点、原点、包含块、父样式），合成结构体没有额外收益。
     #[allow(clippy::too_many_arguments)]
-    fn positioned_children(&self, nodes: &[NodeId], x: f32, y: f32, width: f32, cb: ContainingBlock, siblings: &[Fragment], parent: Option<NodeId>, parent_style: &Style) -> Vec<Fragment> {
+    fn positioned_children(&self, nodes: &[NodeId], x: f32, y: f32, width: f32, cb: ContainingBlock, parent_style: &Style) -> Vec<Fragment> {
         let mut out = Vec::new();
         for &k in nodes {
             let style = *self.style_of(k);
@@ -657,24 +714,16 @@ impl<'a> Layouter<'a> {
             let (cb_x, cb_y, cb_w, cb_h) = if style.position == Position::Fixed {
                 (0.0, 0.0, self.viewport_width, self.viewport_height)
             } else {
-                let mut found = None;
-                for ancestor in self.dom.ancestors(k) {
-                    if let Some(node) = parent {
-                        if ancestor == node {
-                            break;
-                        }
-                    }
-                    if self.styles.get(ancestor).is_some_and(|s| s.position != Position::Static) {
-                        found = Self::find_fragment(siblings, ancestor);
-                        break;
-                    }
-                }
+                // 沿祖先链从近到远查已定位祖先的内边距盒（S6）。
+                let boxes = self.positioned_boxes.borrow();
+                let found = self.dom.ancestors(k).find_map(|ancestor| boxes.get(&ancestor).copied());
+                drop(boxes);
                 match found {
-                    Some(f) => (f.rect.x + f.border.left, f.rect.y + f.border.top, (f.rect.width - f.border.sum_h()).max(0.0), (f.rect.height - f.border.sum_v()).max(0.0)),
+                    Some(r) => (r.x, r.y, r.width, r.height),
                     None => {
                         let pad = parent_style.padding.map(|p| self.resolve(p, cb.width).max(0.0));
                         let border = parent_style.border_width;
-                        // 父盒子的内边距盒：x/y 是父的内容区左上角
+                        // 没有已定位祖先时回退到父盒的内边距盒
                         (x - pad.left - border.left, y - pad.top - border.top, width + pad.sum_h() + border.sum_h(), cb.height.unwrap_or(self.viewport_height) + pad.sum_v() + border.sum_v())
                     }
                 }
@@ -683,6 +732,7 @@ impl<'a> Layouter<'a> {
             let (ox, oy) = positioned::absolute_origin(&style, (cb_x, cb_y, cb_w, cb_h), size, (x, y));
             let (dx, dy) = (ox - frag.rect.x + frag.margin.left, oy - frag.rect.y + frag.margin.top);
             translate(&mut frag, dx, dy);
+            sync_flow(&mut frag);
             // visibility:hidden 仍占位，只是不绘制
             out.push(frag);
         }
@@ -767,6 +817,42 @@ impl<'a> Layouter<'a> {
                             (no_break_before(first), no_break_after(last))
                         };
                         let kind = if is_space { AtomKind::Space } else { AtomKind::Word(piece) };
+                        if let AtomKind::Word(word) = &kind {
+                            // 行尾的左括号要跟下一个词走：把末尾的开启标点拆成独立原子（S8）。
+                            let mut cut = word.len();
+                            for (i, ch) in word.char_indices().rev() {
+                                if no_break_after(ch) {
+                                    cut = i;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if cut > 0 && cut < word.len() {
+                                let head = word[..cut].to_string();
+                                let tail = word[cut..].to_string();
+                                let head_width = self.text.advance(&head, style.font_size);
+                                let head_glue_after = head.chars().last().is_some_and(no_break_after);
+                                out.push(Atom {
+                                    kind: AtomKind::Word(head),
+                                    source: Some(*node),
+                                    style,
+                                    stack: stack.clone(),
+                                    width: head_width,
+                                    glue_before,
+                                    glue_after: head_glue_after,
+                                });
+                                out.push(Atom {
+                                    kind: AtomKind::Word(tail),
+                                    source: Some(*node),
+                                    style,
+                                    stack: stack.clone(),
+                                    width: width - head_width,
+                                    glue_before: false,
+                                    glue_after: true,
+                                });
+                                continue;
+                            }
+                        }
                         out.push(Atom { kind, source: Some(*node), style, stack: stack.clone(), width, glue_before, glue_after });
                     }
                 }
@@ -784,10 +870,25 @@ impl<'a> Layouter<'a> {
         }
     }
 
+    /// 让末尾的开启标点跟随后面的行内元素一起成组，避免它单独占一个文本片段（S8）。
+    fn normalize_glue(atoms: &mut [Atom]) {
+        for i in 0..atoms.len().saturating_sub(1) {
+            if !atoms[i].glue_after {
+                continue;
+            }
+            if atoms[i + 1].stack.len() > atoms[i].stack.len() {
+                atoms[i].stack = atoms[i + 1].stack.clone();
+                atoms[i].source = atoms[i + 1].source;
+                atoms[i].style = atoms[i + 1].style;
+            }
+        }
+    }
+
     /// 行内格式化上下文：断行并定位。返回 (片段, 总高度)。
     fn lines(&self, items: &[Item], width: f32, x: f32, y: f32, container: &Style, floats: &[float::FloatBox]) -> (Vec<Fragment>, f32) {
         let mut atoms = Vec::new();
         self.flatten(items, container, &mut Vec::new(), &mut atoms, width);
+        Self::normalize_glue(&mut atoms);
         if atoms.is_empty() {
             return (Vec::new(), 0.0);
         }
@@ -842,7 +943,7 @@ impl<'a> Layouter<'a> {
                     }
                 }
                 match break_pos {
-                    Some(pos) => {
+                    Some(pos) if pos > 0 => {
                         let tail = current.split_off(pos);
                         lines.push(std::mem::take(&mut current));
                         current = tail;
@@ -851,6 +952,10 @@ impl<'a> Layouter<'a> {
                         line_ready = false;
                         pending_space = None;
                     }
+                    Some(0) => {
+                        // 整行只有一个开启标点：让它悬挂到下一词，绝不推空行（S8）
+                    }
+                    Some(_) => unreachable!("break_pos 只在非空行里产生"),
                     None if atoms[i].glue_before => {
                         // 让标点悬挂在当前行末，下一词再断行
                     }
@@ -876,7 +981,8 @@ impl<'a> Layouter<'a> {
                     let mut split = 0;
                     for (idx, ch) in word.char_indices() {
                         let advance = self.text.advance(&ch.to_string(), font_size);
-                        if idx > 0 && used + advance > line_limit + 0.01 {
+                        // 禁则标点不能成为下一行的首字符：宁可让它悬挂在本行末。
+                        if idx > 0 && used + advance > line_limit + 0.01 && !no_break_before(ch) {
                             break;
                         }
                         used += advance;
@@ -983,6 +1089,7 @@ impl<'a> Layouter<'a> {
                         };
                         let dx = ax - frag.rect.x;
                         translate(&mut frag, dx, dy);
+                        shift_flow(&mut frag, dx, dy);
                         out.push(frag);
                         i += 1;
                     }
@@ -1018,6 +1125,7 @@ impl<'a> Layouter<'a> {
                             text,
                             baseline,
                             clip: None,
+                            flow_rect: Rect::new(start, baseline - b, (end - start).max(0.0), h),
                         });
                     }
                 }
@@ -1046,6 +1154,7 @@ impl<'a> Layouter<'a> {
                 text: String::new(),
                 baseline,
                 clip: None,
+                flow_rect: Rect::new(left, baseline - metrics.ascent, (right - left).max(0.0), metrics.ascent + metrics.descent),
             });
         }
         out
@@ -1061,7 +1170,14 @@ pub fn layout(dom: &Dom, styles: &StyleTree, viewport_width: f32, text: &dyn Tex
 
 /// 对样式化后的文档做布局，同时给出视口高度（固定定位与 vh 单位需要）。
 pub fn layout_viewport(dom: &Dom, styles: &StyleTree, viewport_width: f32, viewport_height: f32, text: &dyn TextEngine) -> LayoutTree {
-    let layouter = Layouter { dom, styles, text, viewport_width, viewport_height };
+    let layouter = Layouter {
+        dom,
+        styles,
+        text,
+        viewport_width,
+        viewport_height,
+        positioned_boxes: RefCell::new(HashMap::new()),
+    };
     // 文档根没有自身的样式：用初始值作为包含块
     let root_style = Style { display: Display::Block, ..Style::INITIAL };
     let document = dom.document();
@@ -1082,6 +1198,7 @@ pub fn layout_viewport(dom: &Dom, styles: &StyleTree, viewport_width: f32, viewp
             text: String::new(),
             baseline,
             clip: None,
+            flow_rect: Rect::new(0.0, 0.0, viewport_width, height),
         },
         content_width: viewport_width,
         content_height: height,
@@ -1166,9 +1283,9 @@ mod tests {
         let tree = layout_html("<div>\n  <p>a</p>\n\n  <p>b</p>\n</div>", 800.0);
         let div = &tree.root.children[0];
         // 两个 p 各带 UA 的 16px 上下外边距：相邻外边距合并为 16，第二个 p 落到 y=16+16+16=48；
-        // 父 div 的首尾外边距与 p 合并，盒子高度从 80 降到 64；文档仍含最后一个 16px 外边距
+        // 父 div 的首尾外边距也参与合并，盒子高度从 80 降到 48；文档仍含最后一个 16px 外边距
         assert_eq!(div.children.len(), 2);
-        assert!(close(tree.content_height, 96.0), "{tree}");
+        assert!(close(tree.content_height, 80.0), "{tree}");
         assert!(close(div.children[1].rect.y, 48.0), "{div}");
     }
 
