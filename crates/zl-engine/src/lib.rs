@@ -14,7 +14,7 @@ use zl_css::{StyleTree, Stylesheet, compute_styles, parse_stylesheet};
 use zl_dom::{Dom, NodeId};
 use zl_geom::{Color, Rect};
 use zl_html::{element_text, parse};
-use zl_layout::{Fragment, FragmentKind, LayoutTree, layout};
+use zl_layout::{Fragment, FragmentKind, LayoutTree, layout_viewport};
 use zl_paint::{Canvas, paint_tree};
 use zl_text::TextEngine;
 
@@ -63,7 +63,7 @@ impl Page {
     /// 修改 DOM 之后调用：重新计算样式与布局。
     pub fn relayout(&mut self, text: &dyn TextEngine) {
         self.styles = compute_styles(&self.dom, &self.stylesheets, self.viewport.width, self.viewport.height);
-        self.layout = layout(&self.dom, &self.styles, self.viewport.width, text);
+        self.layout = layout_viewport(&self.dom, &self.styles, self.viewport.width, self.viewport.height, text);
     }
 
     /// 改变视口尺寸。宽度变化时级联依赖视口单位（vw）的样式会一起重算。
@@ -151,7 +151,7 @@ impl Page {
     pub fn hit_test(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<Hit> {
         let (dx, dy) = self.clamp_scroll(scroll);
         // 根片段代表文档本身，不参与命中
-        hit(&self.layout.root.children, x + dx, y + dy)
+        hit(&self.layout.root.children, x + dx, y + dy, None)
     }
 
     /// 视口坐标处链接的 `href`。
@@ -179,6 +179,7 @@ fn empty_layout(viewport: Viewport) -> LayoutTree {
             children: Vec::new(),
             text: String::new(),
             baseline: 0.0,
+            clip: None,
         },
         content_width: viewport.width,
         content_height: 0.0,
@@ -195,9 +196,24 @@ fn author_stylesheets(dom: &Dom) -> Vec<Stylesheet> {
 }
 
 /// 深度优先、后画的在上：倒序遍历子片段，取最深的命中。
-fn hit(children: &[Fragment], x: f32, y: f32) -> Option<Hit> {
+/// 被祖先裁剪盒挡住的点直接跳过（B07）。
+fn hit(children: &[Fragment], x: f32, y: f32, clip: Option<Rect>) -> Option<Hit> {
+    if let Some(c) = clip {
+        if x < c.x || y < c.y || x >= c.right() || y >= c.bottom() {
+            return None;
+        }
+    }
     for frag in children.iter().rev() {
-        if let Some(h) = hit(&frag.children, x, y) {
+        if frag.style.visibility == zl_css::Visibility::Hidden {
+            continue;
+        }
+        let nested_clip = frag.clip.or(clip);
+        if let Some(c) = nested_clip {
+            if x < c.x || y < c.y || x >= c.right() || y >= c.bottom() {
+                continue;
+            }
+        }
+        if let Some(h) = hit(&frag.children, x, y, nested_clip) {
             return Some(h);
         }
         let Some(node) = frag.node else { continue };

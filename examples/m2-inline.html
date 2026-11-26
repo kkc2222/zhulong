@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>M2 · 行内对齐与断行</title>
+<style>
+    html { background: #f7f3ea; }
+    body { margin: 0 auto; width: 700px; font-size: 16px; color: #222; }
+    h1 { font-size: 28px; margin: 16px 0; color: #1d3557; }
+    p { margin: 12px 0; line-height: 22px; }
+    .column { display: inline-block; width: 320px; vertical-align: top; background: white; border: 1px solid #d9d4c7; padding: 8px; }
+    .tall { display: inline-block; height: 40px; width: 60px; background: #e63946; vertical-align: top; }
+    .short { display: inline-block; height: 16px; width: 60px; background: #2a9d8f; vertical-align: top; }
+    button { vertical-align: middle; }
+</style>
+</head>
+<body>
+    <h1>M2 · 行内对齐与断行</h1>
+    <p>两个高度不同的行内块设置 vertical-align:top 后顶边对齐；下面的红块高 40px，绿块高 16px。</p>
+    <p><span class="tall"></span><span class="short"></span> 同一行里顶对齐。</p>
+    <div class="column">
+        <p><b>左列。</b>两列都使用 vertical-align:top，顶边不再一高一低。</p>
+    </div><div class="column">
+        <p><b>右列。</b>颜色写法：<span>rgb()</span>, <span>hsl()</span>。逗号留在上一行，不再另起一行。</p>
+    </div>
+    <p>按钮使用 UA 样式：<button>确定</button> <button>取消</button></p>
+    <p>断行只在可折叠空白与中日韩字之间发生：a,<b>b</b> 不会在逗号后分开；标点不会落到行首。</p>
+    <p><a href="index.html">返回首页</a></p>
+</body>
+</html>

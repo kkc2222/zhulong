@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>M2 · 外边距合并</title>
+<style>
+    html { background: #fbf8f1; }
+    body { margin: 0 auto; width: 700px; font-size: 16px; color: #222; }
+    h1 { font-size: 28px; margin: 16px 0; color: #1d3557; }
+    p { margin: 16px 0; line-height: 22px; }
+    .demo { background: #a8dadc; padding: 8px; margin: 0 0 16px; }
+    .a { height: 30px; margin-bottom: 24px; background: #e63946; }
+    .b { height: 30px; margin-top: 24px; background: #2a9d8f; }
+    .note { background: white; border: 1px dashed #1d3557; padding: 12px; }
+</style>
+</head>
+<body>
+    <h1>M2 · 外边距合并</h1>
+    <p>相邻块级盒子的垂直外边距不再相加：上下各 24px 合并为 24px；正边距取最大，负边距取最小。</p>
+    <div class="demo">
+        <div class="a">上：margin-bottom 24px</div>
+        <div class="b">下：margin-top 24px</div>
+    </div>
+    <div class="note">父容器首尾与子盒子的外边距也会合并（height:auto 且没有上下 padding/border 时）；行内块不参与合并。</div>
+    <p><a href="index.html">返回首页</a></p>
+</body>
+</html>

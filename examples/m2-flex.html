@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>M2 · 弹性布局</title>
+<style>
+    html { background: #eef2f7; }
+    body { margin: 0 auto; width: 700px; font-size: 16px; color: #222; }
+    h1 { font-size: 28px; margin: 16px 0; color: #1d3557; }
+    p { margin: 10px 0; line-height: 22px; }
+    .row { display: flex; gap: 8px; background: white; padding: 8px; margin-bottom: 12px; }
+    .row span { flex: 1 1 0; background: #a8dadc; text-align: center; padding: 8px 0; }
+    .between { display: flex; justify-content: space-between; background: white; padding: 8px; }
+    .between span { background: #ffd166; padding: 8px 12px; }
+    .wrap { display: flex; flex-wrap: wrap; gap: 8px; background: white; padding: 8px; margin-top: 12px; }
+    .wrap span { width: 180px; background: #2a9d8f; color: white; text-align: center; padding: 8px 0; }
+    .col { display: flex; flex-direction: column; align-items: center; gap: 4px; background: white; padding: 8px; }
+    .col span { width: 140px; background: #e63946; color: white; text-align: center; }
+</style>
+</head>
+<body>
+    <h1>M2 · 弹性布局</h1>
+    <p>三个项目各设置 <b>flex: 1</b>，在 700px 的容器里等分剩余空间；gap 负责项目之间的间隙。</p>
+    <div class="row"><span>等分一</span><span>等分二</span><span>等分三</span></div>
+    <p>justify-content: space-between 把剩余空间放到项目之间。</p>
+    <div class="between"><span>左</span><span>中</span><span>右</span></div>
+    <p>flex-wrap: wrap 在放不下时换行；flex-direction: column 改为纵向主轴并居中对齐。</p>
+    <div class="wrap"><span>第一块</span><span>第二块</span><span>第三块</span><span>第四块</span></div>
+    <div class="col"><span>纵向一</span><span>纵向二</span></div>
+    <p><a href="index.html">返回首页</a></p>
+</body>
+</html>

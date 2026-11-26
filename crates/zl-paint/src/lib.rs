@@ -62,6 +62,30 @@ impl Canvas {
         }
     }
 
+    /// 把另一张画布叠到本画布的 `(x, y)` 处；越界部分自动裁掉。
+    ///
+    /// 浏览器外壳用它把网页内容贴到工具栏下方，避免为拼图引入第三方库。
+    pub fn blit_canvas(&mut self, other: &Canvas, x: i32, y: i32) {
+        for row in 0..other.height {
+            let py = y + row as i32;
+            if py < 0 || py as usize >= self.height {
+                continue;
+            }
+            for col in 0..other.width {
+                let px = x + col as i32;
+                if px < 0 || px as usize >= self.width {
+                    continue;
+                }
+                let src = other.pixels[row * other.width + col];
+                if src.is_transparent() {
+                    continue;
+                }
+                let dst = &mut self.pixels[py as usize * self.width + px as usize];
+                *dst = if src.a >= 1.0 { src } else { src.over(*dst) };
+            }
+        }
+    }
+
     /// 8 位 RGBA 字节流（自上而下，每像素 4 字节）。
     pub fn rgba8(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.pixels.len() * 4);
@@ -216,20 +240,50 @@ fn dashed(canvas: &mut Canvas, r: Rect, horizontal: bool, on: f32, off: f32, col
 /// `scroll` 是滚动偏移（从布局坐标里减去）；布局是整篇文档的，滚动不触发重新布局。
 /// 画布底色不在这里处理：文档自己的背景就是根元素盒子的背景。
 pub fn paint_tree(tree: &LayoutTree, text: &dyn TextEngine, canvas: &mut Canvas, scroll: (f32, f32)) {
-    paint_fragment(&tree.root, text, canvas, -scroll.0, -scroll.1);
+    paint_fragment(&tree.root, text, canvas, -scroll.0, -scroll.1, None);
 }
 
-fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32) {
-    if frag.style.display == zl_css::Display::None {
+/// 按 z-index（定位元素）再按树序绘制子片段。
+fn paint_children(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, clip: Option<Rect>) {
+    let mut indices: Vec<usize> = (0..frag.children.len()).collect();
+    indices.sort_by_key(|&i| {
+        let child = &frag.children[i];
+        let z = if matches!(child.style.position, zl_css::Position::Static) { 0 } else { child.style.z_index };
+        (z, i as i64)
+    });
+    for i in indices {
+        paint_fragment(&frag.children[i], text, canvas, dx, dy, clip);
+    }
+}
+
+fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, inherited_clip: Option<Rect>) {
+    if frag.style.display == zl_css::Display::None || frag.style.visibility == zl_css::Visibility::Hidden {
         return;
     }
     let rect = frag.rect.translate(dx, dy);
+    let child_clip = match (inherited_clip, frag.clip) {
+        (Some(a), Some(b)) => Some(intersect_rect(a, b.translate(dx, dy))),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b.translate(dx, dy)),
+        (None, None) => None,
+    };
+    // 自己的背景与边框只受祖先裁剪；自己的 clip 只约束子内容
+    let clip = inherited_clip;
+    if let Some(c) = clip {
+        if rect.x >= c.right() || rect.y >= c.bottom() || rect.right() <= c.x || rect.bottom() <= c.y {
+            return;
+        }
+    }
     if frag.kind == FragmentKind::Text {
+        let limited = intersect_rect(rect, clip.unwrap_or(rect));
+        if limited.width <= 0.0 || limited.height <= 0.0 {
+            return;
+        }
         // 字重经由 draw_styled 传递（默认实现忽略它，点阵字体不受影响）
         text.draw_styled(
             canvas,
             &frag.text,
-            rect.x,
+            limited.x,
             frag.baseline + dy,
             frag.style.font_size,
             frag.style.color,
@@ -237,13 +291,36 @@ fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, d
         );
         return;
     }
-    if !frag.style.background.is_transparent() {
-        canvas.fill_rect(rect.x, rect.y, rect.width, rect.height, frag.style.background);
+    let paint_rect = intersect_rect(rect, clip.unwrap_or(rect));
+    if paint_rect.width > 0.0 && paint_rect.height > 0.0 {
+        if !frag.style.background.is_transparent() {
+            canvas.fill_rect(paint_rect.x, paint_rect.y, paint_rect.width, paint_rect.height, frag.style.background);
+        }
+        draw_border(canvas, paint_rect, frag.border, frag.style.border_style, frag.style.border_color);
     }
-    draw_border(canvas, rect, frag.border, frag.style.border_style, frag.style.border_color);
-    for child in &frag.children {
-        paint_fragment(child, text, canvas, dx, dy);
+    paint_children(frag, text, canvas, dx, dy, child_clip);
+    // 滚动条占位画在内容之上（B07）
+    if let Some(c) = frag.clip {
+        let clip = c.translate(dx, dy);
+        if matches!(frag.style.overflow, zl_css::Overflow::Scroll | zl_css::Overflow::Auto) {
+            let mut content = Rect::ZERO;
+            for child in &frag.children {
+                content = content.union(child.rect.translate(dx, dy));
+            }
+            if let Some(bar) = zl_layout::overflow::scrollbar(clip, content) {
+                canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, zl_geom::Color::rgb8(222, 222, 222));
+            }
+        }
     }
+}
+
+/// 两个矩形的交集；不相交时返回零矩形。
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = a.right().min(b.right());
+    let bottom = a.bottom().min(b.bottom());
+    Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
 /// 编码为 PNG（8 位 RGBA）。

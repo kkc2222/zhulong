@@ -35,6 +35,14 @@ pub enum Key {
     End,
     /// Esc。
     Escape,
+    /// Alt+←：后退。
+    Back,
+    /// Alt+→：前进。
+    Forward,
+    /// F5：刷新。
+    Reload,
+    /// Alt+Home：回到首页。
+    HomePage,
 }
 
 /// 窗口事件。

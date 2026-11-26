@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>M2 · 相对与绝对定位</title>
+<style>
+    html { background: #eef2f7; }
+    body { margin: 0 auto; width: 700px; font-size: 16px; color: #222; }
+    h1 { font-size: 28px; margin: 16px 0; color: #1d3557; }
+    p { margin: 12px 0; line-height: 22px; }
+    .stage { position: relative; height: 160px; background: white; border: 2px solid #1d3557; margin-bottom: 16px; }
+    .base { background: #a8dadc; height: 40px; }
+    .rel { position: relative; left: 40px; top: 8px; background: #ffd166; height: 30px; }
+    .abs { position: absolute; left: 24px; top: 80px; width: 180px; height: 50px; background: #e63946; color: white; }
+    .abs2 { position: absolute; right: 20px; bottom: 16px; width: 160px; height: 40px; background: #2a9d8f; color: white; z-index: 2; }
+    .note { background: white; padding: 10px; border: 1px dashed #888; }
+</style>
+</head>
+<body>
+    <h1>M2 · 相对与绝对定位</h1>
+    <p>黄色块是相对定位：偏移后仍占据原来的空间；红色与绿色块是绝对定位：脱离正常流，以最近的定位祖先为包含块。</p>
+    <div class="stage">
+        <div class="base">在流内的块</div>
+        <div class="rel">relative：右移 40、下移 8</div>
+        <div class="abs">absolute：左上偏移</div>
+        <div class="abs2">z-index: 2</div>
+    </div>
+    <div class="note">绘制顺序：先按 z-index，再按树序；visibility:hidden 仍占位但不可见。固定定位以整个视口为包含块。</div>
+    <p><a href="index.html">返回首页</a></p>
+</body>
+</html>

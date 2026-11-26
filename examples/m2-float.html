@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>M2 · 浮动与绕排</title>
+<style>
+    html { background: #f7f3ea; }
+    body { margin: 0 auto; width: 700px; font-size: 16px; color: #222; }
+    h1 { font-size: 28px; margin: 16px 0; color: #1d3557; }
+    p { margin: 12px 0; line-height: 22px; }
+    .wrap { background: white; padding: 12px; margin-bottom: 12px; }
+    .left { display: inline-block; float: left; width: 120px; height: 80px; background: #e63946; color: white; margin: 0 8px 4px 0; }
+    .right { display: inline-block; float: right; width: 120px; height: 80px; background: #2a9d8f; color: white; margin: 0 0 4px 8px; }
+    .cleared { height: 24px; background: #ffd166; clear: both; }
+</style>
+</head>
+<body>
+    <h1>M2 · 浮动与绕排</h1>
+    <div class="wrap">
+        <div class="left">float:left</div>
+        <div class="right">float:right</div>
+        <p>行盒会自动收窄，文字绕开两侧的浮动盒子；这一整段文字都在浮动之间流动，直到浮动下方才重新占满整行宽度。</p>
+    </div>
+    <div class="cleared">clear: both —— 这个黄色盒子落在浮动下方</div>
+    <p><a href="index.html">返回首页</a></p>
+</body>
+</html>

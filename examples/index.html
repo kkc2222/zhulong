@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>烛龙浏览器首页</title>
+<style>
+    html { background: #f2f4f7; }
+    body { margin: 0 auto; width: 760px; font-size: 16px; color: #222b36; }
+    header { background: #1d3557; color: white; padding: 24px 28px; margin-bottom: 16px; }
+    h1 { font-size: 34px; margin: 0 0 8px; }
+    .lead { color: #ffd166; }
+    h2 { font-size: 22px; margin: 0 0 12px; color: #1d3557; }
+    p { margin: 0 0 12px; line-height: 22px; }
+    a { color: #457b9d; }
+    .card { display: inline-block; width: 320px; vertical-align: top; background: white; border: 1px solid #d9d4c7; padding: 16px 18px; margin: 0 12px 16px 0; }
+    .card small { color: #6b7280; }
+    .bar { display: flex; gap: 12px; background: white; padding: 12px 16px; margin-bottom: 16px; }
+    .bar span { flex: 1 1 0; background: #a8dadc; text-align: center; padding: 8px 0; }
+    footer { text-align: center; color: #777777; margin: 24px 0; }
+</style>
+</head>
+<body>
+    <header>
+        <h1>烛龙（Zhulong）</h1>
+        <p class="lead">零依赖、零 unsafe 的自研浏览器内核 —— M2「布局」展示</p>
+    </header>
+
+    <div class="card">
+        <h2>基础流水线</h2>
+        <p><a href="demo.html">demo.html</a>：盒模型、边框、双栏与标点禁则。</p>
+        <p><a href="hello.html">hello.html</a>：最小页面。</p>
+        <p><a href="cjk.html">cjk.html</a>：中文、混排与大字号。</p>
+    </div>
+    <div class="card">
+        <h2>M2 新增能力</h2>
+        <p><a href="m2-margin.html">外边距合并</a> · <a href="m2-position.html">定位与层叠</a> · <a href="m2-float.html">浮动绕排</a></p>
+        <p><a href="m2-flex.html">弹性布局</a> · <a href="m2-overflow.html">溢出裁剪</a> · <a href="m2-inline.html">行内对齐与断行</a></p>
+        <p><small>顶部工具栏：后退、前进、刷新、首页；也可以用 Alt+←/→、F5、Alt+Home。</small></p>
+    </div>
+
+    <div class="bar">
+        <span>flex 等分</span><span>单轴布局</span><span>间隙</span>
+    </div>
+
+    <p>点击任意链接，地址栏会显示标题与路径；外部链接只给出中文提示，不访问网络。</p>
+    <footer>烛龙浏览器内核 M2 · 用 Rust 从零编写</footer>
+</body>
+</html>

@@ -10,8 +10,8 @@ const USAGE: &str = "\
 zhulong 0.1 — 烛龙浏览器内核
 
 用法：
-  zhulong open   <文件.html> [--width W] [--height H] [--font 字体.ttf]
-                                                       打开窗口浏览本地页面
+  zhulong open   [文件.html] [--width W] [--height H] [--font 字体.ttf]
+                                                       打开浏览器窗口；省略文件时打开 examples/index.html
   zhulong render <文件.html> [--width W] [--height H] [--out 输出.png] [--full] [--font 字体.ttf]
                                                        渲染成 PNG（--full 输出整篇文档）
   zhulong dom    <文件.html>                           打印解析出的 DOM 树
@@ -21,7 +21,9 @@ zhulong 0.1 — 烛龙浏览器内核
       的顺序找第一个能加载的；都没有则回退到内置点阵字体（中文显示为方框）。
       支持 TrueType 轮廓的 .ttf 与 .ttc（取第一个能用的 face），不支持 CFF 的 .otf。
 
-快捷键（open 模式）：↑↓ 滚动、PgUp/PgDn 翻页、Home/End 到顶/底、Esc 退出
+窗口操作：←→ 按钮后退/前进、R 刷新、H 首页；地址栏显示标题与当前路径。
+快捷键：Alt+←/→ 前进后退、F5 刷新、Alt+Home 首页；
+        ↑↓ 滚动、PgUp/PgDn 翻页、Home/End 到顶/底、Esc 退出。
 ";
 
 /// 解析后的命令行选项。
@@ -60,7 +62,10 @@ fn run() -> Result<(), String> {
         return Err(format!("未知命令 {command}"));
     }
     let options = parse_args(command, rest)?;
-    let file = options.file.clone().ok_or("请指定要打开的 HTML 文件")?;
+    let file = options.file.clone().unwrap_or_else(|| if options.command == "open" { zhulong::default_home() } else { PathBuf::new() });
+    if file.as_os_str().is_empty() {
+        return Err("请指定要打开的 HTML 文件".to_string());
+    }
     if !file.is_file() {
         return Err(format!("文件不存在：{}", file.display()));
     }

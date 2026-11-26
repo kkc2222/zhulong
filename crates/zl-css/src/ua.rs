@@ -27,6 +27,10 @@ dl, blockquote, figure { margin: 1em 40px; }
 hr { border: 1px inset; margin: 0.5em auto; height: 0; }
 pre { margin: 1em 0; white-space: pre; }
 center { text-align: center; }
+button, input[type=button], input[type=submit] {
+    display: inline-block; vertical-align: middle; padding: 2px 8px;
+    border: 2px solid #b0b0b0; background: #e8e8e8;
+}
 "#;
 
 /// UA 样式表（只解析一次）。
@@ -42,7 +46,7 @@ mod tests {
     #[test]
     fn parses_cleanly() {
         let ua = ua_stylesheet();
-        assert_eq!(ua.rules.len(), 16, "UA stylesheet should parse into rules");
+        assert_eq!(ua.rules.len(), 17, "UA stylesheet should parse into rules");
         assert!(ua.rules.iter().any(|r| r.selectors.iter().any(|s| s.to_string() == "b") && r.declarations[0].to_string().contains("font-weight: bold")), "b/strong/h1-h6 默认加粗");
         assert!(ua.rules[0].selectors.iter().any(|s| s.to_string() == "html"));
         assert!(ua.rules[1].declarations[0].to_string().contains("display: none"));

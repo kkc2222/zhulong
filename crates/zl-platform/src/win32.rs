@@ -25,6 +25,7 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
 const WM_PAINT: u32 = 0x000F;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -34,6 +35,10 @@ const WM_NCDESTROY: u32 = 0x0082;
 
 // 虚拟键码
 const VK_ESCAPE: usize = 0x1B;
+const VK_MENU: i32 = 0x12;
+const VK_LEFT: usize = 0x25;
+const VK_RIGHT: usize = 0x27;
+const VK_F5: usize = 0x74;
 const VK_PRIOR: usize = 0x21;
 const VK_NEXT: usize = 0x22;
 const VK_END: usize = 0x23;
@@ -152,6 +157,7 @@ extern "system" {
     fn LoadCursorW(instance: Handle, name: *const u16) -> Handle;
     fn SetCursor(cursor: Handle) -> Handle;
     fn SetProcessDPIAware() -> i32;
+    fn GetKeyState(key: i32) -> i16;
 }
 
 #[link(name = "gdi32")]
@@ -476,15 +482,21 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
                 (*state).pending.push_back(Event::MouseWheel { delta: hi_unsigned(w) });
                 0
             }
-            WM_KEYDOWN => {
-                let key = match w {
-                    VK_UP => Some(Key::Up),
-                    VK_DOWN => Some(Key::Down),
-                    VK_PRIOR => Some(Key::PageUp),
-                    VK_NEXT => Some(Key::PageDown),
-                    VK_HOME => Some(Key::Home),
-                    VK_END => Some(Key::End),
-                    VK_ESCAPE => Some(Key::Escape),
+            WM_KEYDOWN | WM_SYSKEYDOWN => {
+                // Alt 状态从系统队列里读，比消息参数可靠（WM_KEYDOWN 不带 Alt 位）
+                let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
+                let key = match (alt, w) {
+                    (true, VK_LEFT) => Some(Key::Back),
+                    (true, VK_RIGHT) => Some(Key::Forward),
+                    (true, VK_HOME) => Some(Key::HomePage),
+                    (false, VK_F5) => Some(Key::Reload),
+                    (false, VK_UP) => Some(Key::Up),
+                    (false, VK_DOWN) => Some(Key::Down),
+                    (false, VK_PRIOR) => Some(Key::PageUp),
+                    (false, VK_NEXT) => Some(Key::PageDown),
+                    (false, VK_HOME) => Some(Key::Home),
+                    (false, VK_END) => Some(Key::End),
+                    (false, VK_ESCAPE) => Some(Key::Escape),
                     _ => None,
                 };
                 match key {

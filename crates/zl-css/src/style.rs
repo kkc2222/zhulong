@@ -6,7 +6,9 @@ use zl_dom::{Dom, NodeId};
 use zl_geom::{Color, Edges};
 
 use crate::color::color_from_value;
+use crate::flex::{p_align_items, p_flex, p_flex_basis, p_flex_direction, p_flex_factor, p_flex_wrap, p_gap, p_justify_content, AlignItems, FlexDirection, FlexWrap, JustifyContent};
 use crate::parser::{parse_inline_declarations, Declaration, Rule, Stylesheet, Unit, Value};
+use crate::position::{p_clear, p_float, p_insets, p_overflow, p_position, p_vertical_align, p_visibility, p_z_index, Clear, Float, Overflow, Position, VerticalAlign, Visibility};
 use crate::selector::Specificity;
 
 /// 长度：百分比留到布局阶段再根据包含块解析。
@@ -42,6 +44,10 @@ pub enum Display {
     Block,
     /// 行内块。
     InlineBlock,
+    /// 块级 flex 容器。
+    Flex,
+    /// 行内 flex 容器。
+    InlineFlex,
     /// 不生成盒子。
     None,
 }
@@ -129,6 +135,38 @@ pub struct Style {
     pub text_align: TextAlign,
     /// 空白处理。
     pub white_space: WhiteSpace,
+    /// 定位方式。
+    pub position: Position,
+    /// 四边偏移；`auto` 表示沿用静态位置。
+    pub insets: Edges<Length>,
+    /// 层叠顺序；0 为默认值。
+    pub z_index: i32,
+    /// 行内块的垂直对齐。
+    pub vertical_align: VerticalAlign,
+    /// 可见性；hidden 仍占位。
+    pub visibility: Visibility,
+    /// 浮动方向。
+    pub float: Float,
+    /// 清除哪一侧的浮动。
+    pub clear: Clear,
+    /// 溢出裁剪。
+    pub overflow: Overflow,
+    /// flex 主轴方向。
+    pub flex_direction: FlexDirection,
+    /// flex 是否换行。
+    pub flex_wrap: FlexWrap,
+    /// flex 增长因子。
+    pub flex_grow: f32,
+    /// flex 收缩因子。
+    pub flex_shrink: f32,
+    /// flex 基准尺寸。
+    pub flex_basis: Length,
+    /// 主轴对齐。
+    pub justify_content: JustifyContent,
+    /// 交叉轴对齐。
+    pub align_items: AlignItems,
+    /// 项目之间的间隙。
+    pub gap: f32,
 }
 
 impl Style {
@@ -153,6 +191,22 @@ impl Style {
         border_color: Edges::all(Color::BLACK),
         text_align: TextAlign::Start,
         white_space: WhiteSpace::Normal,
+        position: Position::Static,
+        insets: Edges::all(Length::Auto),
+        z_index: 0,
+        vertical_align: VerticalAlign::Baseline,
+        visibility: Visibility::Visible,
+        float: Float::None,
+        clear: Clear::None,
+        overflow: Overflow::Visible,
+        flex_direction: FlexDirection::Row,
+        flex_wrap: FlexWrap::Nowrap,
+        flex_grow: 0.0,
+        flex_shrink: 1.0,
+        flex_basis: Length::Auto,
+        justify_content: JustifyContent::Start,
+        align_items: AlignItems::Stretch,
+        gap: 0.0,
     };
 
     /// 新元素的起点：可继承属性取自父元素，其余为初始值。
@@ -165,6 +219,7 @@ impl Style {
             s.line_height = p.line_height;
             s.text_align = p.text_align;
             s.white_space = p.white_space;
+            s.visibility = p.visibility;
         }
         s
     }
@@ -181,6 +236,8 @@ impl fmt::Display for Style {
             Display::Inline => "inline",
             Display::Block => "block",
             Display::InlineBlock => "inline-block",
+            Display::Flex => "flex",
+            Display::InlineFlex => "inline-flex",
             Display::None => "none",
         };
         let c = self.color;
@@ -254,7 +311,7 @@ fn single(v: &[Value]) -> Option<&Value> {
     }
 }
 
-fn px_length(x: &Value, em_basis: f32, percent_basis: f32, ctx: &Ctx) -> Option<f32> {
+pub(crate) fn px_length(x: &Value, em_basis: f32, percent_basis: f32, ctx: &Ctx) -> Option<f32> {
     Some(match x {
         Value::Number(n) => *n,
         Value::Dimension(n, Unit::Px) => *n,
@@ -388,10 +445,12 @@ fn p_display(v: &[Value], _ctx: &Ctx) -> Option<Display> {
     let x = single(v)?;
     Some(match x {
         _ if is_keyword(x, "inline") => Display::Inline,
-        _ if is_keyword(x, "block") || is_keyword(x, "flex") || is_keyword(x, "grid") || is_keyword(x, "flow-root") => Display::Block,
+        _ if is_keyword(x, "block") || is_keyword(x, "grid") || is_keyword(x, "flow-root") => Display::Block,
+        _ if is_keyword(x, "flex") => Display::Flex,
+        _ if is_keyword(x, "inline-flex") => Display::InlineFlex,
         // 表格布局尚未实现，先按块级排列
         _ if is_keyword(x, "list-item") || is_keyword(x, "table") || is_keyword(x, "table-caption") || is_keyword(x, "table-column-group") => Display::Block,
-        _ if is_keyword(x, "inline-block") || is_keyword(x, "inline-flex") || is_keyword(x, "inline-grid") || is_keyword(x, "table-cell") => Display::InlineBlock,
+        _ if is_keyword(x, "inline-block") || is_keyword(x, "inline-grid") || is_keyword(x, "table-cell") => Display::InlineBlock,
         _ if is_keyword(x, "none") => Display::None,
         _ => return None,
     })
@@ -578,6 +637,23 @@ longhands! {
     ("border-color", false, border_color, p_border_color);
     ("text-align", true, text_align, p_text_align);
     ("white-space", true, white_space, p_white_space);
+    ("position", false, position, p_position);
+    ("z-index", false, z_index, p_z_index);
+    ("vertical-align", false, vertical_align, p_vertical_align);
+    ("visibility", true, visibility, p_visibility);
+    ("float", false, float, p_float);
+    ("clear", false, clear, p_clear);
+    ("overflow", false, overflow, p_overflow);
+    ("flex-direction", false, flex_direction, p_flex_direction);
+    ("flex-wrap", false, flex_wrap, p_flex_wrap);
+    ("flex-grow", false, flex_grow, p_flex_factor);
+    ("flex-shrink", false, flex_shrink, p_flex_factor);
+    ("flex-basis", false, flex_basis, p_flex_basis);
+    ("justify-content", false, justify_content, p_justify_content);
+    ("align-items", false, align_items, p_align_items);
+    ("gap", false, gap, p_gap);
+    ("row-gap", false, gap, p_gap);
+    ("column-gap", false, gap, p_gap);
 }
 
 fn get4<T: Copy>(e: &Edges<T>, i: usize) -> T {
@@ -620,6 +696,9 @@ fn shorthand_longhands(name: &str) -> Option<&'static [&'static str]> {
         "padding" => &["padding-top", "padding-right", "padding-bottom", "padding-left"],
         "background" => &["background-color"],
         "font" => &["font-size", "line-height"],
+        "inset" => &["top", "right", "bottom", "left"],
+        "flex" => &["flex-grow", "flex-shrink", "flex-basis"],
+        "flex-flow" => &["flex-direction", "flex-wrap"],
         "border" => &[
             "border-top-width", "border-top-style", "border-top-color",
             "border-right-width", "border-right-style", "border-right-color",
@@ -640,6 +719,10 @@ fn shorthand_longhands(name: &str) -> Option<&'static [&'static str]> {
 /// 把 `src` 上的某个长属性复制到 `dst`（用于 inherit / initial）。
 fn copy_longhand(dst: &mut Style, src: &Style, name: &str) -> bool {
     if copy_field(dst, src, name) {
+        return true;
+    }
+    if let Some(side) = parse_side(name) {
+        set4(&mut dst.insets, side, get4(&src.insets, side));
         return true;
     }
     if let Some(side) = name.strip_prefix("margin-").and_then(parse_side) {
@@ -669,6 +752,12 @@ fn set<T>(slot: &mut T, value: Option<T>) {
 
 /// 应用 `margin-*` / `padding-*` / `border-*` 单边长属性。
 fn apply_side(dst: &mut Style, name: &str, v: &[Value], ctx: &Ctx) -> bool {
+    if let Some(side) = parse_side(name) {
+        if let Some(l) = crate::position::p_inset(v, ctx) {
+            set4(&mut dst.insets, side, l);
+        }
+        return true;
+    }
     if let Some(side) = name.strip_prefix("margin-").and_then(parse_side) {
         if let [x] = v {
             if let Some(l) = p_margin_single(x, ctx) {
@@ -746,6 +835,24 @@ fn apply_shorthand(dst: &mut Style, name: &str, v: &[Value], ctx: &Ctx) -> bool 
                 dst.font_size = size;
                 dst.font_weight = weight;
                 dst.line_height = line_height;
+            }
+        }
+        "inset" => set(&mut dst.insets, p_insets(v, ctx)),
+        "flex" => {
+            if let Some((grow, shrink, basis)) = p_flex(v, ctx) {
+                dst.flex_grow = grow;
+                dst.flex_shrink = shrink;
+                dst.flex_basis = basis;
+            }
+        }
+        "flex-flow" => {
+            for x in v {
+                let one = std::slice::from_ref(x);
+                if let Some(d) = p_flex_direction(one, ctx) {
+                    dst.flex_direction = d;
+                } else if let Some(w) = p_flex_wrap(one, ctx) {
+                    dst.flex_wrap = w;
+                }
             }
         }
         _ => return apply_side(dst, name, v, ctx),

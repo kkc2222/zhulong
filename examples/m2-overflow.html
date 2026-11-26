@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>M2 · 溢出裁剪</title>
+<style>
+    html { background: #fbf8f1; }
+    body { margin: 0 auto; width: 700px; font-size: 16px; color: #222; }
+    h1 { font-size: 28px; margin: 16px 0; color: #1d3557; }
+    p { margin: 12px 0; line-height: 22px; }
+    .box { width: 260px; height: 90px; overflow: auto; background: white; border: 2px solid #1d3557; padding: 8px; }
+    .tall { height: 200px; background: #a8dadc; }
+    .hidden { width: 260px; height: 40px; overflow: hidden; background: #ffd166; }
+    .hidden div { height: 100px; background: #e63946; color: white; }
+</style>
+</head>
+<body>
+    <h1>M2 · 溢出裁剪</h1>
+    <p>overflow:auto 的容器把子内容裁剪到内边距盒，并在右侧画一条滚动条占位；命中测试也会跳过被裁掉的区域。</p>
+    <div class="box"><div class="tall">这一块有 200px 高，超出容器后只显示上面一部分。</div></div>
+    <p>overflow:hidden 只裁剪，不画滚动条占位。</p>
+    <div class="hidden"><div>红色块被裁掉</div></div>
+    <p><a href="index.html">返回首页</a></p>
+</body>
+</html>

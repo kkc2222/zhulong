@@ -5,11 +5,12 @@
 
 use std::path::{Path, PathBuf};
 
+use zl_css::BorderStyle;
 use zl_engine::Page;
-use zl_geom::Color;
-use zl_paint::Canvas;
+use zl_geom::{Color, Edges, Rect};
+use zl_paint::{draw_border, Canvas};
 use zl_platform::{Cursor, Event, Key, Window};
-use zl_text::{BitmapFont, SharedTextEngine, TextEngine, TrueTypeFont};
+use zl_text::{BitmapFont, PixelSink, SharedTextEngine, TextEngine, TrueTypeFont};
 
 /// 渲染背景色：白。
 pub const BACKGROUND: Color = Color::WHITE;
@@ -136,103 +137,446 @@ pub fn viewport(width: u32, height: u32) -> zl_engine::Viewport {
     zl_engine::Viewport { width: width as f32, height: height as f32 }
 }
 
-/// 打开一个窗口显示本地 HTML 文件，直到用户关闭窗口。
-///
-/// 这是把内核各部分拼起来的参考实现：加载 → 事件循环 → 滚动 / 点击链接 → 重新绘制。
-/// 不支持网络：点击 `http(s)` 链接只会给出提示。
-pub fn run_window(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<(), String> {
-    let mut current = path.to_path_buf();
-    let mut page = load_file(&current, width, height, text)?;
-    let mut window = Window::open("Zhulong", width, height)?;
-    window.set_title(&title_of(&page, &current));
-    let mut canvas = Canvas::new(width as usize, height as usize);
-    let mut scroll = (0.0, 0.0);
-    let mut cursor_state = Cursor::Arrow;
-    draw(&mut window, &mut canvas, &page, scroll, text);
+/// 工具栏高度（CSS 像素）。网页视口从这行以下开始。
+pub const TOOLBAR_HEIGHT: u32 = 48;
+const BUTTON_X0: f32 = 8.0;
+const BUTTON_Y: f32 = 8.0;
+const BUTTON_W: f32 = 46.0;
+const BUTTON_H: f32 = 32.0;
+const BUTTON_GAP: f32 = 4.0;
+const BUTTON_LABELS: [&str; 4] = ["< 后退", "> 前进", "R 刷新", "H 首页"];
+const HISTORY_LIMIT: usize = 100;
 
-    while let Some(event) = window.poll_event() {
-        let mut needs_present = false;
-        match event {
-            Event::Resize { width, height } => {
-                if width == 0 || height == 0 {
-                    continue;
-                }
-                canvas = Canvas::new(width as usize, height as usize);
-                page.set_viewport(viewport(width, height), text);
-                scroll = page.clamp_scroll(scroll);
-                needs_present = true;
-            }
-            Event::MouseWheel { delta } => {
-                scroll.1 -= delta as f32;
-                needs_present = true;
-            }
-            Event::Key(key) => match key {
-                Key::Escape => break,
-                Key::Down => scroll.1 += 40.0,
-                Key::Up => scroll.1 -= 40.0,
-                Key::PageDown => scroll.1 += page.viewport().height * 0.8,
-                Key::PageUp => scroll.1 -= page.viewport().height * 0.8,
-                Key::Home => scroll.1 = 0.0,
-                Key::End => scroll.1 = f32::INFINITY,
-            },
-            Event::MouseMove { x, y } => {
-                let cursor = if page.link_at(x, y, scroll).is_some() { Cursor::Hand } else { Cursor::Arrow };
-                if cursor != cursor_state {
-                    window.set_cursor(cursor);
-                    cursor_state = cursor;
-                }
-                continue;
-            }
-            Event::MouseDown { x, y } => {
-                if let Some(href) = page.link_at(x, y, scroll) {
-                    match resolve_link(&current, &href) {
-                        Resolved::Local(target) => match load_file(&target, canvas.width() as u32, canvas.height() as u32, text) {
-                            Ok(new_page) => {
-                                current = target;
-                                page = new_page;
-                                scroll = (0.0, 0.0);
-                                window.set_title(&title_of(&page, &current));
-                                needs_present = true;
-                            }
-                            Err(e) => eprintln!("zhulong：{e}"),
-                        },
-                        Resolved::Remote => eprintln!("zhulong：暂不支持网络，无法打开 {href}"),
-                    }
-                }
-            }
-        }
-        if needs_present {
-            scroll = page.clamp_scroll(scroll);
-            draw(&mut window, &mut canvas, &page, scroll, text);
+/// 工具栏按钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolbarButton {
+    /// 后退。
+    Back,
+    /// 前进。
+    Forward,
+    /// 刷新。
+    Reload,
+    /// 首页。
+    Home,
+}
+
+impl ToolbarButton {
+    /// 按钮在工具栏里的下标。
+    pub fn index(self) -> usize {
+        match self {
+            ToolbarButton::Back => 0,
+            ToolbarButton::Forward => 1,
+            ToolbarButton::Reload => 2,
+            ToolbarButton::Home => 3,
         }
     }
-    Ok(())
+
+    /// 按钮矩形（窗口坐标）。
+    pub fn rect(self) -> zl_geom::Rect {
+        zl_geom::Rect::new(BUTTON_X0 + self.index() as f32 * (BUTTON_W + BUTTON_GAP), BUTTON_Y, BUTTON_W, BUTTON_H)
+    }
 }
 
-fn draw(window: &mut Window, canvas: &mut Canvas, page: &Page, scroll: (f32, f32), text: &dyn TextEngine) {
-    page.paint(canvas, scroll, text, BACKGROUND);
-    window.present(canvas);
+/// 键盘事件的处理结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShellCommand {
+    /// 不需要重新绘制。
+    None,
+    /// 需要重新绘制。
+    Repaint,
+    /// 退出程序。
+    Quit,
 }
 
-fn title_of(page: &Page, path: &Path) -> String {
-    page.title().unwrap_or_else(|| path.file_name().map_or("Zhulong".to_string(), |n| n.to_string_lossy().into_owned()))
+/// `zhulong open` 不带文件名时打开的页面。
+pub fn default_home() -> PathBuf {
+    let local = PathBuf::from("examples").join("index.html");
+    if local.is_file() {
+        return local;
+    }
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/index.html")
 }
 
 /// 点击链接后要去哪里。
-enum Resolved {
+pub enum Resolved {
     /// 本地文件。
     Local(PathBuf),
     /// 需要网络的地址。
     Remote,
 }
 
-fn resolve_link(current: &Path, href: &str) -> Resolved {
+/// 把 `href` 相对当前页面解析成本地路径；`http(s)` 等协议保持为远程。
+pub fn resolve_link(current: &Path, href: &str) -> Resolved {
     let lower = href.to_ascii_lowercase();
     if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("//") || lower.starts_with("javascript:") || href.starts_with('#') {
         return Resolved::Remote;
     }
     let base = current.parent().unwrap_or(Path::new("."));
     Resolved::Local(base.join(href.split('#').next().unwrap_or(href)))
+}
+
+/// 一个带工具栏、历史栈与滚动位置的浏览器外壳。
+///
+/// 所有状态都在 Rust 侧；窗口层只负责投递事件与把 [`BrowserShell::render`] 的画布贴到屏幕。
+pub struct BrowserShell {
+    page: Page,
+    path: PathBuf,
+    history: Vec<PathBuf>,
+    index: usize,
+    scroll: (f32, f32),
+    width: u32,
+    height: u32,
+    status: Option<String>,
+}
+
+impl BrowserShell {
+    /// 打开一个页面并建立只有一条记录的历史栈。
+    pub fn open(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<BrowserShell, String> {
+        let page = load_file(path, width, content_height(height), text)?;
+        Ok(BrowserShell {
+            page,
+            path: path.to_path_buf(),
+            history: vec![path.to_path_buf()],
+            index: 0,
+            scroll: (0.0, 0.0),
+            width,
+            height,
+            status: None,
+        })
+    }
+
+    /// 当前页面。
+    pub fn page(&self) -> &Page {
+        &self.page
+    }
+
+    /// 当前页面路径。
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 窗口标题。
+    pub fn title(&self) -> String {
+        format!("烛龙浏览器 — {}", title_of(&self.page, &self.path))
+    }
+
+    /// 当前滚动位置。
+    pub fn scroll(&self) -> (f32, f32) {
+        self.scroll
+    }
+
+    /// 工具栏上的提示语。
+    pub fn status(&self) -> Option<&str> {
+        self.status.as_deref()
+    }
+
+    /// 能否后退 / 前进（用于绘制灰掉的按钮）。
+    pub fn history_flags(&self) -> (bool, bool) {
+        (self.index > 0, self.index + 1 < self.history.len())
+    }
+
+    /// 工具栏按钮命中测试。
+    pub fn button_at(&self, x: f32, y: f32) -> Option<ToolbarButton> {
+        if y < 0.0 || y >= TOOLBAR_HEIGHT as f32 {
+            return None;
+        }
+        [ToolbarButton::Back, ToolbarButton::Forward, ToolbarButton::Reload, ToolbarButton::Home]
+            .into_iter()
+            .find(|b| {
+                let r = b.rect();
+                x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+            })
+    }
+
+    /// 窗口尺寸变化：网页视口高度扣掉工具栏。
+    pub fn resize(&mut self, width: u32, height: u32, text: &dyn TextEngine) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.width = width;
+        self.height = height;
+        self.page.set_viewport(viewport(width, content_height(height)), text);
+        self.scroll = self.page.clamp_scroll(self.scroll);
+    }
+
+    /// 鼠标滚轮：只作用于内容区。
+    pub fn wheel(&mut self, delta: i32) -> bool {
+        self.scroll.1 -= delta as f32;
+        let clamped = self.page.clamp_scroll(self.scroll);
+        let changed = clamped != self.scroll;
+        self.scroll = clamped;
+        changed
+    }
+
+    /// 键盘滚动与快捷键。
+    pub fn key(&mut self, key: Key, text: &dyn TextEngine) -> ShellCommand {
+        match key {
+            Key::Escape => ShellCommand::Quit,
+            Key::Back => {
+                self.go_back(text);
+                ShellCommand::Repaint
+            }
+            Key::Forward => {
+                self.go_forward(text);
+                ShellCommand::Repaint
+            }
+            Key::Reload => {
+                self.reload(text);
+                ShellCommand::Repaint
+            }
+            Key::HomePage => {
+                self.home(text);
+                ShellCommand::Repaint
+            }
+            Key::Down => self.scroll_by(40.0),
+            Key::Up => self.scroll_by(-40.0),
+            Key::PageDown => self.scroll_by(self.page.viewport().height * 0.8),
+            Key::PageUp => self.scroll_by(-self.page.viewport().height * 0.8),
+            Key::Home => {
+                self.scroll.1 = 0.0;
+                self.scroll = self.page.clamp_scroll(self.scroll);
+                ShellCommand::Repaint
+            }
+            Key::End => {
+                self.scroll.1 = f32::INFINITY;
+                self.scroll = self.page.clamp_scroll(self.scroll);
+                ShellCommand::Repaint
+            }
+        }
+    }
+
+    fn scroll_by(&mut self, dy: f32) -> ShellCommand {
+        self.scroll.1 += dy;
+        self.scroll = self.page.clamp_scroll(self.scroll);
+        ShellCommand::Repaint
+    }
+
+    /// 鼠标按下：先判工具栏，再判网页链接。返回是否需要重绘。
+    pub fn mouse_down(&mut self, x: f32, y: f32, text: &dyn TextEngine) -> bool {
+        if let Some(button) = self.button_at(x, y) {
+            match button {
+                ToolbarButton::Back => self.go_back(text),
+                ToolbarButton::Forward => self.go_forward(text),
+                ToolbarButton::Reload => self.reload(text),
+                ToolbarButton::Home => self.home(text),
+            }
+            return true;
+        }
+        if y < TOOLBAR_HEIGHT as f32 {
+            return false;
+        }
+        let href = self.page.link_at(x, y - TOOLBAR_HEIGHT as f32, self.scroll);
+        let Some(href) = href else { return false };
+        match resolve_link(&self.path, &href) {
+            Resolved::Local(target) => {
+                self.navigate(&target, text, true);
+                true
+            }
+            Resolved::Remote => {
+                self.status = Some(format!("暂不支持网络，无法打开 {href}"));
+                true
+            }
+        }
+    }
+
+    /// 鼠标悬停处是否应该显示手形指针。
+    pub fn is_hand_cursor(&self, x: f32, y: f32) -> bool {
+        if self.button_at(x, y).is_some() {
+            return true;
+        }
+        if y < TOOLBAR_HEIGHT as f32 {
+            return false;
+        }
+        self.page.link_at(x, y - TOOLBAR_HEIGHT as f32, self.scroll).is_some()
+    }
+
+    /// 打开新页面并压入历史栈（最多 100 条）。
+    pub fn navigate(&mut self, target: &Path, text: &dyn TextEngine, push: bool) {
+        let Ok(page) = load_file(target, self.width, content_height(self.height), text) else {
+            self.status = Some(format!("无法打开 {}", target.display()));
+            return;
+        };
+        if push {
+            self.history.truncate(self.index + 1);
+            self.history.push(target.to_path_buf());
+            if self.history.len() > HISTORY_LIMIT {
+                self.history.remove(0);
+            }
+            self.index = self.history.len() - 1;
+        }
+        self.path = target.to_path_buf();
+        self.page = page;
+        self.scroll = (0.0, 0.0);
+        self.status = None;
+    }
+
+    /// 后退。
+    pub fn go_back(&mut self, text: &dyn TextEngine) {
+        if self.index == 0 {
+            return;
+        }
+        self.index -= 1;
+        let target = self.history[self.index].clone();
+        self.navigate(&target, text, false);
+    }
+
+    /// 前进。
+    pub fn go_forward(&mut self, text: &dyn TextEngine) {
+        if self.index + 1 >= self.history.len() {
+            return;
+        }
+        self.index += 1;
+        let target = self.history[self.index].clone();
+        self.navigate(&target, text, false);
+    }
+
+    /// 刷新当前页。
+    pub fn reload(&mut self, text: &dyn TextEngine) {
+        let target = self.path.clone();
+        self.navigate(&target, text, false);
+    }
+
+    /// 回到中文首页。
+    pub fn home(&mut self, text: &dyn TextEngine) {
+        let home = default_home();
+        self.navigate(&home, text, true);
+    }
+
+    /// 把工具栏与网页内容合成一张完整画布，方便窗口上屏与截图复用。
+    pub fn render(&self, text: &dyn TextEngine) -> Canvas {
+        shell_canvas(
+            &self.page,
+            &self.path,
+            self.scroll,
+            self.width,
+            self.height,
+            text,
+            self.status.as_deref(),
+            self.history_flags(),
+        )
+    }
+}
+
+fn content_height(height: u32) -> u32 {
+    height.saturating_sub(TOOLBAR_HEIGHT)
+}
+
+fn title_of(page: &Page, path: &Path) -> String {
+    page.title().unwrap_or_else(|| path.file_name().map_or("Zhulong".to_string(), |n| n.to_string_lossy().into_owned()))
+}
+
+/// 把标题/地址栏文字裁到给定宽度以内。
+fn fit_text(text: &str, text_engine: &dyn TextEngine, size: f32, max_width: f32) -> String {
+    if text_engine.advance(text, size) <= max_width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for ch in text.chars() {
+        let candidate = format!("{out}{ch}…");
+        if text_engine.advance(&candidate, size) > max_width {
+            break;
+        }
+        out.push(ch);
+    }
+    format!("{out}…")
+}
+
+/// 把工具栏与网页内容合成一张画布（可脱离窗口用于截图与回归测试）。
+// 这是纯绘制函数：页面、路径、滚动、窗口尺寸与工具条状态都是平铺的输入。
+#[allow(clippy::too_many_arguments)]
+pub fn shell_canvas(
+    page: &Page,
+    path: &Path,
+    scroll: (f32, f32),
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    status: Option<&str>,
+    history_flags: (bool, bool),
+) -> Canvas {
+    let mut canvas = Canvas::new(width as usize, height as usize);
+    canvas.fill(Color::WHITE);
+    let content_h = content_height(height);
+    if content_h > 0 {
+        let mut content = Canvas::new(width as usize, content_h as usize);
+        page.paint(&mut content, scroll, text, BACKGROUND);
+        canvas.blit_canvas(&content, 0, TOOLBAR_HEIGHT as i32);
+    }
+    // 工具栏底色与分隔线
+    canvas.fill_rect(0.0, 0.0, width as f32, TOOLBAR_HEIGHT as f32, Color::rgb8(242, 242, 242));
+    canvas.fill_rect(0.0, TOOLBAR_HEIGHT as f32 - 1.0, width as f32, 1.0, Color::rgb8(170, 170, 170));
+    for (i, label) in BUTTON_LABELS.iter().enumerate() {
+        let button = match i {
+            0 => ToolbarButton::Back,
+            1 => ToolbarButton::Forward,
+            2 => ToolbarButton::Reload,
+            _ => ToolbarButton::Home,
+        };
+        let r = button.rect();
+        let enabled = match button {
+            ToolbarButton::Back => history_flags.0,
+            ToolbarButton::Forward => history_flags.1,
+            _ => true,
+        };
+        let bg = if enabled { Color::rgb8(226, 226, 226) } else { Color::rgb8(206, 206, 206) };
+        canvas.fill_rect(r.x, r.y, r.width, r.height, bg);
+        draw_border(&mut canvas, r, Edges::all(1.0), Edges::all(BorderStyle::Solid), Edges::all(Color::rgb8(140, 140, 140)));
+        let ink = if enabled { Color::rgb8(30, 30, 30) } else { Color::rgb8(140, 140, 140) };
+        text.draw(&mut canvas, label, r.x + 6.0, r.y + 21.0, 12.0, ink);
+    }
+    // 地址栏：优先显示提示语，否则显示「标题 — 路径」
+    let bar_x = BUTTON_X0 + 4.0 * (BUTTON_W + BUTTON_GAP) + 4.0;
+    let bar = Rect::new(bar_x, BUTTON_Y, (width as f32 - bar_x - 8.0).max(1.0), BUTTON_H);
+    canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, Color::WHITE);
+    draw_border(&mut canvas, bar, Edges::all(1.0), Edges::all(BorderStyle::Solid), Edges::all(Color::rgb8(160, 160, 160)));
+    let label = match status {
+        Some(s) => format!("提示：{s}"),
+        None => format!("{} — {}", title_of(page, path), path.display()),
+    };
+    let ink = if status.is_some() { Color::rgb8(180, 60, 40) } else { Color::rgb8(40, 40, 40) };
+    let shown = fit_text(&label, text, 13.0, bar.width - 12.0);
+    text.draw(&mut canvas, &shown, bar.x + 6.0, bar.y + 21.0, 13.0, ink);
+    canvas
+}
+
+/// 打开一个带工具栏的浏览器窗口，直到用户关闭窗口。
+pub fn run_window(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<(), String> {
+    let mut shell = BrowserShell::open(path, width, height, text)?;
+    let mut window = Window::open(&shell.title(), width, height)?;
+    let mut cursor_state = Cursor::Arrow;
+    window.present(&shell.render(text));
+    while let Some(event) = window.poll_event() {
+        let mut repaint = false;
+        match event {
+            Event::Resize { width, height } => {
+                if width == 0 || height == 0 {
+                    continue;
+                }
+                shell.resize(width, height, text);
+                repaint = true;
+            }
+            Event::MouseWheel { delta } => repaint = shell.wheel(delta),
+            Event::MouseMove { x, y } => {
+                let cursor = if shell.is_hand_cursor(x, y) { Cursor::Hand } else { Cursor::Arrow };
+                if cursor != cursor_state {
+                    window.set_cursor(cursor);
+                    cursor_state = cursor;
+                }
+                continue;
+            }
+            Event::MouseDown { x, y } => repaint = shell.mouse_down(x, y, text),
+            Event::Key(key) => match shell.key(key, text) {
+                ShellCommand::Quit => break,
+                ShellCommand::Repaint => repaint = true,
+                ShellCommand::None => {}
+            },
+        }
+        if repaint {
+            window.set_title(&shell.title());
+            window.present(&shell.render(text));
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
