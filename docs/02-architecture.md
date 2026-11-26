@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本 | v1.1（2026-11-25）。v1.0 只做设计；v1.1 按 M1 已落地的代码回写 §3.1、§4、§7.1、§7.2、§9.6、§9.9、§10、§11（裁定记录见 §7.1 末尾），不改任何 `.rs` |
+| 文档版本 | v1.2（2026-11-26）。v1.0 只做设计；v1.1 按 M1 已落地的代码回写 §3.1、§4、§7.1、§7.2、§9.6、§9.9、§10、§11（裁定记录见 §7.1 末尾）；v1.2 按 M2 已落地的代码回写 §2.8、§3.1、§4、§5.5、§7.2、§7.10、§9.9、§10、§11（裁定记录见 §7.2 末尾），并同步 `00-overview.md`，不改任何 `.rs` |
 | 上游输入 | `docs/01-prd.md`（PRD v1.0） |
-| 代码基线 | M0「行走骨架」+ M1「文本」：10 个 crate，`Cargo.lock` 无第三方包，109 个测试全绿；rustc 1.100.0 / edition 2021 |
+| 代码基线 | M0「行走骨架」+ M1「文本」+ M2「布局」：10 个 crate，`Cargo.lock` 无第三方包，**281 个测试 / 0 失败 / 1 忽略**（工程师交付 `979b0e7` → QA 复核发现 10 条源码缺陷 → 工程师修复于 `5f55ebf`；QA 独立测试 67 例全绿）；rustc 1.100.0 / edition 2021；git 基线 `5f55ebf`（M2 修复后） |
 | 阅读对象 | 用户（拍板）、后续里程碑的工程师（开工） |
 | 本轮范围 | 只改 `docs/`。不写代码，不改 `docs/` 以外的文件 |
 
@@ -16,7 +16,7 @@
 
 - §0.2 列出了本文对 PRD §11 十三个待确认问题的**工作假设**。正文里凡依赖这些假设的地方都用「依赖 Q-x」标出，用户改主意时可以按标记定位影响面。
 - §2 逐一回答九个设计难点；§7 的任务列表细到文件级，工程师拿到即可开工。
-- 所有引用的现有类型与函数名都与源码核对过：`zl_engine::Page`（`crates/zl-engine/src/lib.rs`）、`zl_layout::layout(dom, styles, viewport_width, text)`、`zl_css::compute_styles(dom, author, viewport_w, viewport_h)`、`zl_text::TextEngine`、`zl_paint::{Canvas, paint_tree, crc32, adler32}`、`zl_platform::{Window, Event}`、`zhulong::{load_file, run_window}`。
+- 所有引用的现有类型与函数名都与源码核对过：`zl_engine::Page`（`crates/zl-engine/src/lib.rs`）、`zl_layout::{layout, layout_viewport}`（`layout` 为 M1 兼容入口，视口高默认 600；`layout_viewport` 为 M2 新增，见 §5.5）、`zl_css::compute_styles(dom, author, viewport_w, viewport_h)`、`zl_text::TextEngine`、`zl_paint::{Canvas, paint_tree, crc32, adler32}`、`zl_platform::{Window, Event, Key}`、`zhulong::{load_file, run_window, BrowserShell, shell_canvas, default_home, TOOLBAR_HEIGHT}`（后四项 M2 新增，见 §5.5）。
 
 ### 0.2 对 PRD §11 的工作假设
 
@@ -446,6 +446,8 @@ impl NetworkContext {
 
 因此任务中心是 PRD §9 的「最小版」：列表、详情概要、语义面板、时间线、行内批准按钮、底部操作；每帧全量重排，对一页几十行足够。它是内核的日常回归：`tests/snapshots/task_center.png` 做基线。
 
+> **v1.2 澄清：与 M2「最小浏览器外壳」的区别。** M2 已落地的 `BrowserShell`（§5.5、B12）只是一个**演示/查看外壳**：工具栏（后退/前进/刷新/首页 + 地址栏）、本地文件导航、历史栈、页面级滚动，用于把内核渲染的 HTML 展示出来并支撑截图回归。它**不是**本节的任务中心：不读内核状态、不渲染 Task 列表、没有 `data-action`/`data-task` 映射、不含审批交互。真正的任务中心仍在 **M5（E17，`zl-taskcenter`）**，届时用内核自己的引擎渲染、由 Rust 控制器从内核状态生成 HTML。两者不要混淆，也不要重复实现工具栏之外的内容；M5 可直接复用 B12 的窗口层与滚动/命中能力，但 Task UI 必须走 E17 的设计。
+
 ### 2.9 难点 9：JS 引擎注入点，Boa 的值类型怎么藏
 
 **问题**：Boa 的 `JsValue`/`JsObject`/`Context` 是带 GC 根（`boa_gc`）的具体类型，不能出现在零依赖 crate 的 trait 签名里；绑定层若直接操作 Boa 对象，换引擎就得重写。
@@ -509,14 +511,14 @@ pub trait HostContext {
 | crate | 改造内容 | 里程碑 | 新增第三方 |
 | --- | --- | --- | --- |
 | `zl-text` | **M1（已完成）**：`sfnt.rs`、`glyf.rs`、`cmap.rs`、`raster.rs`、`shape.rs`、`truetype.rs`（`TrueTypeFont` 实现 `TextEngine`；字形掩码按「字形 + 字号 + 1/4 像素子像素位置 + 是否合成加粗」缓存，上限 8192 条，`advance` 不触碰光栅化）。trait 的三个必需方法 `metrics/advance/draw` 不变，新增两个带默认实现的方法：`shape()`（整形，含 `kern` 格式 0）与 `draw_styled()`（带 `TextStyle { weight }` 的绘制）；新增 `TextStyle`、`ShapedGlyph`、`FontError`。`[dev-dependencies]` 加 `zl-paint`（仅测试，规则见 §9.6） | M1 | 无 |
-| `zl-css` | **M1（已完成，追记为 A06）**：`Style.font_weight`（可继承；`font-weight` 数字与 `normal/bold/bolder/lighter`；`font` 简写接受字重；UA 规则 `b/strong/h1–h6` 加粗）。M2：`position.rs`（`position`、四边偏移、`z-index`、`vertical-align`、`visibility`）、`flex.rs`（flex 六属性）、`Display::Flex`；M7：公开 `parse_selector(&str) -> Option<Selector>` | M2/M7 | 无 |
-| `zl-layout` | M2：`margin.rs`、`float.rs`、`positioned.rs`、`flex.rs`、`overflow.rs`、`table.rs`；M4：`incremental.rs` | M2/M4 | 无 |
+| `zl-css` | **M1（已完成，追记为 A06）**：`Style.font_weight`（可继承；`font-weight` 数字与 `normal/bold/bolder/lighter`；`font` 简写接受字重；UA 规则 `b/strong/h1–h6` 加粗）。**M2（已完成）**：`position.rs`（`position`、四边偏移、`z-index`、`vertical-align`、`visibility`）、`flex.rs`（flex 六属性、`justify/align/gap`，含 `row-reverse/column-reverse/wrap-reverse` 的**解析**，布局侧限制见 §7.2 裁定 4）、`Display::Flex`；M7：公开 `parse_selector(&str) -> Option<Selector>` | M2/M7 | 无 |
+| `zl-layout` | **M2（已完成，B01–B08、B10、B11）**：`margin.rs`、`float.rs`、`positioned.rs`、`flex.rs`、`overflow.rs`（裁剪与滚动条占位）；`lib.rs` 新增 `layout_viewport`、`Fragment.clip`；B09 表格 `table.rs` **本轮未做**（见 §7.2 裁定 1）。M4：`incremental.rs` | M2/M4 | 无 |
 | `zl-dom` | M4：`dirty.rs`（`revision`、`diff`）；M7：`path.rs`（`node_path` / `resolve_path`） | M4/M7 | 无 |
 | `zl-html` | M6：`scripts.rs`（`script_sources`） | M6 | 无 |
-| `zl-engine` | M5：`styled.rs`（拆出 `StyledDocument`，`Page` 内部组合）；`paint.rs`（三个自由函数）；M4：`relayout_dirty` | M4/M5 | 无 |
-| `zl-paint` | **M1（已完成）**：`paint_fragment` 改为调用 `TextEngine::draw_styled`，字重取自 `Fragment.style.font_weight`（点阵字体的默认实现忽略它）。M4：`region.rs`（`paint_tree_region`） | M1/M4 | 无 |
-| `zl-platform` | M5：`quota.rs`、`window_set.rs`；M6：`Window::wait_event(timeout)`；M8：`entropy()`。所有新增 `unsafe` 仍在 `win32.rs`，`stub.rs` 同步占位 | M5/M6/M8 | 无 |
-| `zhulong` | **M1（已完成）**：`load_file`、`run_window` 增加 `text: &dyn TextEngine` 参数；新增 `TextEngineChoice`、`resolve_text_engine`、`load_font`、`FONT_CANDIDATES`，CLI `--font`。M3：`open` 支持 `http://`；M5：`task` 子命令、`taskcenter` 命令；M6：`--no-js`；M7：`kb` 子命令；M8：`api` 子命令 | M1/M3–M8 | 无 |
+| `zl-engine` | **M2（已完成）**：`Page::relayout/set_viewport` 改调 `layout_viewport`；新增 `clamp_scroll`、`paint(scroll)`、`hit_test/link_at`（裁剪感知）；布局与命中测试复用同一套视口。M5：`styled.rs`（拆出 `StyledDocument`，`Page` 内部组合）；`paint.rs`（三个自由函数）；M4：`relayout_dirty` | M2/M4/M5 | 无 |
+| `zl-paint` | **M1（已完成）**：`paint_fragment` 改为调用 `TextEngine::draw_styled`，字重取自 `Fragment.style.font_weight`（点阵字体的默认实现忽略它）。**M2（已完成）**：`paint_children/paint_fragment` 应用 `Fragment.clip`（与 `zl-layout::overflow::intersect` 同口径）、绘制滚动条占位、支持 `scroll` 平移与 `blit_canvas`（供 `shell_canvas`）。M4：`region.rs`（`paint_tree_region`） | M1/M2/M4 | 无 |
+| `zl-platform` | **M2（已完成）**：`Key` 新增 `Back/Forward/Reload/HomePage`；`win32.rs` 用 `GetKeyState(VK_MENU)` 翻译 Alt+←/→/Home、F5。新增 `unsafe` 仍只在 `win32.rs`。M5：`quota.rs`、`window_set.rs`；M6：`Window::wait_event(timeout)`；M8：`entropy()`；`stub.rs` 同步占位 | M2/M5/M6/M8 | 无 |
+| `zhulong` | **M1（已完成）**：`load_file`、`run_window` 增加 `text: &dyn TextEngine` 参数；`TextEngineChoice`、`resolve_text_engine`、`load_font`、`FONT_CANDIDATES`，CLI `--font`。**M2（已完成，B12）**：`BrowserShell`、`shell_canvas`、`default_home`、`TOOLBAR_HEIGHT`、`ToolbarButton`、`Key`/`ShellCommand` 翻译、`resolve_link`；`tests/browser_shell.rs`、`tests/render_regression.rs` + 快照；M3：`open` 支持 `http://`；M5：`task` 子命令、`taskcenter` 命令；M6：`--no-js`；M7：`kb` 子命令；M8：`api` 子命令 | M1/M2/M3–M8 | 无 |
 
 ### 3.2 新增 crate
 
@@ -556,13 +558,13 @@ pub trait HostContext {
 | crate | 文件 | 里程碑 |
 | --- | --- | --- |
 | `zl-text` | `src/sfnt.rs` `src/glyf.rs` `src/cmap.rs` `src/raster.rs` `src/shape.rs` `src/truetype.rs`；测试 `tests/fixture.rs` `tests/paint_blend.rs` `tests/system_fonts.rs` `tests/support/tiny_font.rs`（夹具生成器）`tests/fixtures/tiny.ttf` `examples/gen_tiny_fixture.rs` | M1（已落地） |
-| `zl-css` | `src/position.rs` `src/flex.rs` `tests/selector_parse.rs` | M2/M7 |
-| `zl-layout` | `src/margin.rs` `src/float.rs` `src/positioned.rs` `src/flex.rs` `src/overflow.rs` `src/table.rs` `src/incremental.rs` | M2/M4 |
+| `zl-css` | `src/position.rs` `src/flex.rs`（**M2 已落地**）；`tests/selector_parse.rs`（M7） | M2/M7 |
+| `zl-layout` | `src/margin.rs` `src/float.rs` `src/positioned.rs` `src/flex.rs` `src/overflow.rs`（**M2 已落地**）；`src/table.rs`（**B09 延后，本轮未创建**）；`src/incremental.rs`（M4） | M2/M4 |
 | `zl-dom` | `src/dirty.rs` `src/path.rs` | M4/M7 |
 | `zl-html` | `src/scripts.rs` | M6 |
-| `zl-engine` | `src/styled.rs` `src/paint.rs` | M5 |
-| `zl-paint` | `src/region.rs` | M4 |
-| `zl-platform` | `src/quota.rs` `src/window_set.rs`（`win32.rs`、`stub.rs` 修改） | M5/M6/M8 |
+| `zl-engine` | `src/styled.rs` `src/paint.rs`（M5；M2 直接在 `src/lib.rs` 改 `Page` 的视口/滚动/命中，未新建文件） | M5 |
+| `zl-paint` | `src/region.rs`（M4；M2 裁剪/滚动条占位/平移直接落在 `src/lib.rs`） | M4 |
+| `zl-platform` | `src/quota.rs` `src/window_set.rs`（M5/M6/M8）；M2 在 `src/lib.rs`、`src/win32.rs`、`src/stub.rs` 修改（`Key` 四个新枚举与翻译），无新增文件 | M2/M5/M6/M8 |
 | `zl-inflate` | `src/lib.rs` `src/huffman.rs` `src/gzip.rs` `tests/vectors.rs` | M3 |
 | `zl-net` | `src/lib.rs` `src/url.rs` `src/mime.rs` `src/charset.rs` `src/headers.rs` `src/cookie.rs` `src/http.rs` `src/tls.rs`（可选）`tests/http_server.rs` | M3 |
 | `zl-principal` | `src/lib.rs` `src/policy.rs` `src/approval.rs` `src/token.rs` | M3/M5/M8 |
@@ -584,7 +586,8 @@ pub trait HostContext {
 | `zl-wasm` | `src/lib.rs` `src/host.rs` `src/component.rs` `src/meter.rs` | M8 |
 | `zl-node` | `src/lib.rs` `src/registry.rs` `src/migrate.rs` | M9 |
 | `zhulong-node` | `src/main.rs` | M9 |
-| `zhulong` | `src/task_cmd.rs` `src/kb_cmd.rs` `src/api_cmd.rs` `src/taskcenter_app.rs` `tests/cli_compat.rs` `tests/headless_parity.rs` `tests/render_regression.rs` `tests/snapshots/*.png` | M3–M8 |
+| `zhulong` | `tests/render_regression.rs`、`tests/snapshots/*.png`（**B10 已落地，10 页基线**）、`tests/browser_shell.rs`（**B12 已落地**）（M2；`src/lib.rs`、`src/main.rs` 直接修改）；`src/task_cmd.rs` `src/kb_cmd.rs` `src/api_cmd.rs` `src/taskcenter_app.rs` `tests/cli_compat.rs` `tests/headless_parity.rs`（M3–M8） | M2/M3–M8 |
+| `examples/`（仓库根） | `index.html`（中文首页）、`m2-margin.html`、`m2-position.html`、`m2-float.html`、`m2-flex.html`、`m2-overflow.html`、`m2-inline.html`（**B10/B12 已落地，6 个 M2 展示页 + 首页**） | M2 |
 
 ---
 
@@ -945,6 +948,73 @@ impl KnowledgeBase {
 }
 ```
 
+### 5.5 M2 布局与浏览器外壳接口（已落地，v1.2 追记）
+
+M2 只改现有 crate，没有引入新的 trait/类型层次；本节记录工程师已落地、后续里程碑必须沿用的四个接口约定（均已在源码核对）。
+
+**（1）布局入口：M1 兼容签名 + 精确视口签名。**
+
+```rust
+// zl-layout/src/lib.rs
+/// 视口高度默认 600，保持 M1 四参调用不变。
+pub fn layout(dom: &Dom, styles: &StyleTree, viewport_width: f32, text: &dyn TextEngine) -> LayoutTree;
+/// 需要精确视口高度时用（固定定位、vh、窗口）。
+pub fn layout_viewport(dom: &Dom, styles: &StyleTree, viewport_width: f32, viewport_height: f32, text: &dyn TextEngine) -> LayoutTree;
+```
+
+约定：`layout` 只是 `layout_viewport(..., 600.0, ...)` 的薄封装；所有新代码（引擎、窗口、测试）一律用 `layout_viewport`。`Page::relayout` / `Page::set_viewport` 用 `self.viewport.{width,height}` 调 `layout_viewport`，视口变化会重算依赖 `vw/vh` 的样式再布局。M1 的四参调用方（旧测试、`layout` CLI 子命令）不必改。
+
+**（2）引擎侧滚动与命中（M2 新增）。**
+
+```rust
+// zl-engine/src/lib.rs
+impl Page {
+    pub fn clamp_scroll(&self, scroll: (f32, f32)) -> (f32, f32);                       // 限制在 [0, content - viewport]
+    pub fn paint(&self, canvas: &mut Canvas, scroll: (f32, f32), text: &dyn TextEngine, background: Color);
+    pub fn hit_test(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<Hit>;          // 命中测试跳过被 clip 的区域
+    pub fn link_at(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<String>;
+}
+```
+
+约定：`scroll` 一律用**页面坐标元组 `(dx, dy)`**，负值由 `clamp_scroll` 夹到 0；绘制、命中、链接拾取三者共用同一个 `scroll`，避免「看到的位置」与「点到的元素」错位。裁剪盒 `Fragment.clip` 在绘制（`zl-paint`）与命中（`Page::hit`）两侧都生效（B07）。
+
+**（3）浏览器外壳：状态在 Rust 侧，窗口层只投递事件与贴画布。**
+
+```rust
+// zhulong/src/lib.rs
+pub const TOOLBAR_HEIGHT: u32 = 48;                       // 工具栏高度（CSS px），内容视口 = 窗口高 - 48
+pub fn default_home() -> PathBuf;                         // zhulong open 省略文件名时打开 examples/index.html
+pub enum ToolbarButton { Back, Forward, Reload, Home }
+pub enum Key { Up, Down, PageUp, PageDown, Home, End, Escape, Back, Forward, Reload, HomePage }
+pub enum ShellCommand { None, Repaint, Quit }
+
+pub struct BrowserShell { /* page, path, history(Vec, 上限 100), index, scroll, width, height, status */ }
+impl BrowserShell {
+    pub fn open(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<BrowserShell, String>;
+    pub fn resize(&mut self, width: u32, height: u32, text: &dyn TextEngine);           // 内容视口高 = 窗口高 - TOOLBAR_HEIGHT
+    pub fn wheel(&mut self, delta: i32) -> bool;                                       // 仅内容区；返回是否需重绘
+    pub fn key(&mut self, key: Key, text: &dyn TextEngine) -> ShellCommand;
+    pub fn mouse_down(&mut self, x: f32, y: f32, text: &dyn TextEngine) -> bool;
+    pub fn navigate(&mut self, target: &Path, text: &dyn TextEngine, push: bool);        // push 时截断前进分支并压栈（上限 100）
+    pub fn go_back(&mut self, text: &dyn TextEngine);
+    pub fn go_forward(&mut self, text: &dyn TextEngine);
+    pub fn reload(&mut self, text: &dyn TextEngine);
+    pub fn home(&mut self, text: &dyn TextEngine);
+    pub fn render(&self, text: &dyn TextEngine) -> Canvas;                              // 合成工具栏 + 内容
+}
+
+/// 纯绘制函数：把工具栏与网页内容合成一张画布，窗口上屏与截图回归共用。
+pub fn shell_canvas(page: &Page, path: &Path, scroll: (f32, f32), width: u32, height: u32,
+                    text: &dyn TextEngine, status: Option<&str>, history_flags: (bool, bool)) -> Canvas;
+```
+
+约定：
+- `BrowserShell.render()` 必须委托给 `shell_canvas()`，窗口层不得另写一套合成逻辑；`tests/browser_shell.rs` 与人工截图（`WRITE_BROWSER_SHOT=1`）走同一函数，保证「看到的」与「测到的」一致。
+- **快捷键**：`Alt+←` 后退、`Alt+→` 前进、`F5` 刷新、`Alt+Home` 首页、`Esc` 退出；`↑↓` 滚动、`PgUp/PgDn` 翻页、`Home/End` 顶/底。四个导航键在 `zl-platform::Key` 中是新枚举，`win32.rs` 通过 `GetKeyState(VK_MENU)` 读 Alt 状态翻译（`WM_KEYDOWN` 不带 Alt 位）；`stub.rs` 同步占位。
+- **历史栈**：`Vec<PathBuf>` + `index`，上限 100；`navigate(push=true)` 先截断 `index+1` 之后的前进分支再压栈，超限时丢头部；后退/前进/刷新用 `push=false`（不改栈）。
+- **链接**：`resolve_link` 把 `http/https///javascript:/#` 归为 `Resolved::Remote`（当前只提示「暂不支持网络」，留待 M3），其余按当前页父目录解析为本地路径。
+- **边界**：此外壳是「最小可看」外壳，不是 PRD 的任务中心；任务中心仍在 M5（E17），两者区别见 §2.8 的 v1.2 澄清。
+
 ---
 
 ## 6. 调用流程
@@ -1107,19 +1177,37 @@ sequenceDiagram
 
 ### 7.2 M2 布局
 
-| 编号 | 任务 | 涉及文件 | 要做的事 | 验收 | 依赖 |
-| --- | --- | --- | --- | --- | --- |
-| B01 | 外边距合并 | `zl-layout/src/margin.rs`、`src/lib.rs` | 相邻块级盒子垂直外边距合并；父/首尾子合并；`height:auto` 容器；负外边距 | 单测：兄弟 16+16 → 16；父子合并；`inline-block` 不合并。更新现有测试里「尚不合并」的断言 | — |
-| B02 | 定位类属性解析 | `zl-css/src/position.rs`、`src/style.rs`、`src/lib.rs` | `position`、四边偏移、`z-index`、`vertical-align`、`visibility` 进入 `Style`；`longhands!` 表登记 | 单测：解析与继承性 | — |
-| B03 | 相对/绝对/固定定位 | `zl-layout/src/positioned.rs`、`src/lib.rs` | 包含块判定（最近 `position != static` 的祖先 / 初始包含块 = 视口）；`relative` 偏移；`absolute/fixed` 脱流；绘制顺序按 `z-index` 再按树序 | 单测：绝对定位盒子不影响兄弟高度；固定定位以视口为包含块；PNG 基线新增一例 | B02 |
-| B04 | 浮动 | `zl-layout/src/float.rs` | `float: left/right` 脱流、行盒绕排、`clear` | 单测：文字绕排位置；`clear: both` 后盒子落到浮动之下 | B01 |
-| B05 | flex 属性解析 | `zl-css/src/flex.rs`、`src/style.rs` | `Display::Flex`；`flex-direction/flex-wrap/flex-grow/flex-shrink/flex-basis/justify-content/align-items/gap` | 单测：解析；`display: flex` 不再映射到 `Block` | B02 |
-| B06 | 单轴 flex 布局 | `zl-layout/src/flex.rs` | row/column，`nowrap` 与 `wrap`，剩余空间按 grow 分配、`align-items`、`gap` | 单测：三盒子等分；`space-between`；wrap 换行 | B05 B01 |
-| B07 | 溢出与滚动容器（P1） | `zl-layout/src/overflow.rs`、`zl-paint/src/region.rs` | `overflow: auto/hidden/scroll` 裁剪（`Fragment.clip: Option<Rect>`），`Page::hit_test` 跳过被裁剪区域；滚动条先画占位矩形 | 单测：裁剪区域不命中；PNG 基线 | B03 |
-| B08 | 小属性补齐 | `zl-layout/src/lib.rs`、`zl-css/src/ua.rs` | `vertical-align: top/middle/baseline/bottom` 作用于 `inline-block`；`<button>` 的 UA 样式 | 单测：两个不同高度的 `inline-block` 顶对齐；`examples/demo.html` 的 `.column` 两列顶对齐（M0 起右列下沉，B10 基线据此更新） | B02 |
-| B09 | 表格布局（P2，可延后） | `zl-layout/src/table.rs` | `table/tr/td` 列宽均分、`th` 加粗居中；`rowspan/colspan` 占位 | 单测 + PNG 基线 | B01 |
-| B10 | 渲染回归基线 | `zhulong/tests/render_regression.rs`、`tests/snapshots/*.png` | 对 `examples/*.html` 与新增 6 个页面渲染整页 PNG，与基线逐字节比较；`UPDATE_SNAPSHOTS=1` 更新 | `cargo test -p zhulong` 通过；任何布局改动触碰基线必须显式更新 | A05 B11 |
-| B11 | 断行机会修正 | `zl-layout/src/lib.rs`（`split_text`、`lines`） | M0 既有行为（v1.0 漏列）：断行器把每个「词」都当作断行机会，相邻行内元素的文本之间没有空白时也会断开。改为：只在可折叠空白处与 CJK 字符之间断行；ASCII 标点 `,.;:!?)]}` 不出现在行首、`([{` 不出现在行尾（并入 `no_break_before / no_break_after`）；行首不保留空格 | 单测：`<span>rgb()</span>, <span>hsl()</span>` 在列宽刚好卡在 `rgb()` 之后时，逗号留在上一行（M0 起 `demo.html` 右列出现「, hsl()」另起一行）；`a,<b>b</b>` 不在逗号后断开；行首无空格 | — |
+> **状态：B01–B08、B10、B11 已完成；B09 按指令延后（本轮范围外）；B12 为 v1.2 追记的最小浏览器外壳，已完成。** 工程师交付 `979b0e7`（214 测试）→ QA 复核发现 10 条源码缺陷（独立测试 67 例）→ 工程师修复于 `5f55ebf`：**281 个测试 / 0 失败 / 1 忽略**。`状态` 列为 v1.2 新增；实现与 v1.1 设计的偏差已由架构师逐项裁定（裁定记录见表后 §7.2「M2 实现偏差裁定」，共 11 项，第 11 项为 QA 复核后追加）。
+
+| 编号 | 任务 | 涉及文件 | 要做的事 | 验收 | 依赖 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| B01 | 外边距合并 | `zl-layout/src/margin.rs`、`src/lib.rs` | 相邻块级盒子垂直外边距合并；父/首尾子合并；`height:auto` 容器；负外边距 | 单测：兄弟 16+16 → 16；父子合并；`inline-block` 不合并。更新现有测试里「尚不合并」的断言 | — | 已完成 |
+| B02 | 定位类属性解析 | `zl-css/src/position.rs`、`src/style.rs`、`src/lib.rs` | `position`、四边偏移、`z-index`、`vertical-align`、`visibility` 进入 `Style`；`longhands!` 表登记 | 单测：解析与继承性 | — | 已完成 |
+| B03 | 相对/绝对/固定定位 | `zl-layout/src/positioned.rs`、`src/lib.rs` | 包含块判定（最近 `position != static` 的祖先 / 初始包含块 = 视口）；`relative` 偏移；`absolute/fixed` 脱流；绘制顺序按 `z-index` 再按树序 | 单测：绝对定位盒子不影响兄弟高度；固定定位以视口为包含块；PNG 基线新增一例 | B02 | 已完成 |
+| B04 | 浮动 | `zl-layout/src/float.rs` | `float: left/right` 脱流、行盒绕排、`clear` | 单测：文字绕排位置；`clear: both` 后盒子落到浮动之下 | B01 | 已完成（行首区间近似，见裁定 7） |
+| B05 | flex 属性解析 | `zl-css/src/flex.rs`、`src/style.rs` | `Display::Flex`；`flex-direction/flex-wrap/flex-grow/flex-shrink/flex-basis/justify-content/align-items/gap` | 单测：解析；`display: flex` 不再映射到 `Block` | B02 | 已完成（reverse 仅解析，见裁定 4） |
+| B06 | 单轴 flex 布局 | `zl-layout/src/flex.rs` | row/column，`nowrap` 与 `wrap`，剩余空间按 grow 分配、`align-items`、`gap` | 单测：三盒子等分；`space-between`；wrap 换行 | B05 B01 | 已完成（限制见裁定 4） |
+| B07 | 溢出与滚动容器（P1） | `zl-layout/src/overflow.rs`、`zl-paint/src/lib.rs`（原设计 `zl-paint/src/region.rs` 未新建） | `overflow: auto/hidden/scroll` 裁剪（`Fragment.clip: Option<Rect>`），`Page::hit_test` 跳过被裁剪区域；滚动条先画占位矩形 | 单测：裁剪区域不命中；PNG 基线 | B03 | 已完成（仅占位+裁剪+窗口页面滚动，见裁定 3） |
+| B08 | 小属性补齐 | `zl-layout/src/lib.rs`、`zl-css/src/ua.rs` | `vertical-align: top/middle/baseline/bottom` 作用于 `inline-block`；`<button>` 的 UA 样式 | 单测：两个不同高度的 `inline-block` 顶对齐；`examples/demo.html` 的 `.column` 两列顶对齐（M0 起右列下沉，B10 基线据此更新） | B02 | 已完成（button 无 `text-align:center`，见裁定 5） |
+| B09 | 表格布局（P2，可延后） | `zl-layout/src/table.rs`（本轮未创建） | `table/tr/td` 列宽均分、`th` 加粗居中；`rowspan/colspan` 占位 | 单测 + PNG 基线 | B01 | **本轮延后（裁定 1，排期见 N16）** |
+| B10 | 渲染回归基线 | `zhulong/tests/render_regression.rs`、`tests/snapshots/*.png` | 对 `examples/*.html` 与新增 6 个页面渲染整页 PNG，与基线逐字节比较；`UPDATE_SNAPSHOTS=1` 更新 | `cargo test -p zhulong` 通过；任何布局改动触碰基线必须显式更新 | A05 B11 | 已完成（夹具字体口径，见裁定 6） |
+| B11 | 断行机会修正 | `zl-layout/src/lib.rs`（`split_text`、`lines`） | M0 既有行为（v1.0 漏列）：断行器把每个「词」都当作断行机会，相邻行内元素的文本之间没有空白时也会断开。改为：只在可折叠空白处与 CJK 字符之间断行；ASCII 标点 `,.;:!?)]}` 不出现在行首、`([{` 不出现在行尾（并入 `no_break_before / no_break_after`）；行首不保留空格 | 单测：`<span>rgb()</span>, <span>hsl()</span>` 在列宽刚好卡在 `rgb()` 之后时，逗号留在上一行（M0 起 `demo.html` 右列出现「, hsl()」另起一行）；`a,<b>b</b>` 不在逗号后断开；行首无空格 | — | 已完成 |
+| B12 | 最小浏览器外壳（v1.2 追记） | `zhulong/src/lib.rs`、`src/main.rs`、`zl-platform/src/{lib,win32,stub}.rs`、`zhulong/tests/browser_shell.rs`、`examples/index.html`、`examples/m2-*.html` | `zhulong open` 省略文件名默认打开 `examples/index.html`；工具栏高 48（后退/前进/刷新/首页 + 地址栏）；内容视口高 = 窗口高 − 48；历史栈上限 100；快捷键 Alt+←/→、F5、Alt+Home、Esc；`Key` 新增四枚举、`win32.rs` 用 `GetKeyState(VK_MENU)` 翻译；`BrowserShell` 与 `shell_canvas()`（窗口与截图共用合成） | `tests/browser_shell.rs`：视口扣工具栏、历史导航、快捷键、按钮命中、截图复用；`WRITE_BROWSER_SHOT=1` 产出 `output/browser.png` | A05 B08 B10 B11 | 已完成 |
+
+#### M2 实现偏差裁定（2026-11-26，架构师）
+
+逐项核对工程师 `979b0e7` 交付与源码后的裁定；「满足/不满足」均按 v1.1 各任务**原验收文字**口径判定，不事后加码。第 1–7 项核对 `979b0e7`；第 11 项为 QA 复核（67 例）发现缺陷、工程师以 `5f55ebf` 修复后追加的取舍裁定（团队内部编号第 8–10 项对应 QA 报出的源码缺陷修复，非设计偏差、不单列于此，其中结构性约定见 §9.10）。
+
+| # | 偏差 / 报告点 | 裁定 | 理由与后续约束 |
+| --- | --- | --- | --- |
+| 1 | B09 表格按指令延后，README 已说明，`table.rs` 未创建 | **接受，本轮范围外** | B09 原优先级即 P2「可延后」，且不阻塞 M2 其余任务：依赖图里 B09 无下游任务，G05 的表格语义提取走 DOM 启发式、不依赖布局表格。README「限制」段与 §4、§7.10 已标注。排期建议见 N16；在补齐前 `table/tr/td` 按普通块级显示、`rowspan/colspan` 不生效属预期 |
+| 2 | 保留 `layout(dom, styles, width, text)`（视口高默认 600），新增 `layout_viewport(...)` | **接受，写入接口约定** | 已核对 `zl-layout/src/lib.rs:1058–1063`：旧签名是 `layout_viewport(..., 600.0, ...)` 的薄封装，M1 调用方零改动；`Page::relayout` 用真实视口高调新签名，固定定位/vh 才正确。约定写入 §5.5(1)：新代码一律用 `layout_viewport`，薄封装只为兼容 |
+| 3 | `overflow:auto/scroll` 只画滚动条占位与裁剪，不提供拖动/容器内独立滚动；页面级滚动由窗口负责 | **满足 B07 原验收，不计偏差；限制记为风险 R14** | B07 原验收只要求「裁剪（`Fragment.clip`）+ `Page::hit_test` 跳过被裁剪区域 + 滚动条先画占位矩形」，**未要求拖动或容器内独立滚动**；三项均已核对落地（`zl-layout/src/overflow.rs`、`zl-paint/src/lib.rs`、`zl-engine/src/lib.rs::hit`）。页面级滚动由 `BrowserShell::wheel/key` 经 `Page::clamp_scroll` 承担，符合设计。用户预期落差（误以为能拖容器内滚动条）写入 R14；是否补真正滚动容器见 N16 |
+| 4 | flex 的 `row-reverse/column-reverse/wrap-reverse` 已解析但布局按正向；`align-self` 未实现 | **接受为已知限制，满足 B06 原验收；记为风险 R15** | B06 原验收只有 row/column、nowrap/wrap、grow、`align-items`、gap，未列 reverse 与 align-self，故按验收为完成。已核对 `zl-css/src/flex.rs` 解析三个 reverse 值、`zl-layout/src/flex.rs` 按 `is_row()` 正向排布且交叉轴只读 `style.align_items`。建议：与 B09 同批在「M2 补齐窗口」处理（reverse 只需反转行内顺序/交叉轴起点，align-self 在交叉轴分支按 item 覆盖，量级小），不新增任务编号、作为 B06 尾部工作；不阻塞 M3，排期见 N16 |
+| 5 | UA 的 `<button>` 未设 `text-align:center`，去掉后宽度 = 内容+padding+border | **接受 M2 取舍（有条件）；记为风险 R16、待明确 N17** | 已核对 `zl-css/src/ua.rs`：button 规则无 `text-align`；`intrinsic_width()`（`zl-layout/src/lib.rs:732`）用子片段 `rect.right()` 减内容区左边界来估固有宽，`lines()` 的 `TextAlign::Center` 会先把文字右移 `(available - line_width)/2`，若 button 居中，shrink-to-fit 会按「居中后的位置」估算而把按钮拉宽——工程师的判断成立。对 `width:auto` 的按钮，居中与左对齐的视觉宽度相同（居中只在盒宽 > 内容时有意义），故 M2 去掉 center 无可见损失。**约定**：后续修正 `intrinsic_width` 为「按 `TextAlign::Start` 口径测量」后，恢复 button 的 `text-align:center`（贴近 CSS/浏览器默认），时机见 N17 |
+| 6 | 渲染基线用仓库内程序化夹具字体（中文是方框）；`output/browser.png` 与人工渲染用系统 simhei（中文正常） | **接受，写入测试约定** | 两类产物用途不同、不矛盾：回归基线要求跨机器逐字节一致，必须用入库的 `tests/fixtures/tiny.ttf`（§9.9）；人工展示/截图追求可读中文，用系统字体。约定写入 §9.9：快照只在夹具字体下比字节，CJK 字形正确性由 `zl-text` 的系统字体测试覆盖（环境不满足则跳过），不靠 PNG 基线。记为已知限制 R17 |
+| 7 | 浮动绕排为可用近似：按行首的浮动重叠区间收窄整行，不做逐行盒的精确高度迭代 | **接受为已知取舍，记为风险 R18** | 已核对 `zl-layout/src/float.rs::insets` 与 `lib.rs::lines`：`line_ready` 时在行首按 `strut_height` 取一次左右内缩并收窄整行，不在每个行内盒处按浮动实际底边迭代。对 M2 展示页与常见左图右文足够；复杂「同一行内浮动高度不一 + 多行混排」可能比规范多留白。近似口径与后续迭代触发条件写入 R18 |
+| 11 | 浮动子盒撑高父容器高度：M2 采用 clearfix 式默认（父高 = 浮动高度），不按 CSS 2.1 非 BFC 的 0 高度；QA 测试名 `qa_float_expands_parent_height_by_m2_clearfix_default` | **接受为已知取舍，记为风险 R19（独立于 R18 的绕排近似）** | 已核对 `crates/zl-layout/tests/qa_m2.rs` 的 `qa_float_expands_parent_height_by_m2_clearfix_default`：断言 `p` 的 `rect.height == 50.0`（浮动高度），注释写明「M2 采用 clearfix 式默认」。这与 CSS 2.1 中「普通流父块不包含浮动后代、高度为 0」不同，但对以「所见即所得地展示本地页」为目标的 M2 外壳更直观，也避免父容器塌陷导致的重叠。**约定**：M2 及其后直到引入 BFC 概念之前，浮动撑高父容器按此默认；若将来要贴近规范，需先定义哪些父盒建立 BFC，并同步更新 B10 快照与这条 QA 断言（口径变化见 R19） |
 
 ### 7.3 M3 网络 + 网络上下文 v1
 
@@ -1251,9 +1339,13 @@ flowchart LR
         B02 --> B03 --> B07
         B02 --> B05 --> B06
         B02 --> B08
-        B01 --> B09
+        B01 -. "延后 N16" .-> B09
         B11 --> B10
         A05 --> B10
+        B06 --> B12
+        B07 --> B12
+        B08 --> B12
+        B10 --> B12
     end
     subgraph M3[M3 网络]
         C01 --> C04
@@ -1362,6 +1454,8 @@ flowchart LR
     end
 ```
 
+> **v1.2 图注（已落地部分）**：M2 子图中 `B09` 用虚线连 `B01`，表示「前置仍在、本轮不实现、排期见 N16」，不阻塞 M3 及任何下游；`table.rs` 未创建。`B12`（最小浏览器外壳）为 v1.2 追记，依赖 flex/溢出/小属性/回归基线（B06 B07 B08 B10），本轮已完成；它是演示外壳而非任务中心，与 M5 的 E17 边界见 §2.8。A01–B12 中除 B09 外均已落地；C 系列起为未来任务。
+
 ---
 
 ## 8. 依赖包列表
@@ -1462,6 +1556,22 @@ flowchart LR
 - 二进制夹具优先用**零依赖的程序化生成器**产生，不引入第三方或有许可问题的文件：生成器放 `crates/<crate>/tests/support/`，产物入库（如 `zl-text/tests/fixtures/tiny.ttf`），用 `cargo run -p <crate> --example gen_<fixture>` 重新生成，并由测试断言入库文件与生成器输出逐字节一致（`zl-text/tests/fixture.rs`）。
 - 依赖机器环境的测试（如 `zl-text/tests/system_fonts.rs` 找系统字体）在环境不满足时自行跳过并打印原因，不算失败；确实需要桌面会话的才标 `#[ignore]`。
 - 文本相关的测试断言步进与颜色时用夹具字体的字体单位换算（`tiny.ttf` 的 `unitsPerEm = 1000`，字号 1000 时 1 单位 = 1 px），不要依赖系统字体的度量。
+- **渲染回归基线（B10，v1.2 追加）**：`crates/zhulong/tests/render_regression.rs` 对 `examples/index.html` + 三个 M1 页 + 六个 M2 页共 10 页做整页 PNG 逐字节比较，字体**固定用入库的 `zl-text/tests/fixtures/tiny.ttf`**（程序化夹具，中文渲染为方框）——目的是跨机器结果一致，与系统字体无关；布局改动必须用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新基线并把 PNG 一起提交。CJK 字形的视觉正确性**不由这些快照保证**，由 `zl-text` 的系统字体测试覆盖（环境不满足时跳过，不算失败）。
+- **人工展示与截图的字体口径（v1.2）**：`output/browser.png`、`output/*.png` 及人工渲染允许用系统 simhei 等 TrueType 字体让中文正常显示（CLI `--font` 或候选表自动选；见 `resolve_text_engine`）；这与回归基线的夹具字体是两条互不混用的口径——**不要把人工截图覆盖进 `tests/snapshots/`**，也不要用系统字体跑 `render_regression`。
+- **浏览器外壳测试（B12，v1.2 追加）**：`crates/zhulong/tests/browser_shell.rs` 用 `BitmapFont`（确定性）验证工具栏像素、内容视口高 = 窗口高 − `TOOLBAR_HEIGHT`、历史导航、快捷键、按钮命中与 `shell_canvas` 复用；`WRITE_BROWSER_SHOT=1` 时改用系统字体把首页外壳写到 `output/browser.png` 供人工查看（该图不入快照比对）。需要桌面会话的窗口上屏测试仍标 `#[ignore]`。
+- **QA 复核与修正后的基线（v1.2 追加）**：QA 独立测试 67 例（`crates/zl-layout/tests/qa_m2.rs` 47 例 + `crates/zhulong/tests/qa_m2_shell.rs` 20 例）；工程师在 `5f55ebf` 修复 10 条源码缺陷后全仓 281 测试 / 0 失败 / 1 忽略。被修正的断言以新基线为准：`zl-layout/src/lib.rs` 的 `whitespace_between_blocks_takes_no_space` 期望文档高度由错误的 **96** 改为 **80**（两个 `<p>` 的 UA 外边距合并 + 父首尾合并后的真实高度）；受影响的 3 张 B10 快照为 `index.html.png`、`m2-flex.html.png`、`m2-position.html.png`，已随修复提交更新。**约定**：旧断言 96 是错误基线，不要因测试失败把它改回去；任何布局改动若触碰这 3 张快照，用 `UPDATE_SNAPSHOTS=1` 显式更新并说明几何原因。
+
+### 9.10 布局几何与绘制层级约定（v1.2 追加，`5f55ebf` 修复后）
+
+QA 复核暴露的 10 条缺陷多数源于「同一份几何被多处按不同口径解释」。以下四条是修复后固化下来的跨文件约定，`zl-layout`、`zl-paint`、`zl-engine` 必须共同遵守；后续任务（M4 增量、M5 任务中心）不得另立口径。
+
+1. **流几何与视觉几何分离：`Fragment.flow_rect`。** `zl-layout` 的每个 `Fragment` 同时带 `rect`（视觉矩形）与 `flow_rect`（未施加 `relative` 视觉偏移的布局矩形）。`Position::Relative` 只调 `translate()` 平移 `rect` 与子树，**不写回 `flow_rect`**（`zl-layout/src/lib.rs:523–527`）。兄弟外边距合并与 `cursor` 推进一律用 `flow_rect.bottom()`（`:652`、`:662`），不能用 `rect`——否则相对偏移会污染兄弟间距与父高度。`translate()` 同时平移两者（`:120`），根片段/匿名片段构造时两者相等（`:521`、`:620`）。
+
+2. **绘制/命中共用的层级键：`zl_paint::paint_z(&Fragment) -> i32`。** 普通流（`Position::Static`）= 0；定位盒（`position != static`）且 `z-index` 为 auto/0 = 1；显式 `z-index > 0` 按数值顺延（`z + 1`）；负值按原值，仍低于 0 层（`zl-paint/src/lib.rs:250–260`）。**绘制**按 `(paint_z, 树序下标)` 升序（`paint_children`，`:263–269`）；**命中测试严格相反**，按 `(paint_z, 树序下标)` 降序（`zl-engine/src/lib.rs:200–212`，`Reverse`）。两处必须共用 `paint_z`，禁止各自实现一套排序；否则「看到的最上层」与「点到的最上层」会错位。
+
+3. **裁剪盒统一用文档坐标传递；`fixed` 与子树偏移归零。** `paint_fragment` 与 `hit` 的 `clip`/`inherited_clip` 参数始终是**文档坐标**的矩形，交集在文档坐标里算（`zl-paint::intersect_rect`、`zl-engine::intersect_rect`）；比较时才按本层 `dx/dy` 换算：`paint` 把裁剪盒 `translate(ddx, ddy)` 到视口坐标再比较，`hit` 把视口点减 `ddx/ddy` 还原到文档坐标再比较（`zl-paint/src/lib.rs:271–293`、`zl-engine/src/lib.rs:201–229`）。`position: fixed` 的子树把 `ddx/ddy` 归零，滚动不让它漂移（S5）。`Fragment.clip` 与祖先裁剪的交集用 `intersect_rect`，不能先平移再相交。
+
+4. **滚动是绘制/命中的视图变换，不是重新布局。** `Page::paint` / `hit_test` / `link_at` 都接收同一个 `scroll` 元组并在入口做 `clamp_scroll`；布局树始终描述整篇文档，`scroll` 只作为 `dx/dy` 传入上述绘制/命中路径（§5.5(2)）。三者共用同一 `scroll`，禁止某一侧漏加/多加偏移。
 
 ---
 
@@ -1482,6 +1592,12 @@ flowchart LR
 | R11 | 单线程内核 + 阶段阻塞：GUI 在长布局期间卡顿 | 体验（M0 已如此） | M4 增量 + 阶段线程池缓解；窗口事件在阶段之间处理；彻底方案是 M9 进程化 |
 | R12 | 零依赖的 JSON 浮点格式化在不同平台不一致 | 快照逐字节复现 | 先用 Rust 的最短往返格式化并加跨机回放测试；必要时改成定点/字符串编码 |
 | R13 | **合成加粗不改变步进**：`advance/metrics/shape` 不感知 `font-weight`，粗体只是把字形掩码水平膨胀 1/24 em（M1，A05/A06） | 与 CSS 规范有出入（真粗体字形的步进通常不同）：粗体文字略挤，粗体段落的换行位置与浏览器不同；M2 的行内布局与 B10 基线都建立在这个口径上 | M1–M4 接受：膨胀量小，相邻字形不重叠；`MaskKey` 已含 `bold` 位、`draw_styled` 已带 `TextStyle`，以后让 `shape/advance` 接收 `TextStyle` 时布局侧只改调用点。何时改、是否加载真实的粗体 face，见 N15 |
+| R14 | **`overflow:auto/scroll` 只有裁剪 + 滚动条占位，无拖动/容器内独立滚动**（M2，裁定 3；满足 B07 原验收） | 用户看到占位滚动条会误以为可拖动；嵌套滚动容器里的长内容无法单独滚到，只能靠页面级滚动 | M2 接受并如实写进 README 限制段：页面级滚动由 `BrowserShell` 承担；若未来要真滚动容器，需给 `Fragment` 加滚动偏移并在绘制/命中两侧同时换算，工作量按 N16 评估 |
+| R15 | **flex 的 `row/column-reverse`、`wrap-reverse` 只解析不生效，`align-self` 未实现**（M2，裁定 4） | 声明了 reverse 的页面布局方向与规范相反；用 `align-self` 覆盖单个 item 交叉轴对齐的页面显示不一致 | 已核对 `zl-css` 解析齐全、`zl-layout` 按正向排布；M2 按 B06 验收视为完成。建议随 B09 在 M2 补齐窗口处理（见 N16），量级小；任务中心（M5）v1 不依赖这两项 |
+| R16 | **UA `<button>` 无 `text-align:center`，且 `intrinsic_width` 按居中后位置估宽会拉宽按钮**（M2，裁定 5） | `width:auto` 的按钮视觉无差异；但显式宽度/未来依赖固有宽的布局会与主流浏览器默认（按钮文字居中）不同 | M2 去掉 center 规避拉宽；根因是 `intrinsic_width` 用已按对齐偏移的子片段右边界估算。约定先修 `intrinsic_width` 为 `TextAlign::Start` 口径再恢复 center，见 N17 |
+| R17 | **渲染回归基线用夹具字体，中文显示为方框**（M2，裁定 6） | PNG 快照能守住几何/布局回归，但守不住 CJK 字形本身的正确性（缺字、轮廓错） | 明确两条口径：快照只比字节、字体固定 `tiny.ttf`；CJK 正确性交给 `zl-text` 系统字体测试与人工 `output/*.png`；不得用系统字体更新快照（§9.9） |
+| R18 | **浮动绕排按行首区间收窄整行的近似，不做逐盒高度迭代**（M2，裁定 7） | 同一行内浮动高度不一、且跨越多个行盒时，可用宽度按整行统一收窄，可能与规范有额外留白 | M2 接受为可用近似；仅当展示页出现明显不符时再迭代为逐行盒按浮动实际底边计算，触发条件与排期见 N16 |
+| R19 | **浮动撑高父容器用 clearfix 式默认，而非 CSS 2.1 非 BFC 的 0 高度**（M2，裁定 11；QA 复核后固化） | 与 CSS 2.1 规范有出入：期望父容器塌陷为 0 的页面会看到更高父盒；但避免了对本地页常见的「浮动内含块」塌陷与重叠 | M2 及其后引入 BFC 概念之前按此默认（`qa_float_expands_parent_height_by_m2_clearfix_default` 断言父高 = 浮动高）；若将来贴近规范，须先定义哪些父盒建立 BFC，并同步更新 B10 快照与该 QA 断言。与 R18（绕排宽度近似）是两个独立维度，分别跟踪 |
 
 **主要取舍总结**：① 简单优先——单线程内核、阻塞 IPC、每 Task 一个脚本进程；② 隔离优先——`JsEngine`/`LanguageModel`/`ResourceMeter`/`Transport` 四个 trait 把所有可替换件挡在零依赖 crate 之后；③ 诚实标注——配额、内存、性能凡做不到硬保证的地方都在验收里写明。
 
@@ -1506,3 +1622,5 @@ flowchart LR
 | N13 | 时间线产物的保留上限与「落盘即丢」策略 | 长任务内存 | 默认 64 MiB，超出只记摘要；`TaskSpec.timeline_policy` 可配 |
 | N14 | Boa 版本钉死与工具链要求（crates.io 标注 MSRV 1.91.0；Boa 仓库 workspace 自身要求 Rust ≥ 1.95 / edition 2024——两个数字不同，前者才是依赖下限） | 影响 CI 与依赖策略 | 钉 `=0.22.0`；本机 1.100 满足；CI 以 crates.io 的 1.91 为下限、实际用本机工具链；记录到 `docs/dependencies.md` |
 | N15 | 文本引擎何时让 `advance / metrics / shape` 感知 `TextStyle`（真实粗体 / 斜体 face、字距） | 决定 R13 何时消除，以及 M2 布局调用 `advance(text, size)` 的签名要不要现在就留口子 | M2–M4 不动：布局继续调 `advance(text, size)`，`TextStyle` 只到绘制这一步；到需要加载真实粗体 face 时（最早 M5 任务中心，更可能 M8 之后）再加 `shape(text, size, style)` 与对应的 `advance_styled`，`TextStyle` 仍是唯一载体。现在预留只会多一层没人用的参数 |
+| N16 | **M2 补齐窗口的排期**：B09 表格、flex reverse/`align-self`（R15）、真滚动容器（R14）、浮动绕排迭代（R18）何时做 | M2 其余部分已交付，B09 按指令延后；这几项都不阻塞 M3 开工，但越晚做，B10 快照基线更新面越大 | 建议：① B09 与 R15 作为「M2 补齐窗口」排在 **M3 网络之后、M4 增量之前**（M3 不依赖布局表格，且 M4 改布局前先把结构补齐，基线只更新一次）；② R14 真滚动容器工作量较大，单列评估、倾向 M4 之后按需做；③ R18 仅在展示页出现明显不符时再迭代。是否保留补齐窗口由用户拍板，不保留则各项顺延到首次需要时再做 |
+| N17 | **UA `<button>` 居中何时恢复**（R16：先修 `intrinsic_width` 为 `TextAlign::Start` 口径再恢复 `text-align:center`） | 决定 shrink-to-fit 的固有宽口径与按钮默认样式何时对齐 CSS/主流浏览器 | 建议随 R15 的 flex 补齐一并处理（都属于布局测量精度）：把 `intrinsic_width` 按未对齐的文本宽度测量，再给 UA button 规则加回 `text-align:center`，并更新受影响的 B10 快照。M2 维持现状（去掉 center），因 `width:auto` 按钮视觉无差异 |
