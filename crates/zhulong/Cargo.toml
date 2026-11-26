@@ -1,0 +1,17 @@
+[package]
+name = "zhulong"
+description = "Zhulong（烛龙）浏览器内核：命令行工具"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zhulong"
+path = "src/main.rs"
+
+[dependencies]
+zl-engine.workspace = true
+zl-geom.workspace = true
+zl-paint.workspace = true
+zl-platform.workspace = true
+zl-text.workspace = true

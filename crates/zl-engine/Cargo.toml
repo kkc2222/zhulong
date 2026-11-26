@@ -1,0 +1,15 @@
+[package]
+name = "zl-engine"
+description = "Zhulong 浏览器内核：页面流水线（解析→样式→布局→绘制→命中测试）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-geom.workspace = true
+zl-dom.workspace = true
+zl-html.workspace = true
+zl-css.workspace = true
+zl-text.workspace = true
+zl-layout.workspace = true
+zl-paint.workspace = true

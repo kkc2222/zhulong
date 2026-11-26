@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Zhulong demo</title>
+<style>
+    html { background: #f4f1ea; }
+    body { margin: 0 auto; width: 720px; font-size: 16px; color: #222222; }
+    header { background: #1d3557; color: white; padding: 24px 32px; margin-bottom: 16px; }
+    h1 { font-size: 32px; margin: 0 0 8px; }
+    .tagline { color: #ffd166; }
+    .card { background: white; border: 1px solid #d9d4c7; padding: 16px 24px; margin: 0 0 16px; }
+    h2 { font-size: 24px; margin: 0 0 12px; color: #1d3557; }
+    p { margin: 0 0 12px; line-height: 20px; }
+    a { color: #457b9d; }
+    code { background: #eeeeee; }
+    .box { display: inline-block; width: 96px; height: 48px; margin: 0 8px 8px 0; text-align: center; line-height: 48px; }
+    .red { background: #e63946; color: white; }
+    .green { background: #2a9d8f; color: white; }
+    .yellow { background: #ffd166; color: #222222; }
+    .outline { border: 3px dashed #e63946; }
+    .column { display: inline-block; width: 328px; vertical-align: top; }
+    .center { text-align: center; }
+    .wide { width: 100%; background: #a8dadc; padding: 8px 0; }
+    footer { text-align: center; color: #777777; margin: 24px 0; }
+</style>
+</head>
+<body>
+    <header>
+        <h1>Zhulong <span class="tagline">browser engine</span></h1>
+        <p>A rendering pipeline written from scratch in Rust: no unsafe, no dependencies.</p>
+    </header>
+
+    <div class="card">
+        <h2>Boxes and borders</h2>
+        <p>Blocks stack, inline boxes wrap, and borders come in <code>solid</code>, <code>dashed</code> and <code>dotted</code> flavours.</p>
+        <div>
+            <div class="box red">red</div>
+            <div class="box green">green</div>
+            <div class="box yellow">yellow</div>
+            <div class="box outline">outline</div>
+            <div class="box" style="border-top: 4px dotted #1d3557">dotted</div>
+            <div class="box" style="border-left: 6px solid #e07a5f">left</div>
+        </div>
+    </div>
+
+    <div class="card">
+        <h2>Two columns from inline-block</h2>
+        <div class="column">
+            <p><b>Left.</b> Each column is an inline-block with a fixed width, so text wraps independently inside it. Long words like antidisestablishmentarianism break at the box edge.</p>
+        </div><div class="column">
+            <p><b>Right.</b> Colours are parsed from hex, <span style="color: rgb(225, 29, 72)">rgb()</span>, <span style="color: hsl(160, 80%, 40%)">hsl()</span> and named values.</p>
+        </div>
+    </div>
+
+    <div class="card center">
+        <h2>Links</h2>
+        <p>Follow <a href="hello.html">hello.html</a> for the smallest page, or <a href="demo.html">reload this one</a>.</p>
+        <div class="wide">A full-width banner</div>
+    </div>
+
+    <footer>Rendered by Zhulong 0.1</footer>
+</body>
+</html>

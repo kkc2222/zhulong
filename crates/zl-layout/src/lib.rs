@@ -1,0 +1,937 @@
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+//! 布局：把「样式化后的 DOM」变成一棵带绝对坐标的片段（fragment）树。
+//!
+//! 布局是输入的纯函数：不修改 DOM，也不保存可变状态，因此同一份样式树可以在多个线程上
+//! 用不同视口宽度并行布局。输出的 [`LayoutTree`] 是不可变的，绘制与事件命中测试都只读它。
+//!
+//! 已支持：块级堆叠、盒模型（margin / border / padding）、`auto` 外边距居中、
+//! 行内格式化上下文（换行、基线对齐、`<br>`、嵌套行内盒）、`inline-block` 收缩适配、
+//! 中日韩文字按字换行、`text-align`、`min/max-width|height`。
+//!
+//! 尚未支持：外边距合并、浮动、定位、弹性与网格布局、表格、滚动溢出、`white-space: pre`。
+
+use std::fmt;
+
+use zl_css::{Display, Length, LineHeight, Style, StyleTree, TextAlign, WhiteSpace};
+use zl_dom::{Dom, NodeId};
+use zl_geom::{Edges, Rect};
+use zl_text::{FontMetrics, TextEngine};
+
+/// 片段类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FragmentKind {
+    /// 块级元素的盒子。
+    Block,
+    /// 匿名块：包裹夹在块级元素之间的行内内容。
+    AnonymousBlock,
+    /// 行内元素的盒子（跨行时每行一个）。
+    InlineBox,
+    /// 一行里的一段文本。
+    Text,
+}
+
+/// 布局树中的一个节点。
+#[derive(Debug, Clone)]
+pub struct Fragment {
+    /// 片段类型。
+    pub kind: FragmentKind,
+    /// 对应的 DOM 节点；匿名块为 `None`。
+    pub node: Option<NodeId>,
+    /// 计算样式。
+    pub style: Style,
+    /// 边框盒，页面坐标（原点在文档左上角）。
+    pub rect: Rect,
+    /// 外边距（px）。
+    pub margin: Edges<f32>,
+    /// 内边距（px）。
+    pub padding: Edges<f32>,
+    /// 边框宽度（px）。
+    pub border: Edges<f32>,
+    /// 子片段。
+    pub children: Vec<Fragment>,
+    /// 文本内容（仅 [`FragmentKind::Text`]）。
+    pub text: String,
+    /// 基线的 y 坐标（页面坐标）。
+    pub baseline: f32,
+}
+
+impl Fragment {
+    /// 内容盒（去掉内边距和边框）。
+    pub fn content_rect(&self) -> Rect {
+        let x = self.rect.x + self.border.left + self.padding.left;
+        let y = self.rect.y + self.border.top + self.padding.top;
+        Rect::new(x, y, (self.rect.width - self.padding.sum_h() - self.border.sum_h()).max(0.0), (self.rect.height - self.padding.sum_v() - self.border.sum_v()).max(0.0))
+    }
+
+    /// 外边距盒。
+    pub fn margin_box(&self) -> Rect {
+        Rect::new(self.rect.x - self.margin.left, self.rect.y - self.margin.top, self.rect.width + self.margin.sum_h(), self.rect.height + self.margin.sum_v())
+    }
+}
+
+fn zero_edges() -> Edges<f32> {
+    Edges::all(0.0)
+}
+
+fn translate(fragment: &mut Fragment, dx: f32, dy: f32) {
+    fragment.rect = fragment.rect.translate(dx, dy);
+    fragment.baseline += dy;
+    for child in &mut fragment.children {
+        translate(child, dx, dy);
+    }
+}
+
+/// 一棵完成布局的树。
+#[derive(Debug, Clone)]
+pub struct LayoutTree {
+    /// 根片段（代表文档）。
+    pub root: Fragment,
+    /// 文档内容的总宽度（不小于视口宽度）。
+    pub content_width: f32,
+    /// 文档内容的总高度。
+    pub content_height: f32,
+}
+
+impl LayoutTree {
+    /// 先序遍历所有片段。
+    pub fn fragments(&self) -> Vec<&Fragment> {
+        fn walk<'a>(f: &'a Fragment, out: &mut Vec<&'a Fragment>) {
+            out.push(f);
+            for c in &f.children {
+                walk(c, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(&self.root, &mut out);
+        out
+    }
+
+    /// 可读的树形转储，用于调试。
+    pub fn dump(&self) -> String {
+        self.root.to_string()
+    }
+}
+
+impl fmt::Display for LayoutTree {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.root)
+    }
+}
+
+impl fmt::Display for Fragment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn write(f: &mut fmt::Formatter<'_>, frag: &Fragment, depth: usize) -> fmt::Result {
+            let kind = match frag.kind {
+                FragmentKind::Block => "block",
+                FragmentKind::AnonymousBlock => "anon",
+                FragmentKind::InlineBox => "inline",
+                FragmentKind::Text => "text",
+            };
+            let r = frag.rect;
+            write!(f, "{:indent$}", "", indent = depth * 2)?;
+            write!(f, "{kind:6} x={:7.1} y={:7.1} w={:7.1} h={:6.1}", r.x, r.y, r.width, r.height)?;
+            if let Some(node) = frag.node {
+                write!(f, "  #{node:?}")?;
+            }
+            if frag.kind == FragmentKind::Text {
+                write!(f, "  {:?}", frag.text)?;
+            }
+            writeln!(f)?;
+            for c in &frag.children {
+                write(f, c, depth + 1)?;
+            }
+            Ok(())
+        }
+        write(f, self, 0)
+    }
+}
+
+/// 包含块内容区的尺寸。高度未知时为 `None`，此时百分比高度按 `auto` 处理。
+#[derive(Debug, Clone, Copy)]
+struct ContainingBlock {
+    width: f32,
+    height: Option<f32>,
+}
+
+/// 行内内容的最小单位。
+enum Item {
+    /// 文本节点。
+    Text {
+        node: NodeId,
+        text: String,
+    },
+    /// 行内元素。
+    Inline {
+        node: NodeId,
+        children: Vec<Item>,
+    },
+    /// `inline-block`：作为不可分割的整体参与行内排版。
+    Atomic {
+        node: NodeId,
+        style: Box<Style>,
+    },
+    /// `<br>`。
+    Break,
+}
+
+/// 断行时的最小单位。
+enum AtomKind {
+    /// 一个不可再分的词（或一个中日韩字符）。
+    Word(String),
+    /// 折叠后的一个空格。
+    Space,
+    /// 强制换行。
+    Break,
+    /// 已完成布局的 `inline-block`。
+    Atomic(Box<Fragment>),
+}
+
+struct Atom {
+    kind: AtomKind,
+    /// 来源节点（文本节点或行内块元素）。
+    source: Option<NodeId>,
+    style: Style,
+    /// 包裹它的行内元素，由外到内。
+    stack: Vec<NodeId>,
+    width: f32,
+}
+
+/// 文本项是否只含可折叠的空白。
+fn is_collapsible(item: &Item) -> bool {
+    matches!(item, Item::Text { text, .. } if text.chars().all(is_white_space))
+}
+
+fn is_white_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{c}')
+}
+
+/// 是否为中日韩文字：这类文字可以在任意两个字之间断行。
+fn is_cjk(ch: char) -> bool {
+    matches!(ch as u32, 0x2E80..=0x9FFF | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60 | 0x20000..=0x3FFFF)
+}
+
+/// 这些标点不能出现在行首。
+fn no_break_before(ch: char) -> bool {
+    matches!(ch, '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '】' | '」' | '』' | '》' | '〉' | '”' | '’' | '…' | '·')
+}
+
+/// 这些标点不能出现在行尾。
+fn no_break_after(ch: char) -> bool {
+    matches!(ch, '（' | '【' | '「' | '『' | '《' | '〈' | '“' | '‘')
+}
+
+/// 把文本切成「词」与「空格」：连续空白折叠成一个空格，行尾空格丢弃，
+/// 中日韩字符各自成词并遵守简单的行首/行尾禁则。
+fn split_text(text: &str) -> Vec<(String, bool)> {
+    let mut out: Vec<(String, bool)> = Vec::new();
+    let mut word = String::new();
+    let mut pending_space = false;
+    let mut stick = false;
+    for ch in text.chars() {
+        if is_white_space(ch) {
+            if !word.is_empty() {
+                out.push((std::mem::take(&mut word), false));
+            }
+            pending_space = true;
+            stick = false;
+            continue;
+        }
+        if pending_space {
+            out.push((" ".to_string(), true));
+            pending_space = false;
+        }
+        if is_cjk(ch) {
+            if stick || no_break_before(ch) {
+                word.push(ch);
+            } else {
+                if !word.is_empty() {
+                    out.push((std::mem::take(&mut word), false));
+                }
+                word.push(ch);
+            }
+            stick = no_break_after(ch);
+        } else {
+            word.push(ch);
+            stick = false;
+        }
+    }
+    if !word.is_empty() {
+        out.push((word, false));
+    }
+    // 末尾的空格要保留：它后面可能紧跟另一个行内元素，是否落在行尾由断行阶段决定
+    if pending_space {
+        out.push((String::from(" "), true));
+    }
+    out
+}
+
+struct Layouter<'a> {
+    dom: &'a Dom,
+    styles: &'a StyleTree,
+    text: &'a dyn TextEngine,
+}
+
+impl<'a> Layouter<'a> {
+    fn style_of(&self, node: NodeId) -> &'a Style {
+        self.styles.get(node).unwrap_or(&Style::INITIAL)
+    }
+
+    fn resolve(&self, length: Length, basis: f32) -> f32 {
+        match length {
+            Length::Auto => 0.0,
+            Length::Px(v) => v,
+            Length::Percent(p) => basis * p / 100.0,
+        }
+    }
+
+    /// 应用 `min-*` / `max-*` 约束。
+    fn clamp_dim(&self, value: f32, min: Length, max: Length, basis: f32) -> f32 {
+        let value = match max {
+            Length::Auto => value,
+            _ => value.min(self.resolve(max, basis)),
+        };
+        match min {
+            Length::Auto => value,
+            _ => value.max(self.resolve(min, basis)),
+        }
+    }
+
+    /// 行内盒的 (基线偏移, 高度, 字体度量)：高度为行高，基线在其中的位置由半行距决定。
+    fn box_metrics(&self, style: &Style) -> (f32, f32, FontMetrics) {
+        let metrics = self.text.metrics(style.font_size);
+        let content = metrics.ascent + metrics.descent;
+        let line_height = match style.line_height {
+            LineHeight::Normal => content + metrics.line_gap,
+            LineHeight::Number(n) => n * style.font_size,
+            LineHeight::Px(px) => px,
+        };
+        ((line_height - content) / 2.0 + metrics.ascent, line_height, metrics)
+    }
+
+    fn is_block(&self, node: NodeId) -> bool {
+        self.styles.get(node).is_some_and(|s| s.display == Display::Block)
+    }
+
+    /// 布局一个块级盒子。`(x, y)` 是其外边距盒的左上角。
+    fn block(&self, x: f32, y: f32, node: Option<NodeId>, style: &Style, cb: ContainingBlock) -> Fragment {
+        let mut margin = style.margin.map(|m| self.resolve(m, cb.width));
+        let border = style.border_width;
+        let padding = style.padding.map(|p| self.resolve(p, cb.width).max(0.0));
+        let extras_w = border.sum_h() + padding.sum_h();
+
+        let mut content_w = match style.width {
+            Length::Auto => cb.width - margin.sum_h() - extras_w,
+            Length::Px(v) => v,
+            Length::Percent(p) => cb.width * p / 100.0,
+        };
+        content_w = self.clamp_dim(content_w, style.min_width, style.max_width, cb.width).max(0.0);
+        let box_w = content_w + extras_w;
+
+        // `margin: auto`：剩余空间为正时才分配
+        let free = cb.width - box_w - margin.sum_h();
+        if free > 0.0 {
+            match (style.margin.left == Length::Auto, style.margin.right == Length::Auto) {
+                (true, true) => {
+                    margin.left = free / 2.0;
+                    margin.right = free / 2.0;
+                }
+                (true, false) => margin.left = free,
+                (false, true) => margin.right = free,
+                _ => {}
+            }
+        }
+
+        let left = x + margin.left;
+        let inner_x = left + border.left + padding.left;
+        let content_top = y + margin.top + border.top + padding.top;
+
+        let (children, auto_h) = self.children(node, style, content_w, inner_x, content_top, cb.height);
+
+        let mut content_h = match style.height {
+            Length::Px(v) => v,
+            Length::Percent(p) => cb.height.map_or(auto_h, |h| h * p / 100.0),
+            Length::Auto => auto_h,
+        };
+        content_h = self.clamp_dim(content_h, style.min_height, style.max_height, cb.height.unwrap_or(0.0)).max(0.0);
+
+        let baseline = children.first().map_or(content_top, |c| c.baseline);
+        Fragment {
+            kind: if node.is_some() { FragmentKind::Block } else { FragmentKind::AnonymousBlock },
+            node,
+            style: *style,
+            rect: Rect::new(left, y + margin.top, box_w, content_h + border.sum_v() + padding.sum_v()),
+            margin,
+            padding,
+            border,
+            children,
+            text: String::new(),
+            baseline,
+        }
+    }
+
+    /// 布局一个块容器的子内容。返回 (子片段, 自动高度)。
+    fn children(&self, node: Option<NodeId>, style: &Style, width: f32, x: f32, y: f32, cb_height: Option<f32>) -> (Vec<Fragment>, f32) {
+        let kids: &[NodeId] = node.map_or(&[], |n| self.dom.children(n));
+
+        // 纯行内上下文：直接排成若干行
+        if !kids.iter().any(|&k| self.is_block(k)) {
+            let items = self.inline_items(kids);
+            return self.lines(&items, width, x, y, style);
+        }
+
+        // 混合上下文：块级子元素依次向下排，连续的行内内容包进匿名块
+        let anon_style = Style {
+            display: Display::Block,
+            background: zl_geom::Color::TRANSPARENT,
+            width: Length::Auto,
+            height: Length::Auto,
+            min_width: Length::Auto,
+            max_width: Length::Auto,
+            min_height: Length::Auto,
+            max_height: Length::Auto,
+            margin: Edges::all(Length::Px(0.0)),
+            padding: Edges::all(Length::Px(0.0)),
+            border_width: zero_edges(),
+            ..*style
+        };
+
+        let mut out = Vec::new();
+        let mut cursor = y;
+        let mut run: Vec<Item> = Vec::new();
+        let flush = |run: &mut Vec<Item>, cursor: &mut f32, out: &mut Vec<Fragment>| {
+            // 块级盒子之间只含可折叠空白的匿名块不生成（CSS 2.1 §9.2.1.1）
+            if run.is_empty() || run.iter().all(is_collapsible) {
+                run.clear();
+                return;
+            }
+            let items = std::mem::take(run);
+            let (fragments, height) = self.lines(&items, width, x, *cursor, &anon_style);
+            let top = *cursor;
+            let baseline = fragments.first().map_or(top, |f| f.baseline);
+            out.push(Fragment {
+                kind: FragmentKind::AnonymousBlock,
+                node: None,
+                style: anon_style,
+                rect: Rect::new(x, top, width, height),
+                margin: zero_edges(),
+                padding: zero_edges(),
+                border: zero_edges(),
+                children: fragments,
+                text: String::new(),
+                baseline,
+            });
+            *cursor += height;
+        };
+
+        for &k in kids {
+            if self.is_block(k) {
+                flush(&mut run, &mut cursor, &mut out);
+                let frag = self.block(x, cursor, Some(k), self.style_of(k), ContainingBlock { width, height: cb_height });
+                cursor = frag.rect.bottom() + frag.margin.bottom;
+                out.push(frag);
+            } else if let Some(item) = self.inline_item(k) {
+                run.push(item);
+            }
+        }
+        flush(&mut run, &mut cursor, &mut out);
+
+        (out, (cursor - y).max(0.0))
+    }
+
+    /// 把一个行内级节点转成行内内容；不是行内内容（块级或 `display: none`）时返回 `None`。
+    fn inline_item(&self, node: NodeId) -> Option<Item> {
+        if let Some(text) = self.dom.text(node) {
+            return Some(Item::Text { node, text: text.to_string() });
+        }
+        let style = self.styles.get(node)?;
+        match style.display {
+            Display::None | Display::Block => None,
+            Display::InlineBlock => Some(Item::Atomic { node, style: Box::new(*style) }),
+            Display::Inline => {
+                if self.dom.tag(node) == Some("br") {
+                    return Some(Item::Break);
+                }
+                Some(Item::Inline { node, children: self.inline_items(self.dom.children(node)) })
+            }
+        }
+    }
+
+    fn inline_items(&self, nodes: &[NodeId]) -> Vec<Item> {
+        nodes.iter().filter_map(|&n| self.inline_item(n)).collect()
+    }
+
+    /// 布局 `inline-block`：宽度未指定时收缩到内容宽度。
+    fn atomic(&self, node: NodeId, style: &Style, available: f32) -> Fragment {
+        let frag = self.block(0.0, 0.0, Some(node), style, ContainingBlock { width: available, height: None });
+        if style.width != Length::Auto {
+            return frag;
+        }
+        let natural = self.intrinsic_width(&frag);
+        let current = frag.rect.width - frag.padding.sum_h() - frag.border.sum_h();
+        if natural + 0.01 < current {
+            // 包含块宽度 = 内容宽度 + padding + border + margin，否则内边距会被扣两次
+            let extras = frag.padding.sum_h() + frag.border.sum_h() + frag.margin.sum_h();
+            self.block(0.0, 0.0, Some(node), style, ContainingBlock { width: natural + extras, height: None })
+        } else {
+            frag
+        }
+    }
+
+    /// 内容所需的最大宽度（max-content 的近似值）。
+    fn intrinsic_width(&self, frag: &Fragment) -> f32 {
+        let mut right: Option<f32> = None;
+        for child in &frag.children {
+            let r = match child.kind {
+                FragmentKind::Block => child.rect.right() + child.margin.right,
+                _ => self.fragment_right(child),
+            };
+            right = Some(right.map_or(r, |m: f32| m.max(r)));
+        }
+        let origin = frag.rect.x + frag.border.left + frag.padding.left;
+        right.map_or(0.0, |r| (r - origin).max(0.0))
+    }
+
+    fn fragment_right(&self, frag: &Fragment) -> f32 {
+        match frag.kind {
+            FragmentKind::Text => frag.rect.right(),
+            _ => frag.children.iter().map(|c| self.fragment_right(c)).fold(frag.rect.x, f32::max),
+        }
+    }
+
+    fn flatten(&self, items: &[Item], container: &Style, stack: &mut Vec<NodeId>, out: &mut Vec<Atom>, available: f32) {
+        for item in items {
+            match item {
+                Item::Break => out.push(Atom { kind: AtomKind::Break, source: None, style: *container, stack: stack.clone(), width: 0.0 }),
+                Item::Text { node, text } => {
+                    let style = stack.last().map_or(*container, |n| *self.style_of(*n));
+                    for (piece, is_space) in split_text(text) {
+                        let width = self.text.advance(&piece, style.font_size);
+                        let kind = if is_space { AtomKind::Space } else { AtomKind::Word(piece) };
+                        out.push(Atom { kind, source: Some(*node), style, stack: stack.clone(), width });
+                    }
+                }
+                Item::Inline { node, children } => {
+                    stack.push(*node);
+                    self.flatten(children, container, stack, out, available);
+                    stack.pop();
+                }
+                Item::Atomic { node, style } => {
+                    let frag = self.atomic(*node, style, available);
+                    let width = frag.rect.width + frag.margin.sum_h();
+                    out.push(Atom { kind: AtomKind::Atomic(Box::new(frag)), source: Some(*node), style: **style, stack: stack.clone(), width });
+                }
+            }
+        }
+    }
+
+    /// 行内格式化上下文：断行并定位。返回 (片段, 总高度)。
+    fn lines(&self, items: &[Item], width: f32, x: f32, y: f32, container: &Style) -> (Vec<Fragment>, f32) {
+        let mut atoms = Vec::new();
+        self.flatten(items, container, &mut Vec::new(), &mut atoms, width);
+        if atoms.is_empty() {
+            return (Vec::new(), 0.0);
+        }
+
+        // 断行：每一行是 (atom 下标, x 坐标) 的列表
+        let can_wrap = matches!(container.white_space, WhiteSpace::Normal | WhiteSpace::PreLine | WhiteSpace::PreWrap);
+        let mut lines: Vec<Vec<(usize, f32)>> = Vec::new();
+        let mut current: Vec<(usize, f32)> = Vec::new();
+        let mut cursor = 0.0f32;
+        // 行内的空格先挂起：只有后面还有词时才真正占位，落在行尾则丢弃
+        let mut pending_space: Option<(usize, f32)> = None;
+        let mut i = 0;
+        while i < atoms.len() {
+            match atoms[i].kind {
+                AtomKind::Break => {
+                    lines.push(std::mem::take(&mut current));
+                    cursor = 0.0;
+                    pending_space = None;
+                    i += 1;
+                    continue;
+                }
+                AtomKind::Space => {
+                    if !current.is_empty() && pending_space.is_none() {
+                        pending_space = Some((i, cursor));
+                        cursor += atoms[i].width;
+                    }
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+            if !current.is_empty() && can_wrap && cursor + atoms[i].width > width + 0.01 {
+                lines.push(std::mem::take(&mut current));
+                cursor = 0.0;
+                pending_space = None;
+            }
+            // 紧急断行：一个词自己就比行还宽时按字符硬切（至少留一个字符）
+            if can_wrap && current.is_empty() && atoms[i].width > width + 0.01 {
+                if let AtomKind::Word(word) = &atoms[i].kind {
+                    let font_size = atoms[i].style.font_size;
+                    let mut used = 0.0;
+                    let mut split = 0;
+                    for (idx, ch) in word.char_indices() {
+                        let advance = self.text.advance(&ch.to_string(), font_size);
+                        if idx > 0 && used + advance > width + 0.01 {
+                            break;
+                        }
+                        used += advance;
+                        split = idx + ch.len_utf8();
+                    }
+                    if split > 0 && split < word.len() {
+                        let tail = Atom {
+                            kind: AtomKind::Word(word[split..].to_string()),
+                            source: atoms[i].source,
+                            style: atoms[i].style,
+                            stack: atoms[i].stack.clone(),
+                            width: self.text.advance(&word[split..], font_size),
+                        };
+                        atoms[i] = Atom {
+                            kind: AtomKind::Word(word[..split].to_string()),
+                            source: atoms[i].source,
+                            style: atoms[i].style,
+                            stack: atoms[i].stack.clone(),
+                            width: used,
+                        };
+                        atoms.insert(i + 1, tail);
+                    }
+                }
+            }
+            if let Some(space) = pending_space.take() {
+                current.push(space);
+            }
+            current.push((i, cursor));
+            cursor += atoms[i].width;
+            i += 1;
+        }
+        if !current.is_empty() {
+            lines.push(current);
+        }
+
+        // 定位：行盒高度由其中最高的行内盒决定，基线对齐
+        let (strut_baseline, strut_height, _) = self.box_metrics(container);
+        let mut out = Vec::new();
+        let mut top = y;
+        for placed in lines {
+            let mut ascent = strut_baseline;
+            let mut descent = strut_height - strut_baseline;
+            let mut line_width = 0.0f32;
+            for &(i, px) in &placed {
+                let atom = &atoms[i];
+                let (b, h) = match &atom.kind {
+                    AtomKind::Atomic(frag) => {
+                        let outer = frag.rect.height + frag.margin.sum_v();
+                        (outer, outer)
+                    }
+                    _ => {
+                        for &ancestor in &atom.stack {
+                            let (b, h, _) = self.box_metrics(self.style_of(ancestor));
+                            ascent = ascent.max(b);
+                            descent = descent.max(h - b);
+                        }
+                        let (b, h, _) = self.box_metrics(&atom.style);
+                        (b, h)
+                    }
+                };
+                ascent = ascent.max(b);
+                descent = descent.max(h - b);
+                if !matches!(atom.kind, AtomKind::Space) {
+                    line_width = line_width.max(px + atom.width);
+                }
+            }
+            let baseline = top + ascent;
+            let offset = match container.text_align {
+                TextAlign::Center => ((width - line_width) / 2.0).max(0.0),
+                TextAlign::End => (width - line_width).max(0.0),
+                TextAlign::Start => 0.0,
+            };
+            out.extend(self.build(&atoms, &placed, 0, baseline, x + offset));
+            top += ascent + descent;
+        }
+        (out, top - y)
+    }
+
+    /// 按行内元素的嵌套关系，把一行里的原子组装成片段树。`x0` 是这一行的左边缘，
+    /// `placed` 里的 x 是相对它的偏移。
+    fn build(&self, atoms: &[Atom], placed: &[(usize, f32)], level: usize, baseline: f32, x0: f32) -> Vec<Fragment> {
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < placed.len() {
+            let (ai, ax) = (placed[i].0, x0 + placed[i].1);
+            let atom = &atoms[ai];
+            if atom.stack.len() == level {
+                match &atom.kind {
+                    AtomKind::Atomic(frag) => {
+                        let mut frag = (**frag).clone();
+                        // 行内块的基线是它的下外边距边缘
+                        let (dx, dy) = (ax - frag.rect.x, baseline - frag.margin.bottom - frag.rect.bottom());
+                        translate(&mut frag, dx, dy);
+                        out.push(frag);
+                        i += 1;
+                    }
+                    _ => {
+                        // 同一文本节点的相邻原子合并成一个文本片段
+                        let mut text = String::new();
+                        let start = ax;
+                        let mut end = ax;
+                        while i < placed.len() {
+                            let (bj, bx) = (placed[i].0, x0 + placed[i].1);
+                            let b = &atoms[bj];
+                            if b.stack.len() != level || b.source != atom.source {
+                                break;
+                            }
+                            match &b.kind {
+                                AtomKind::Word(w) => text.push_str(w),
+                                AtomKind::Space => text.push(' '),
+                                _ => break,
+                            }
+                            end = bx + b.width;
+                            i += 1;
+                        }
+                        let (b, h, _) = self.box_metrics(&atom.style);
+                        out.push(Fragment {
+                            kind: FragmentKind::Text,
+                            node: atom.source,
+                            style: atom.style,
+                            rect: Rect::new(start, baseline - b, (end - start).max(0.0), h),
+                            margin: zero_edges(),
+                            padding: zero_edges(),
+                            border: zero_edges(),
+                            children: Vec::new(),
+                            text,
+                            baseline,
+                        });
+                    }
+                }
+                continue;
+            }
+            // 行内元素：取这一行里连续属于同一个行内元素的原子
+            let head = atom.stack[level];
+            let start = i;
+            while i < placed.len() && atoms[placed[i].0].stack.len() > level && atoms[placed[i].0].stack[level] == head {
+                i += 1;
+            }
+            let children = self.build(atoms, &placed[start..i], level + 1, baseline, x0);
+            let (_, _, metrics) = self.box_metrics(self.style_of(head));
+            // 行内盒的背景覆盖字体内容区（ascent + descent），而不是整个行高
+            let left = children.first().map_or(ax, |c| c.rect.x);
+            let right = children.last().map_or(ax, |c| c.rect.right());
+            out.push(Fragment {
+                kind: FragmentKind::InlineBox,
+                node: Some(head),
+                style: *self.style_of(head),
+                rect: Rect::new(left, baseline - metrics.ascent, (right - left).max(0.0), metrics.ascent + metrics.descent),
+                margin: zero_edges(),
+                padding: zero_edges(),
+                border: zero_edges(),
+                children,
+                text: String::new(),
+                baseline,
+            });
+        }
+        out
+    }
+}
+
+/// 对样式化后的文档做布局，视口宽度为 `viewport_width`。
+pub fn layout(dom: &Dom, styles: &StyleTree, viewport_width: f32, text: &dyn TextEngine) -> LayoutTree {
+    let layouter = Layouter { dom, styles, text };
+    // 文档根没有自身的样式：用初始值作为包含块
+    let root_style = Style { display: Display::Block, ..Style::INITIAL };
+    let document = dom.document();
+    let (children, height) = layouter.children(Some(document), &root_style, viewport_width, 0.0, 0.0, None);
+    let baseline = children.first().map_or(0.0, |c| c.baseline);
+    LayoutTree {
+        root: Fragment {
+            kind: FragmentKind::Block,
+            node: Some(document),
+            style: root_style,
+            rect: Rect::new(0.0, 0.0, viewport_width, height),
+            margin: zero_edges(),
+            padding: zero_edges(),
+            border: zero_edges(),
+            children,
+            text: String::new(),
+            baseline,
+        },
+        content_width: viewport_width,
+        content_height: height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zl_css::compute_styles;
+    use zl_html::parse;
+    use zl_text::BitmapFont;
+
+    fn layout_html(html: &str, width: f32) -> LayoutTree {
+        let dom = parse(html.as_bytes());
+        let styles = compute_styles(&dom, &[], width, 600.0);
+        layout(&dom, &styles, width, &BitmapFont)
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 0.05
+    }
+
+    #[test]
+    fn blocks_stack_vertically_with_margins() {
+        let tree = layout_html("<div style='width: 200px'><div style='height: 10px'></div><div style='height: 20px; margin-top: 5px'></div></div>", 800.0);
+        let outer = &tree.root.children[0];
+        assert!(close(outer.rect.width, 200.0));
+        assert!(close(outer.rect.height, 35.0));
+        let (a, b) = (&outer.children[0], &outer.children[1]);
+        assert!((close(a.rect.y, 0.0) && close(a.rect.height, 10.0)), "{:?}", a.rect);
+        assert!((close(b.rect.y, 15.0) && close(b.rect.height, 20.0)), "{:?}", b.rect);
+        assert!(close(tree.content_height, 35.0));
+    }
+
+    #[test]
+    fn auto_margins_center_fixed_width() {
+        let tree = layout_html("<div style='width: 100px; height: 10px; margin: 0 auto'></div>", 300.0);
+        let div = &tree.root.children[0];
+        assert!(close(div.rect.x, 100.0), "{:?}", div.rect);
+    }
+
+    #[test]
+    fn padding_and_border_reduce_content_box() {
+        let tree = layout_html("<div style='padding: 10px 20px; border: 5px solid black'><div style='height: 8px'></div></div>", 200.0);
+        let outer = &tree.root.children[0];
+        let inner = &outer.children[0];
+        assert!(close(inner.rect.x, 25.0), "{:?}", inner.rect);
+        assert!(close(inner.rect.y, 15.0));
+        assert!(close(inner.rect.width, 150.0), "200 - 2*(20 + 5)");
+        assert!(close(outer.rect.height, 8.0 + 30.0));
+    }
+
+    #[test]
+    fn text_wraps_at_container_width() {
+        // 16px 点阵字体：每字符步进 12px。"aaa bbb ccc" 在 120px 宽里断成两行
+        let tree = layout_html("<div style='width: 120px'>aaa bbb ccc</div>", 800.0);
+        let div = &tree.root.children[0];
+        assert!(close(div.rect.height, 32.0), "two lines of 16px: {:?}", div.rect);
+        let texts: Vec<&str> = div.children.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["aaa bbb", "ccc"]);
+        assert!(close(div.children[1].rect.y, 16.0));
+    }
+
+    #[test]
+    fn nested_inline_boxes_split_by_line() {
+        // 行高 16px：96px 能放下 ab <b>cd</b> e f，72px 放不下最后一个词
+        let tree = layout_html("<div style='width: 72px'>ab<b>cd</b>e f</div>", 800.0);
+        let div = &tree.root.children[0];
+        assert!(close(div.rect.height, 32.0), "{div}");
+        // 第一行：ab <b>cd</b> e   第二行：f
+        assert_eq!(div.children[0].text, "ab");
+        assert_eq!(div.children[1].kind, FragmentKind::InlineBox);
+        assert_eq!(div.children[1].children[0].text, "cd");
+        assert_eq!(div.children[2].text, "e");
+        assert_eq!(div.children[3].text, "f");
+        assert!(close(div.children[3].rect.y, 16.0));
+    }
+
+    #[test]
+    fn whitespace_between_blocks_takes_no_space() {
+        let tree = layout_html("<div>\n  <p>a</p>\n\n  <p>b</p>\n</div>", 800.0);
+        let div = &tree.root.children[0];
+        // 两个 p 各一行，各带 UA 的 16px 上下外边距；外边距尚不合并，故第二个 p 在 16+16+16+16 = 64
+        assert_eq!(div.children.len(), 2);
+        assert!(close(tree.content_height, 96.0), "{tree}");
+        assert!(close(div.children[1].rect.y, 64.0), "{div}");
+    }
+
+    #[test]
+    fn inline_content_between_blocks_is_wrapped_in_anonymous_block() {
+        let tree = layout_html("<div><p>a</p>loose text<b>!</b><p>b</p></div>", 800.0);
+        let div = &tree.root.children[0];
+        let kinds: Vec<FragmentKind> = div.children.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, vec![FragmentKind::Block, FragmentKind::AnonymousBlock, FragmentKind::Block]);
+        let anon = &div.children[1];
+        assert_eq!(anon.children[0].text, "loose text");
+        assert_eq!(anon.children[1].kind, FragmentKind::InlineBox);
+        // 接在第一个 p 之后：16px 上边距 + 16px 行 + 16px 下边距
+        assert!(close(anon.rect.y, 48.0), "{tree}");
+    }
+
+    #[test]
+    fn inline_block_is_atomic_and_shrinks_to_fit() {
+        let tree = layout_html("<div>x <span style='display: inline-block; padding: 4px; background: red'>hi</span> y</div>", 800.0);
+        let div = &tree.root.children[0];
+        let kinds: Vec<FragmentKind> = div.children.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, vec![FragmentKind::Text, FragmentKind::Block, FragmentKind::Text], "{div}");
+        let atomic = &div.children[1];
+        assert!(close(atomic.rect.width, 24.0 + 8.0), "two 12px glyphs plus padding: {:?}", atomic.rect);
+        assert!(close(atomic.rect.height, 16.0 + 8.0));
+        // 行内块高 24px、基线在其下外边距边缘；文本下伸到基线下 3px，把行高撑到 27px
+        assert!(close(atomic.rect.y, 0.0));
+        assert!(close(div.rect.height, 27.0));
+        assert!(close(div.children[0].rect.y, 11.0), "text sits at the bottom: {:?}", div.children[0].rect);
+    }
+
+    #[test]
+    fn line_break_respects_cjk_rules() {
+        assert_eq!(split_text("你好，世界"), vec![("你".to_string(), false), ("好，".to_string(), false), ("世".to_string(), false), ("界".to_string(), false)]);
+        assert_eq!(split_text("a  \n b  "), vec![("a".to_string(), false), (" ".to_string(), true), ("b".to_string(), false), (" ".to_string(), true)], "trailing space is kept for the line breaker");
+        assert_eq!(split_text("  "), vec![(" ".to_string(), true)]);
+        assert_eq!(split_text("（注）"), vec![("（注）".to_string(), false)]);
+
+        let tree = layout_html("<div style='width: 36px'>中文测试</div>", 800.0);
+        let div = &tree.root.children[0];
+        // 每行放得下三个「豆腐块」步进（12px）
+        let texts: Vec<&str> = div.children.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["中文测", "试"]);
+    }
+
+    #[test]
+    fn text_align_and_line_height() {
+        let tree = layout_html("<div style='width: 200px; text-align: center; line-height: 24px'>ab</div>", 800.0);
+        let div = &tree.root.children[0];
+        assert!(close(div.children[0].rect.x, 88.0), "(200 - 24) / 2: {:?}", div.children[0].rect);
+        assert!(close(div.rect.height, 24.0));
+    }
+
+    #[test]
+    fn space_next_to_inline_elements() {
+        // 文本节点末尾的空格后面紧跟行内元素：空格必须保留
+        let tree = layout_html("<div>ab <b>cd</b> <i>ef</i></div>", 800.0);
+        let div = &tree.root.children[0];
+        assert_eq!(div.children.len(), 4, "{div}");
+        assert_eq!(div.children[0].text, "ab ");
+        assert_eq!(div.children[1].kind, FragmentKind::InlineBox);
+        assert!(close(div.children[1].rect.x, 36.0), "ab + space: {:?}", div.children[1].rect);
+        assert!(close(div.children[2].rect.x, 60.0), "cd + space: {:?}", div.children[2].rect);
+        assert_eq!(div.children[3].children[0].text, "ef");
+
+        // 但落在行尾的空格不占位：第二行从 x=0 开始
+        let tree = layout_html("<div style='width: 60px'>ab <b>c</b> <i>d</i></div>", 800.0);
+        let div = &tree.root.children[0];
+        let last = div.children.last().unwrap();
+        assert!(close(last.rect.x, 0.0), "wrapped to the next line: {div}");
+        assert!(close(div.rect.height, 32.0));
+    }
+
+    #[test]
+    fn overlong_word_is_broken_at_line_edge() {
+        // 每个字符 12px：48px 宽的行放 4 个
+        let tree = layout_html("<div style='width: 48px'>abcdefghij</div>", 800.0);
+        let div = &tree.root.children[0];
+        let texts: Vec<&str> = div.children.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["abcd", "efgh", "ij"], "{div}");        assert!(close(div.rect.height, 48.0));
+        for (i, frag) in div.children.iter().enumerate() {
+            assert!(close(frag.rect.y, 16.0 * i as f32) && close(frag.rect.x, 0.0), "{:?}", frag.rect);
+        }
+    }
+
+    #[test]
+    fn display_none_and_fixed_height() {
+        let tree = layout_html("<div style='height: 50px'><div style='display: none'>gone</div>hi</div>", 800.0);
+        let div = &tree.root.children[0];
+        assert!(close(div.rect.height, 50.0));
+        assert_eq!(div.children.len(), 1);
+        assert_eq!(div.children[0].text, "hi");
+    }
+}

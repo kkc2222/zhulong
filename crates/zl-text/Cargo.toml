@@ -1,0 +1,13 @@
+[package]
+name = "zl-text"
+description = "Zhulong 浏览器内核 - 文本引擎接口、内置点阵字体与手写 TrueType 引擎"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-geom.workspace = true
+
+[dev-dependencies]
+# 只在测试里用 Canvas 验证掩码与合成后的颜色（zl-paint 依赖本 crate，属开发期循环依赖，不进发布依赖图）
+zl-paint.workspace = true

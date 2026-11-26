@@ -1,0 +1,9 @@
+[package]
+name = "zl-html"
+description = "Zhulong 浏览器内核 - HTML 词法分析与 DOM 构建"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-dom.workspace = true

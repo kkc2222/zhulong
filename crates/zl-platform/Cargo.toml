@@ -1,0 +1,9 @@
+[package]
+name = "zl-platform"
+description = "Zhulong 浏览器内核：平台窗口（Win32 上屏与输入事件）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-paint.workspace = true

@@ -1,0 +1,8 @@
+[package]
+name = "zl-dom"
+description = "Zhulong 浏览器内核 - DOM 树（arena 结构）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

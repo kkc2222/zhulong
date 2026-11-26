@@ -1,0 +1,15 @@
+[package]
+name = "zl-layout"
+description = "Zhulong 浏览器内核 - 布局引擎"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-dom.workspace = true
+zl-geom.workspace = true
+zl-css.workspace = true
+zl-text.workspace = true
+
+[dev-dependencies]
+zl-html.workspace = true

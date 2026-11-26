@@ -1,0 +1,1012 @@
+//! 计算样式与层叠（cascade）。
+
+use std::fmt;
+
+use zl_dom::{Dom, NodeId};
+use zl_geom::{Color, Edges};
+
+use crate::color::color_from_value;
+use crate::parser::{parse_inline_declarations, Declaration, Rule, Stylesheet, Unit, Value};
+use crate::selector::Specificity;
+
+/// 长度：百分比留到布局阶段再根据包含块解析。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum Length {
+    /// 由布局决定。
+    #[default]
+    Auto,
+    /// 绝对像素。
+    Px(f32),
+    /// 相对包含块的百分比。
+    Percent(f32),
+}
+
+/// 行高。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LineHeight {
+    /// 由字体度量决定。
+    Normal,
+    /// 无单位数字，相对元素自身的 font-size（可继承）。
+    Number(f32),
+    /// 绝对长度。
+    Px(f32),
+}
+
+/// `display`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Display {
+    /// 行内。
+    #[default]
+    Inline,
+    /// 块级。
+    Block,
+    /// 行内块。
+    InlineBlock,
+    /// 不生成盒子。
+    None,
+}
+
+/// `text-align`。暂不支持 RTL，`start` 等同 `left`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextAlign {
+    /// 左对齐。
+    #[default]
+    Start,
+    /// 居中。
+    Center,
+    /// 右对齐。
+    End,
+}
+
+/// 边框样式。浮雕类样式（groove 等）按实线绘制。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderStyle {
+    /// 无。
+    #[default]
+    None,
+    /// 实线。
+    Solid,
+    /// 虚线。
+    Dashed,
+    /// 点线。
+    Dotted,
+}
+
+/// `white-space`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WhiteSpace {
+    /// 默认：合并空白、正常换行。
+    #[default]
+    Normal,
+    /// 不换行。
+    NoWrap,
+    /// 保留空白、只在换行符处断行。
+    Pre,
+    /// 保留空白、正常换行。
+    PreWrap,
+    /// 合并空白、在换行符处断行。
+    PreLine,
+}
+
+/// 一个元素层叠之后的计算样式。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Style {
+    /// 盒子类型。
+    pub display: Display,
+    /// 文字颜色。
+    pub color: Color,
+    /// 背景色。
+    pub background: Color,
+    /// 字号（px）。
+    pub font_size: f32,
+    /// 字重（CSS `font-weight`，1..=1000；400 常规、700 粗体）。
+    pub font_weight: u16,
+    /// 行高。
+    pub line_height: LineHeight,
+    /// 内容宽度。
+    pub width: Length,
+    /// 内容高度。
+    pub height: Length,
+    /// 最小宽度。
+    pub min_width: Length,
+    /// 最大宽度。
+    pub max_width: Length,
+    /// 最小高度。
+    pub min_height: Length,
+    /// 最大高度。
+    pub max_height: Length,
+    /// 外边距（上右下左）。
+    pub margin: Edges<Length>,
+    /// 内边距。
+    pub padding: Edges<Length>,
+    /// 边框宽度（px）；样式为 none 时恒为 0。
+    pub border_width: Edges<f32>,
+    /// 边框样式。
+    pub border_style: Edges<BorderStyle>,
+    /// 边框颜色。
+    pub border_color: Edges<Color>,
+    /// 文本对齐。
+    pub text_align: TextAlign,
+    /// 空白处理。
+    pub white_space: WhiteSpace,
+}
+
+impl Style {
+    /// 各属性的初始值。
+    pub const INITIAL: Style = Style {
+        display: Display::Inline,
+        color: Color::BLACK,
+        background: Color::TRANSPARENT,
+        font_size: 16.0,
+        font_weight: 400,
+        line_height: LineHeight::Normal,
+        width: Length::Auto,
+        height: Length::Auto,
+        min_width: Length::Auto,
+        max_width: Length::Auto,
+        min_height: Length::Auto,
+        max_height: Length::Auto,
+        margin: Edges::all(Length::Px(0.0)),
+        padding: Edges::all(Length::Px(0.0)),
+        border_width: Edges::all(0.0),
+        border_style: Edges::all(BorderStyle::None),
+        border_color: Edges::all(Color::BLACK),
+        text_align: TextAlign::Start,
+        white_space: WhiteSpace::Normal,
+    };
+
+    /// 新元素的起点：可继承属性取自父元素，其余为初始值。
+    pub fn inherited(parent: Option<&Style>) -> Style {
+        let mut s = Style::INITIAL;
+        if let Some(p) = parent {
+            s.color = p.color;
+            s.font_size = p.font_size;
+            s.font_weight = p.font_weight;
+            s.line_height = p.line_height;
+            s.text_align = p.text_align;
+            s.white_space = p.white_space;
+        }
+        s
+    }
+
+    /// 是否生成盒子。
+    pub fn is_rendered(&self) -> bool {
+        self.display != Display::None
+    }
+}
+
+impl fmt::Display for Style {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let display = match self.display {
+            Display::Inline => "inline",
+            Display::Block => "block",
+            Display::InlineBlock => "inline-block",
+            Display::None => "none",
+        };
+        let c = self.color;
+        let b = self.background;
+        write!(
+            f,
+            "{display}; color: #{:02x}{:02x}{:02x}; background: #{:02x}{:02x}{:02x}{:02x}; font-size: {:.1}px; font-weight: {}",
+            (c.r * 255.0) as u32,
+            (c.g * 255.0) as u32,
+            (c.b * 255.0) as u32,
+            (b.r * 255.0) as u32,
+            (b.g * 255.0) as u32,
+            (b.b * 255.0) as u32,
+            (b.a * 255.0) as u32,
+            self.font_size,
+            self.font_weight
+        )
+    }
+}
+
+/// 每个节点（按下标）的计算样式；非元素节点为 `None`。
+#[derive(Debug, Clone, Default)]
+pub struct StyleTree {
+    styles: Vec<Option<Style>>,
+}
+
+impl StyleTree {
+    /// 元素的计算样式。
+    pub fn get(&self, node: NodeId) -> Option<&Style> {
+        self.styles.get(node.index()).and_then(|s| s.as_ref())
+    }
+
+    /// 节点实际使用的样式：元素用自身样式，文本节点用最近祖先元素的样式。
+    pub fn effective(&self, dom: &Dom, node: NodeId) -> Option<&Style> {
+        let mut cur = Some(node);
+        while let Some(n) = cur {
+            if let Some(s) = self.get(n) {
+                return Some(s);
+            }
+            cur = dom.parent(n);
+        }
+        None
+    }
+}
+
+/// 计算样式时需要的外部信息。
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ctx {
+    /// 元素自身的 font-size（用于 `em`）。
+    pub font_size: f32,
+    /// 父元素的 font-size（用于 font-size 自身的 `em`/`%`）。
+    pub parent_font_size: f32,
+    /// 父元素的 font-weight（用于 `bolder` / `lighter`）。
+    pub parent_font_weight: u16,
+    /// 根元素的 font-size（用于 `rem`）。
+    pub root_font_size: f32,
+    /// 视口宽度。
+    pub viewport_w: f32,
+    /// 视口高度。
+    pub viewport_h: f32,
+    /// 元素当前的 `color`（用于 `currentcolor`）。
+    pub current_color: Color,
+}
+
+// ---------- 值解析 ----------
+
+fn single(v: &[Value]) -> Option<&Value> {
+    match v {
+        [x] => Some(x),
+        _ => None,
+    }
+}
+
+fn px_length(x: &Value, em_basis: f32, percent_basis: f32, ctx: &Ctx) -> Option<f32> {
+    Some(match x {
+        Value::Number(n) => *n,
+        Value::Dimension(n, Unit::Px) => *n,
+        Value::Dimension(n, Unit::Em) => *n * em_basis,
+        Value::Dimension(n, Unit::Rem) => *n * ctx.root_font_size,
+        Value::Dimension(n, Unit::Percent) => *n * percent_basis / 100.0,
+        Value::Dimension(n, Unit::Vw) => *n * ctx.viewport_w / 100.0,
+        Value::Dimension(n, Unit::Vh) => *n * ctx.viewport_h / 100.0,
+        Value::Dimension(n, Unit::Pt) => *n * 4.0 / 3.0,
+        Value::Dimension(n, Unit::Pc) => *n * 16.0,
+        Value::Dimension(n, Unit::Ch | Unit::Ex) => *n * em_basis * 0.5,
+        _ => return None,
+    })
+}
+
+fn length(x: &Value, em_basis: f32, ctx: &Ctx) -> Option<Length> {
+    match x {
+        Value::Dimension(n, Unit::Percent) => Some(Length::Percent(*n)),
+        _ => px_length(x, em_basis, 0.0, ctx).map(Length::Px),
+    }
+}
+
+fn is_keyword(x: &Value, word: &str) -> bool {
+    matches!(x, Value::Ident(k) if k.eq_ignore_ascii_case(word))
+}
+
+fn p_length(v: &[Value], ctx: &Ctx) -> Option<Length> {
+    let x = single(v)?;
+    if is_keyword(x, "auto") || is_keyword(x, "none") {
+        return Some(Length::Auto);
+    }
+    length(x, ctx.font_size, ctx)
+}
+
+fn p_font_size(v: &[Value], ctx: &Ctx) -> Option<f32> {
+    let x = single(v)?;
+    let size = match x {
+        Value::Number(n) => *n,
+        Value::Dimension(n, Unit::Px) => *n,
+        Value::Dimension(n, Unit::Em) => *n * ctx.parent_font_size,
+        Value::Dimension(n, Unit::Percent) => *n * ctx.parent_font_size / 100.0,
+        Value::Dimension(n, Unit::Rem) => *n * ctx.root_font_size,
+        Value::Dimension(n, Unit::Vw) => *n * ctx.viewport_w / 100.0,
+        Value::Dimension(n, Unit::Vh) => *n * ctx.viewport_h / 100.0,
+        Value::Dimension(n, Unit::Pt) => *n * 4.0 / 3.0,
+        Value::Dimension(n, Unit::Pc) => *n * 16.0,
+        Value::Dimension(n, Unit::Ch | Unit::Ex) => *n * ctx.parent_font_size * 0.5,
+        Value::Ident(k) => {
+            let base = ctx.root_font_size;
+            match k.to_ascii_lowercase().as_str() {
+                "xx-small" => base * 0.6,
+                "x-small" => base * 0.75,
+                "small" => base * 0.89,
+                "medium" => base,
+                "large" => base * 1.2,
+                "x-large" => base * 1.5,
+                "xx-large" => base * 2.0,
+                "xxx-large" => base * 3.0,
+                "smaller" => ctx.parent_font_size * 0.83,
+                "larger" => ctx.parent_font_size * 1.2,
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(size.max(0.0))
+}
+
+fn p_line_height(v: &[Value], ctx: &Ctx) -> Option<LineHeight> {
+    let x = single(v)?;
+    match x {
+        Value::Number(n) => Some(LineHeight::Number(n.max(0.0))),
+        // 行高的百分比相对元素自身的 font-size
+        Value::Dimension(..) => px_length(x, ctx.font_size, ctx.font_size, ctx).map(|px| LineHeight::Px(px.max(0.0))),
+        _ if is_keyword(x, "normal") => Some(LineHeight::Normal),
+        _ => None,
+    }
+}
+
+fn p_color(v: &[Value], ctx: &Ctx) -> Option<Color> {
+    p_color_single(single(v)?, ctx)
+}
+
+fn p_color_single(x: &Value, ctx: &Ctx) -> Option<Color> {
+    if is_keyword(x, "currentcolor") {
+        return Some(ctx.current_color);
+    }
+    color_from_value(x)
+}
+
+fn p_margin_single(x: &Value, ctx: &Ctx) -> Option<Length> {
+    if is_keyword(x, "auto") {
+        return Some(Length::Auto);
+    }
+    length(x, ctx.font_size, ctx)
+}
+
+fn p_padding_single(x: &Value, ctx: &Ctx) -> Option<Length> {
+    match length(x, ctx.font_size, ctx)? {
+        Length::Px(px) => Some(Length::Px(px.max(0.0))),
+        Length::Percent(p) => Some(Length::Percent(p.max(0.0))),
+        Length::Auto => None,
+    }
+}
+
+fn p_border_width_single(x: &Value, ctx: &Ctx) -> Option<f32> {
+    if is_keyword(x, "thin") {
+        return Some(1.0);
+    }
+    if is_keyword(x, "medium") {
+        return Some(3.0);
+    }
+    if is_keyword(x, "thick") {
+        return Some(5.0);
+    }
+    px_length(x, ctx.font_size, 0.0, ctx).map(|px| px.max(0.0))
+}
+
+fn p_border_style_single(x: &Value) -> Option<BorderStyle> {
+    let Value::Ident(k) = x else { return None };
+    Some(match k.to_ascii_lowercase().as_str() {
+        "none" | "hidden" => BorderStyle::None,
+        "solid" | "double" | "groove" | "ridge" | "inset" | "outset" => BorderStyle::Solid,
+        "dashed" => BorderStyle::Dashed,
+        "dotted" => BorderStyle::Dotted,
+        _ => return None,
+    })
+}
+
+fn p_display(v: &[Value], _ctx: &Ctx) -> Option<Display> {
+    let x = single(v)?;
+    Some(match x {
+        _ if is_keyword(x, "inline") => Display::Inline,
+        _ if is_keyword(x, "block") || is_keyword(x, "flex") || is_keyword(x, "grid") || is_keyword(x, "flow-root") => Display::Block,
+        // 表格布局尚未实现，先按块级排列
+        _ if is_keyword(x, "list-item") || is_keyword(x, "table") || is_keyword(x, "table-caption") || is_keyword(x, "table-column-group") => Display::Block,
+        _ if is_keyword(x, "inline-block") || is_keyword(x, "inline-flex") || is_keyword(x, "inline-grid") || is_keyword(x, "table-cell") => Display::InlineBlock,
+        _ if is_keyword(x, "none") => Display::None,
+        _ => return None,
+    })
+}
+
+fn p_text_align(v: &[Value], _ctx: &Ctx) -> Option<TextAlign> {
+    let x = single(v)?;
+    Some(match x {
+        _ if is_keyword(x, "left") || is_keyword(x, "start") => TextAlign::Start,
+        _ if is_keyword(x, "center") => TextAlign::Center,
+        _ if is_keyword(x, "right") || is_keyword(x, "end") => TextAlign::End,
+        // justify 尚未实现，按左对齐处理
+        _ if is_keyword(x, "justify") => TextAlign::Start,
+        _ => return None,
+    })
+}
+
+fn p_white_space(v: &[Value], _ctx: &Ctx) -> Option<WhiteSpace> {
+    let x = single(v)?;
+    Some(match x {
+        _ if is_keyword(x, "normal") => WhiteSpace::Normal,
+        _ if is_keyword(x, "nowrap") => WhiteSpace::NoWrap,
+        _ if is_keyword(x, "pre") => WhiteSpace::Pre,
+        _ if is_keyword(x, "pre-wrap") => WhiteSpace::PreWrap,
+        _ if is_keyword(x, "pre-line") => WhiteSpace::PreLine,
+        _ => return None,
+    })
+}
+
+/// 1~4 个值展开为四边：`[t]` `[v h]` `[t h b]` `[t r b l]`。
+fn edges<T: Copy>(v: &[Value], mut one: impl FnMut(&Value) -> Option<T>) -> Option<Edges<T>> {
+    let values: Vec<T> = v.iter().filter(|x| !matches!(x, Value::Delim(_))).map(&mut one).collect::<Option<_>>()?;
+    let (t, r, b, l) = match values.as_slice() {
+        [a] => (*a, *a, *a, *a),
+        [v, h] => (*v, *h, *v, *h),
+        [t, h, b] => (*t, *h, *b, *h),
+        [t, r, b, l] => (*t, *r, *b, *l),
+        _ => return None,
+    };
+    Some(Edges::new(t, r, b, l))
+}
+
+fn p_margin(v: &[Value], ctx: &Ctx) -> Option<Edges<Length>> {
+    edges(v, |x| p_margin_single(x, ctx))
+}
+
+fn p_padding(v: &[Value], ctx: &Ctx) -> Option<Edges<Length>> {
+    edges(v, |x| p_padding_single(x, ctx))
+}
+
+fn p_border_width(v: &[Value], ctx: &Ctx) -> Option<Edges<f32>> {
+    edges(v, |x| p_border_width_single(x, ctx))
+}
+
+fn p_border_style(v: &[Value], _ctx: &Ctx) -> Option<Edges<BorderStyle>> {
+    edges(v, p_border_style_single)
+}
+
+fn p_border_color(v: &[Value], ctx: &Ctx) -> Option<Edges<Color>> {
+    edges(v, |x| p_color_single(x, ctx))
+}
+
+/// `border: <width>? <style>? <color>?`，三者都补齐默认值。
+// 三个槽位类型各不相同，逐个 if-let 比强行套 `?` 更清楚
+#[allow(clippy::question_mark)]
+fn p_border(v: &[Value], ctx: &Ctx) -> Option<(Edges<f32>, Edges<BorderStyle>, Edges<Color>)> {
+    let mut width: Option<f32> = None;
+    let mut style: Option<BorderStyle> = None;
+    let mut color: Option<Color> = None;
+    for x in v {
+        if let Some(w) = p_border_width_single(x, ctx) {
+            if width.replace(w).is_some() {
+                return None;
+            }
+        } else if let Some(s) = p_border_style_single(x) {
+            if style.replace(s).is_some() {
+                return None;
+            }
+        } else if let Some(c) = p_color_single(x, ctx) {
+            if color.replace(c).is_some() {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    Some((Edges::all(width.unwrap_or(3.0)), Edges::all(style.unwrap_or(BorderStyle::None)), Edges::all(color.unwrap_or(ctx.current_color))))
+}
+
+/// `font: [weight] [style] <size>[/<line-height>] [family]`
+/// `font-weight`：数字 1..=1000，或 `normal` / `bold` / `bolder` / `lighter`（相对父元素）。
+fn p_font_weight(v: &[Value], ctx: &Ctx) -> Option<u16> {
+    let [x] = v else { return None };
+    match x {
+        Value::Number(n) => (1.0..=1000.0).contains(n).then(|| n.round() as u16),
+        Value::Ident(k) => match k.to_ascii_lowercase().as_str() {
+            "normal" => Some(400),
+            "bold" => Some(700),
+            // CSS Fonts 4 §4.2 的相对字重表
+            "bolder" => Some(match ctx.parent_font_weight {
+                100..=349 => 400,
+                350..=549 => 700,
+                550..=899 => 900,
+                _ => 950,
+            }),
+            "lighter" => Some(match ctx.parent_font_weight {
+                100..=549 => 100,
+                550..=699 => 400,
+                700..=899 => 700,
+                _ => 950,
+            }),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// `font` 简写：可选的字重关键字 + 字号 + 可选的行高。
+fn p_font(v: &[Value], ctx: &Ctx) -> Option<(f32, u16, LineHeight)> {
+    let mut i = 0;
+    let mut weight = None;
+    while i < v.len() {
+        // 字号之前允许出现 normal / bold / 数字字重
+        if i + 1 < v.len() && weight.is_none() {
+            if let Some(w) = p_font_weight(&v[i..i + 1], ctx) {
+                weight = Some(w);
+                i += 1;
+                continue;
+            }
+        }
+        if let Some(size) = p_font_size(&v[i..i + 1], ctx) {
+            let mut line_height = LineHeight::Normal;
+            if v.get(i + 1) == Some(&Value::Delim('/')) {
+                match v.get(i + 2) {
+                    Some(Value::Number(n)) => line_height = LineHeight::Number(n.max(0.0)),
+                    Some(x) if is_keyword(x, "normal") => {}
+                    Some(x @ Value::Dimension(..)) => line_height = LineHeight::Px(px_length(x, size, size, ctx)?.max(0.0)),
+                    _ => return None,
+                }
+            }
+            return Some((size, weight.unwrap_or(Style::INITIAL.font_weight), line_height));
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------- 属性表 ----------
+
+macro_rules! longhands {
+    ($(($name:literal, $inherited:expr, $field:ident, $parse:path));* $(;)?) => {
+        /// 属性是否可继承。
+        pub fn is_inherited(name: &str) -> bool {
+            match name { $($name => $inherited,)* _ => false }
+        }
+
+        fn copy_field(dst: &mut Style, src: &Style, name: &str) -> bool {
+            match name { $($name => { dst.$field = src.$field; true })* _ => false }
+        }
+
+        fn apply_field(dst: &mut Style, name: &str, v: &[Value], ctx: &Ctx) -> bool {
+            match name { $($name => { if let Some(x) = $parse(v, ctx) { dst.$field = x; } true })* _ => false }
+        }
+    };
+}
+
+longhands! {
+    ("display", false, display, p_display);
+    ("color", true, color, p_color);
+    ("background-color", false, background, p_color);
+    ("font-size", true, font_size, p_font_size);
+    ("font-weight", true, font_weight, p_font_weight);
+    ("line-height", true, line_height, p_line_height);
+    ("width", false, width, p_length);
+    ("height", false, height, p_length);
+    ("min-width", false, min_width, p_length);
+    ("max-width", false, max_width, p_length);
+    ("min-height", false, min_height, p_length);
+    ("max-height", false, max_height, p_length);
+    ("margin", false, margin, p_margin);
+    ("padding", false, padding, p_padding);
+    ("border-width", false, border_width, p_border_width);
+    ("border-style", false, border_style, p_border_style);
+    ("border-color", false, border_color, p_border_color);
+    ("text-align", true, text_align, p_text_align);
+    ("white-space", true, white_space, p_white_space);
+}
+
+fn get4<T: Copy>(e: &Edges<T>, i: usize) -> T {
+    [e.top, e.right, e.bottom, e.left][i]
+}
+
+fn set4<T>(e: &mut Edges<T>, i: usize, v: T) {
+    *match i {
+        0 => &mut e.top,
+        1 => &mut e.right,
+        2 => &mut e.bottom,
+        _ => &mut e.left,
+    } = v;
+}
+
+fn parse_side(name: &str) -> Option<usize> {
+    Some(match name {
+        "top" => 0,
+        "right" => 1,
+        "bottom" => 2,
+        "left" => 3,
+        _ => return None,
+    })
+}
+
+/// 解析 `top` / `top-width` 等边名后缀，返回 (边下标, 属性类别)。
+fn parse_border_side(rest: &str) -> Option<(usize, &'static str)> {
+    let what = rest.strip_suffix("-width").map(|_| "width").or(rest.strip_suffix("-style").map(|_| "style")).or(rest.strip_suffix("-color").map(|_| "color"));
+    let (what, side_name) = match what {
+        Some(w) => (w, &rest[..rest.len() - w.len() - 1]),
+        None => ("all", rest),
+    };
+    Some((parse_side(side_name)?, what))
+}
+
+/// 简写属性展开成的长属性。
+fn shorthand_longhands(name: &str) -> Option<&'static [&'static str]> {
+    Some(match name {
+        "margin" => &["margin-top", "margin-right", "margin-bottom", "margin-left"],
+        "padding" => &["padding-top", "padding-right", "padding-bottom", "padding-left"],
+        "background" => &["background-color"],
+        "font" => &["font-size", "line-height"],
+        "border" => &[
+            "border-top-width", "border-top-style", "border-top-color",
+            "border-right-width", "border-right-style", "border-right-color",
+            "border-bottom-width", "border-bottom-style", "border-bottom-color",
+            "border-left-width", "border-left-style", "border-left-color",
+        ],
+        "border-width" => &["border-top-width", "border-right-width", "border-bottom-width", "border-left-width"],
+        "border-style" => &["border-top-style", "border-right-style", "border-bottom-style", "border-left-style"],
+        "border-color" => &["border-top-color", "border-right-color", "border-bottom-color", "border-left-color"],
+        "border-top" => &["border-top-width", "border-top-style", "border-top-color"],
+        "border-right" => &["border-right-width", "border-right-style", "border-right-color"],
+        "border-bottom" => &["border-bottom-width", "border-bottom-style", "border-bottom-color"],
+        "border-left" => &["border-left-width", "border-left-style", "border-left-color"],
+        _ => return None,
+    })
+}
+
+/// 把 `src` 上的某个长属性复制到 `dst`（用于 inherit / initial）。
+fn copy_longhand(dst: &mut Style, src: &Style, name: &str) -> bool {
+    if copy_field(dst, src, name) {
+        return true;
+    }
+    if let Some(side) = name.strip_prefix("margin-").and_then(parse_side) {
+        set4(&mut dst.margin, side, get4(&src.margin, side));
+        return true;
+    }
+    if let Some(side) = name.strip_prefix("padding-").and_then(parse_side) {
+        set4(&mut dst.padding, side, get4(&src.padding, side));
+        return true;
+    }
+    if let Some((side, what)) = name.strip_prefix("border-").and_then(parse_border_side) {
+        match what {
+            "width" => set4(&mut dst.border_width, side, get4(&src.border_width, side)),
+            "style" => set4(&mut dst.border_style, side, get4(&src.border_style, side)),
+            _ => set4(&mut dst.border_color, side, get4(&src.border_color, side)),
+        }
+        return true;
+    }
+    false
+}
+
+fn set<T>(slot: &mut T, value: Option<T>) {
+    if let Some(v) = value {
+        *slot = v;
+    }
+}
+
+/// 应用 `margin-*` / `padding-*` / `border-*` 单边长属性。
+fn apply_side(dst: &mut Style, name: &str, v: &[Value], ctx: &Ctx) -> bool {
+    if let Some(side) = name.strip_prefix("margin-").and_then(parse_side) {
+        if let [x] = v {
+            if let Some(l) = p_margin_single(x, ctx) {
+                set4(&mut dst.margin, side, l);
+            }
+        }
+        return true;
+    }
+    if let Some(side) = name.strip_prefix("padding-").and_then(parse_side) {
+        if let [x] = v {
+            if let Some(l) = p_padding_single(x, ctx) {
+                set4(&mut dst.padding, side, l);
+            }
+        }
+        return true;
+    }
+    if let Some((side, what)) = name.strip_prefix("border-").and_then(parse_border_side) {
+        match what {
+            "all" => {
+                if let Some((w, s, c)) = p_border(v, ctx) {
+                    set4(&mut dst.border_width, side, w.top);
+                    set4(&mut dst.border_style, side, s.top);
+                    set4(&mut dst.border_color, side, c.top);
+                }
+            }
+            "width" => {
+                if let [x] = v {
+                    if let Some(w) = p_border_width_single(x, ctx) {
+                        set4(&mut dst.border_width, side, w);
+                    }
+                }
+            }
+            "style" => {
+                if let [x] = v {
+                    if let Some(s) = p_border_style_single(x) {
+                        set4(&mut dst.border_style, side, s);
+                    }
+                }
+            }
+            _ => {
+                if let [x] = v {
+                    if let Some(c) = p_color_single(x, ctx) {
+                        set4(&mut dst.border_color, side, c);
+                    }
+                }
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// 应用简写属性；返回 `false` 表示这不是简写属性。
+fn apply_shorthand(dst: &mut Style, name: &str, v: &[Value], ctx: &Ctx) -> bool {
+    match name {
+        "margin" => set(&mut dst.margin, p_margin(v, ctx)),
+        "padding" => set(&mut dst.padding, p_padding(v, ctx)),
+        "border" => {
+            if let Some((w, s, c)) = p_border(v, ctx) {
+                dst.border_width = w;
+                dst.border_style = s;
+                dst.border_color = c;
+            }
+        }
+        "background" => {
+            // 取值里能解析为颜色的那一个；`none` / 图片都视为没有背景色
+            match v.iter().find_map(|x| p_color_single(x, ctx)) {
+                Some(c) => dst.background = c,
+                None if v.iter().any(|x| is_keyword(x, "none") || is_keyword(x, "transparent")) => dst.background = Color::TRANSPARENT,
+                _ => {}
+            }
+        }
+        "font" => {
+            if let Some((size, weight, line_height)) = p_font(v, ctx) {
+                dst.font_size = size;
+                dst.font_weight = weight;
+                dst.line_height = line_height;
+            }
+        }
+        _ => return apply_side(dst, name, v, ctx),
+    }
+    true
+}
+
+/// 应用一条声明到计算样式上（按层叠顺序依次调用，后应用的覆盖先应用的）。
+fn apply_declaration(dst: &mut Style, parent: Option<&Style>, decl: &Declaration, ctx: &Ctx) {
+    let name = decl.property.as_str();
+
+    // 全局关键字：inherit / initial / unset / revert
+    if let [Value::Ident(keyword)] = decl.value.as_slice() {
+        let reset = match keyword.to_ascii_lowercase().as_str() {
+            "inherit" => Some(true),
+            "initial" => Some(false),
+            "unset" | "revert" | "revert-layer" => Some(is_inherited(name)),
+            _ => None,
+        };
+        if let Some(inherit) = reset {
+            let initial = Style::INITIAL;
+            let src: &Style = if inherit { parent.unwrap_or(&initial) } else { &initial };
+            match shorthand_longhands(name) {
+                Some(longhands) => {
+                    for l in longhands {
+                        copy_longhand(dst, src, l);
+                    }
+                }
+                None => {
+                    copy_longhand(dst, src, name);
+                }
+            }
+            return;
+        }
+    }
+
+    if !apply_shorthand(dst, name, &decl.value, ctx) {
+        apply_field(dst, name, &decl.value, ctx);
+    }
+}
+
+// ---------- 层叠 ----------
+
+#[derive(Clone, Copy)]
+struct Candidate<'a> {
+    priority: u8,
+    specificity: Specificity,
+    order: u32,
+    decl: &'a Declaration,
+}
+
+/// 对整棵 DOM 做样式计算。
+///
+/// 层叠顺序：普通作者规则 < 行内样式 < `!important` 规则 < `!important` 行内；
+/// 同级内按特指度、再按源码顺序。UA 样式表排在所有作者样式之前。
+pub fn compute_styles(dom: &Dom, author: &[Stylesheet], viewport_w: f32, viewport_h: f32) -> StyleTree {
+    let ua = crate::ua::ua_stylesheet();
+    let mut rules: Vec<&Rule> = ua.rules.iter().collect();
+    for sheet in author {
+        rules.extend(sheet.rules.iter());
+    }
+
+    let mut styles: Vec<Option<Style>> = vec![None; dom.len()];
+    let mut root_font_size = Style::INITIAL.font_size;
+
+    // 先序遍历保证父元素先于子元素完成计算
+    for node in dom.descendants(dom.document()) {
+        let Some(el) = dom.element(node) else { continue };
+        let parent: Option<Style> = dom.parent(node).and_then(|p| styles[p.index()]);
+        let mut style = Style::inherited(parent.as_ref());
+
+        let mut candidates: Vec<Candidate<'_>> = Vec::new();
+        for (order, rule) in rules.iter().enumerate() {
+            let mut best: Option<Specificity> = None;
+            for sel in &rule.selectors {
+                if sel.matches(dom, node) {
+                    let s = sel.specificity();
+                    best = Some(best.map_or(s, |b| b.max(s)));
+                }
+            }
+            if let Some(specificity) = best {
+                for decl in &rule.declarations {
+                    candidates.push(Candidate { priority: u8::from(decl.important) * 2, specificity, order: order as u32, decl });
+                }
+            }
+        }
+        let inline_decls;
+        if let Some(inline) = el.attr("style") {
+            inline_decls = parse_inline_declarations(inline);
+            for decl in &inline_decls {
+                candidates.push(Candidate { priority: 1 + u8::from(decl.important) * 2, specificity: Specificity::INLINE, order: u32::MAX, decl });
+            }
+        }
+        candidates.sort_by_key(|c| (c.priority, c.specificity, c.order));
+
+        let mut ctx = Ctx {
+            font_size: style.font_size,
+            parent_font_size: style.font_size,
+            parent_font_weight: style.font_weight,
+            root_font_size,
+            viewport_w,
+            viewport_h,
+            current_color: style.color,
+        };
+
+        // 第一遍只算 font-size：其它属性里的 em 依赖它
+        for c in &candidates {
+            if matches!(c.decl.property.as_str(), "font-size" | "font") {
+                apply_declaration(&mut style, parent.as_ref(), c.decl, &ctx);
+            }
+        }
+        if parent.is_none() {
+            root_font_size = style.font_size;
+        }
+        // 第二遍算 color：border-color 等的 currentcolor 依赖它
+        for c in &candidates {
+            if c.decl.property == "color" {
+                apply_declaration(&mut style, parent.as_ref(), c.decl, &ctx);
+            }
+        }
+        ctx.font_size = style.font_size;
+        ctx.current_color = style.color;
+        for c in &candidates {
+            if !matches!(c.decl.property.as_str(), "font-size" | "font" | "color") {
+                apply_declaration(&mut style, parent.as_ref(), c.decl, &ctx);
+            }
+        }
+
+        // 边框样式为 none 时，宽度恒为 0
+        if style.border_style.top == BorderStyle::None {
+            style.border_width.top = 0.0;
+        }
+        if style.border_style.right == BorderStyle::None {
+            style.border_width.right = 0.0;
+        }
+        if style.border_style.bottom == BorderStyle::None {
+            style.border_width.bottom = 0.0;
+        }
+        if style.border_style.left == BorderStyle::None {
+            style.border_width.left = 0.0;
+        }
+
+        styles[node.index()] = Some(style);
+    }
+    StyleTree { styles }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_stylesheet;
+    use zl_html::parse;
+
+    /// 解析 HTML + CSS，返回文档里第一个 `.target` 元素的计算样式。
+    fn style_of(html: &str, css: &str) -> Style {
+        let dom = parse(html.as_bytes());
+        let sheet = parse_stylesheet(css);
+        let tree = compute_styles(&dom, std::slice::from_ref(&sheet), 800.0, 600.0);
+        dom.descendants(dom.document())
+            .find(|&n| dom.element(n).is_some_and(|e| e.has_class("target")))
+            .and_then(|n| tree.get(n).copied())
+            .expect("no .target element")
+    }
+
+    #[test]
+    fn font_weight_parsing_inheritance_and_shorthand() {
+        assert_eq!(style_of("<p class='target'>x</p>", "").font_weight, 400, "初始值 400");
+        assert_eq!(style_of("<p class='target'>x</p>", ".target { font-weight: bold }").font_weight, 700);
+        assert_eq!(style_of("<p class='target'>x</p>", ".target { font-weight: 300 }").font_weight, 300);
+        assert_eq!(style_of("<p class='target'>x</p>", ".target { font-weight: 0 }").font_weight, 400, "超出 1..1000 的值不合法");
+        assert_eq!(style_of("<p class='target'>x</p>", ".target { font: bold 20px/1.4 serif }").font_weight, 700, "font 简写带字重");
+        assert_eq!(style_of("<p class='target'>x</p>", ".target { font: 20px serif }").font_weight, 400, "font 简写缺省字重为 normal");
+        // 可继承；bolder/lighter 相对父元素
+        let dom = parse(b"<div style='font-weight: 300'><p class='target'>x</p><p class='target' style='font-weight: bolder'>y</p></div>");
+        let sheet = parse_stylesheet(".target { font-weight: inherit }");
+        let tree = compute_styles(&dom, std::slice::from_ref(&sheet), 800.0, 600.0);
+        let weights: Vec<u16> = dom.descendants(dom.document()).filter_map(|n| tree.get(n).map(|s| s.font_weight)).collect();
+        assert_eq!(weights, [300, 300, 400], "bolder 相对 300 是 400：{weights:?}");
+        assert_eq!(style_of("<p class='target'>x</p>", ".target { font-weight: LIGHTER }").font_weight, 100);
+        assert!(!is_inherited("font-size") || is_inherited("font-weight"));
+    }
+
+    #[test]
+    fn source_order_and_specificity() {
+        // 特指度相同：后出现的胜出
+        let s = style_of("<p class='target'>x</p>", "p.target { color: red } p { color: blue } p.target { color: green }");
+        assert_eq!(s.color, Color::rgb8(0, 128, 0));
+        // 特指度更高：先出现也胜出
+        let s = style_of("<p class='target'>x</p>", "p.target { color: red } p { color: blue }");
+        assert_eq!(s.color, Color::rgb8(255, 0, 0));
+        // 后代选择器回溯：.a 与 .b 不必是直接父子
+        let s = style_of("<div class='a'><section><p class='target'>x</p></section></div>", ".a > p { color: blue } .a .target { color: red }");
+        assert_eq!(s.color, Color::rgb8(255, 0, 0), "descendant matches, child does not");
+    }
+
+    #[test]
+    fn important_and_inline() {
+        let s = style_of("<p class='target'>x</p>", "p { color: red !important } .target { color: blue }");
+        assert_eq!(s.color, Color::rgb8(255, 0, 0), "!important beats specificity");
+        let s = style_of("<p class='target' style='color: green'>x</p>", ".target { color: red } p#q { color: blue }");
+        assert_eq!(s.color, Color::rgb8(0, 128, 0), "inline beats any selector");
+        let s = style_of("<p class='target' style='color: green'>x</p>", "p { color: red !important }");
+        assert_eq!(s.color, Color::rgb8(255, 0, 0), "!important rule beats normal inline");
+        let s = style_of("<p class='target' style='color: green !important'>x</p>", "p { color: red !important }");
+        assert_eq!(s.color, Color::rgb8(0, 128, 0), "!important inline beats everything");
+    }
+
+    #[test]
+    fn inheritance_and_relative_units() {
+        // rem 相对根元素（<html>，16px）的字号，而不是某个祖先的字号
+        let s = style_of(
+            "<html><body><div style='font-size: 20px; color: red'><p class='target' style='margin-top: 1em; padding-left: 50%; width: 3rem; line-height: 1.5'>x</p></div></body></html>",
+            "",
+        );
+        assert_eq!(s.color, Color::rgb8(255, 0, 0), "color is inherited");
+        assert_eq!(s.margin.top, Length::Px(20.0), "em resolves against own font-size");
+        assert_eq!(s.padding.left, Length::Percent(50.0), "percent is resolved at layout time");
+        assert_eq!(s.width, Length::Px(48.0), "rem resolves against the root font-size (16px)");
+        assert_eq!(s.line_height, LineHeight::Number(1.5));
+        // margin 不继承
+        assert_eq!(s.margin.left, Length::Px(0.0));
+    }
+
+    #[test]
+    fn ua_stylesheet_applies() {
+        let s = style_of("<p class='target'>x</p>", "");
+        assert_eq!(s.display, Display::Block);
+        assert_eq!(s.margin.top, Length::Px(16.0), "p {{ margin: 1em 0 }}");
+        let s = style_of("<span class='target'>x</span>", "");
+        assert_eq!(s.display, Display::Inline);
+        let s = style_of("<p class='target' style='display: none'>x</p>", "");
+        assert!(!s.is_rendered());
+    }
+
+    #[test]
+    fn shorthands_override_in_source_order() {
+        let s = style_of("<p class='target'>x</p>", ".target { border: 1px solid red; border-top-color: blue; margin: 10px 20px; margin-left: 4px }");
+        assert_eq!(s.border_width, Edges::all(1.0));
+        assert_eq!(s.border_color.top, Color::rgb8(0, 0, 255));
+        assert_eq!(s.border_color.left, Color::rgb8(255, 0, 0));
+        assert_eq!(s.margin, Edges::new(Length::Px(10.0), Length::Px(20.0), Length::Px(10.0), Length::Px(4.0)));
+        // 样式为 none 的边，宽度归零
+        let s = style_of("<p class='target'>x</p>", ".target { border: 2px solid; border-left-style: none }");
+        assert_eq!(s.border_width.left, 0.0);
+        assert_eq!(s.border_width.top, 2.0);
+    }
+
+    #[test]
+    fn unsupported_selectors_never_match() {
+        let s = style_of("<a class='target'>x</a>", "a:hover { color: red } a::before { color: blue } span + a { color: green }");
+        assert_eq!(s.color, Color::BLACK);
+    }
+
+    #[test]
+    fn invalid_values_are_ignored() {
+        let s = style_of("<p class='target' style='color: notacolor; margin: 1px bogus; width: 10px; height: rainbow'>x</p>", "");
+        assert_eq!(s.color, Color::BLACK);
+        // 无效的 margin 声明被忽略，保留 UA 的 p { margin: 1em 0 }
+        let ua_p_margin = Edges::new(Length::Px(16.0), Length::Px(0.0), Length::Px(16.0), Length::Px(0.0));
+        assert_eq!(s.margin, ua_p_margin);
+        assert_eq!(s.width, Length::Px(10.0));
+        assert_eq!(s.height, Length::Auto);
+    }
+}

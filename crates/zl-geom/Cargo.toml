@@ -1,0 +1,8 @@
+[package]
+name = "zl-geom"
+description = "Zhulong 浏览器内核 - 几何与颜色基础类型"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

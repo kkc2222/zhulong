@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+zl-geom = { path = "crates/zl-geom" }
+zl-dom = { path = "crates/zl-dom" }
+zl-html = { path = "crates/zl-html" }
+zl-css = { path = "crates/zl-css" }
+zl-text = { path = "crates/zl-text" }
+zl-layout = { path = "crates/zl-layout" }
+zl-paint = { path = "crates/zl-paint" }
+zl-engine = { path = "crates/zl-engine" }
+zl-platform = { path = "crates/zl-platform" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

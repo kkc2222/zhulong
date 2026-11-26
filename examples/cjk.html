@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>烛龙 CJK demo</title>
+<style>
+    html { background: #fbf8f1; }
+    body { margin: 0 auto; width: 720px; font-size: 16px; color: #222222; }
+    header { background: #1d3557; color: white; padding: 24px 32px; margin-bottom: 16px; }
+    h1 { font-size: 36px; margin: 0 0 8px; }
+    h2 { font-size: 24px; margin: 0 0 12px; color: #1d3557; }
+    p { margin: 0 0 12px; line-height: 1.6; }
+    .card { background: white; border: 1px solid #d9d4c7; padding: 16px 24px; margin: 0 0 16px; }
+    .big { font-size: 48px; line-height: 1.2; margin: 8px 0; }
+    .muted { color: #777777; }
+    a { color: #457b9d; }
+</style>
+</head>
+<body>
+    <header>
+        <h1>烛龙（Zhulong）</h1>
+        <p>一个用 Rust 从零编写的浏览器内核：手写 TrueType 解析与字形光栅化，零第三方依赖。</p>
+    </header>
+
+    <div class="card">
+        <h2>中英混排与标点</h2>
+        <p>中文与 English 混排时，<b>粗体</b>用合成加粗（fake bold）画出来；<a href="demo.html">链接</a>目前只用颜色区分（还没有下划线）。</p>
+        <p>标点：全角「引号」、『书名号』、（括号）、省略号……、破折号——、顿号、句号。半角: "quotes", (parentheses), ellipsis...</p>
+        <p class="muted">数字与单位：2026 年 11 月 25 日，3.14，￥1,280，50%，37.5°C。</p>
+    </div>
+
+    <div class="card">
+        <h2>大字号</h2>
+        <p class="big">龙生九子，各有不同。</p>
+        <p class="big"><b>烛龙衔火，照彻幽冥。</b></p>
+    </div>
+
+    <div class="card">
+        <h2>换行与禁则</h2>
+        <p>中日韩文字按字断行，行首不出现「，。、）」等标点，行尾不出现「（『」；超长的英文单词 emergency 会按盒子边缘断开。</p>
+        <p style="width: 160px; background: #eeeeee; padding: 8px">这是一段放在很窄的盒子里面的中文，用来看逐字换行与标点禁则是否正确（括号也应该是这样）。</p>
+    </div>
+
+    <p><a href="hello.html">hello.html</a> · <a href="demo.html">demo.html</a></p>
+</body>
+</html>

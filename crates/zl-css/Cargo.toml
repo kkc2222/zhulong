@@ -1,0 +1,13 @@
+[package]
+name = "zl-css"
+description = "Zhulong 浏览器内核 - CSS 解析、选择器匹配与层叠"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-dom.workspace = true
+zl-geom.workspace = true
+
+[dev-dependencies]
+zl-html.workspace = true
