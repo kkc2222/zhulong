@@ -2126,8 +2126,8 @@ Q3 的裁定本身（**URL 层负责编码、HTTP 层只负责拒绝**）不变�
 
 | # | 事项 | 影响面 | 建议批次 |
 | --- | --- | --- | --- |
-| 1 | `NetError::InvalidRequest` 变体 + 把 4 处 `InvalidUrl` 改过去 + `Display` 文案 | `crates/zl-net/src/http.rs`（枚举、`Display`、4 处调用点） | **批次 C 之前**。QA 已同步工程师；M3 未发布，此刻改最便宜 |
-| 2 | `Url::parse` 规范化 **path / query / fragment** 的百分号编码（用**已有的** `percent_encode`，不新增编码器）；**顺序：先 `normalize_path` 再 `percent_encode`**（Q3-1）；`resolve_relative` 的 `merge_paths` 之后**再走一次这两步**；**`pub path` / `pub query` / `pub fragment` 三个字段的文档注释改成「已百分号编码」**（Q3-2，字段语义变更，源码必须同步）；补**缓存键等值性**硬断言（Q3-3） | `crates/zl-net/src/url.rs`、`crates/zl-net/tests/` | **批次 C 之前**。零新增依赖；补中文路径的验收与等值性断言 |
+| 1 | `NetError::InvalidRequest` 变体 + 把 4 处 `InvalidUrl` 改过去 + `Display` 文案 | `crates/zl-net/src/http.rs`（枚举、`Display`、4 处调用点） | **已落地**（`2ab75b8`，2026-11-27）：枚举加了 `InvalidRequest(String)`，`Display` 渲染「请求非法：{message}」，并另加了 `is_caller_error()` 供上层分流（§9.2 的第三类：调用方错误**不该按「换个地址重试」处置**）；原 4 处请求侧错误已改报 `InvalidRequest` |
+| 2 | `Url::parse` 规范化 **path / query / fragment** 的百分号编码（用**已有的** `percent_encode`，不新增编码器）；**顺序：先 `normalize_path` 再 `percent_encode`**（Q3-1）；`resolve_relative` 的 `merge_paths` 之后**再走一次这两步**；**`pub path` / `pub query` / `pub fragment` 三个字段的文档注释改成「已百分号编码」**（Q3-2，字段语义变更，源码必须同步）；补**缓存键等值性**硬断言（Q3-3） | `crates/zl-net/src/url.rs`、`crates/zl-net/tests/` | **已落地**（`2ab75b8`，2026-11-27）。架构师逐项核对源码：落点确为**解析阶段**（不是发送阶段）；三个字段的文档注释已改成「**已百分号编码**」（`url.rs:128/133/135`）；fragment 按 `EncodeSet::Fragment` **一并规范化**；顺序确为**先 `normalize_path` 再 `percent_encode`**（封装为 `normalize_and_encode_path`），且 `resolve_relative` 的 `merge_paths` 之后**再走一次两步**；缓存键等值性有**独立断言**（`裸中文与已编码写法得到同一个串_缓存键不分裂`，比对 `to_string()`）——**与 Q3 及三条补充逐条对齐** |
 | 3 | `docs/00-overview.md` 末尾提交链 | 文档 | 本轮已改 |
 
 ### 7.11 任务依赖图
