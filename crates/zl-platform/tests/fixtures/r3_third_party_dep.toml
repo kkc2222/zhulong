@@ -1,0 +1,5 @@
+# 规则 ③ 的违规样例：引入未批准的第三方依赖。
+# 规则 ③ 由 CI 作业 check-deps 用 cargo metadata / cargo tree 单独跑，不进 cross_platform 集成测试。
+# 本文件不是 Rust 源码，放在 fixtures 下不会被 Cargo 编译，仅作为依赖白名单的反面教材。
+[dependencies]
+some-unapproved-crate = "1.0"
