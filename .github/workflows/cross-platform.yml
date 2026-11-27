@@ -1,0 +1,39 @@
+# 跨平台静态检查护栏（架构 §3.4.6、§3.6.3、§7.10 P08）。
+# 两个作业名与 §3.6.3 的 CI 矩阵、P09 对齐：
+#   check-platform —— 跑规则 ①②④⑤⑥ 的集成测试；
+#   check-deps     —— 跑规则 ③ 的第三方依赖白名单检查。
+name: 跨平台护栏
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  check-platform:
+    name: 规则 ①②④⑤⑥ 静态检查
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+      - name: 运行跨平台护栏集成测试
+        run: cargo test --offline -p zl-platform --test cross_platform
+
+  check-deps:
+    name: 规则 ③ 第三方依赖白名单
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+      - name: 校验依赖树只有自家 crate
+        # 本项目零第三方依赖：Cargo.lock 里每个包都必须是 workspace 内部成员。
+        # 这里只给出作业口径；严格的白名单以 cargo metadata / cargo tree 输出为准。
+        run: |
+          set -e
+          echo "检查 Cargo.lock 是否引入第三方来源包"
+          if grep -q '^source = ' Cargo.lock; then
+            echo "发现第三方来源依赖，规则 ③ 失败"
+            exit 1
+          fi
+          echo "规则 ③ 通过：Cargo.lock 无第三方来源"
