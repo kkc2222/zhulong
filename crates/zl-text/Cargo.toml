@@ -11,3 +11,7 @@ zl-geom.workspace = true
 [dev-dependencies]
 # 只在测试里用 Canvas 验证掩码与合成后的颜色（zl-paint 依赖本 crate，属开发期循环依赖，不进发布依赖图）
 zl-paint.workspace = true
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true

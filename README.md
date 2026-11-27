@@ -51,8 +51,11 @@ target/release/zhulong layout examples/demo.html --width 800
 - `render` / `open` / `layout` 都接受 `--font <路径>`。文件不存在、被截断、不是字体，
   或是 CFF 轮廓的 OpenType（`OTTO`、常见的 `.otf`）时，命令会以一句中文说明退出，不会崩溃。
 - 不指定 `--font` 时，按 `simhei.ttf`、`Deng.ttf`、`msyh.ttc`、`simsun.ttc`、`arial.ttf`
-  （以及 Linux / macOS 上几个常见的开源字体）的顺序，在 `%WINDIR%\Fonts` 等系统字体目录里
-  找第一个能加载的文件；`.ttc` 取第一个能用的 face。
+  （以及 Linux / macOS 上几个常见的开源字体）的顺序，在**当前平台的**系统字体目录里
+  找第一个能加载的文件；`.ttc` 取第一个能用的 face。目录按平台分：
+  Windows 是 `%WINDIR%\Fonts` 与 `%LOCALAPPDATA%\Microsoft\Windows\Fonts`，
+  Linux 与国产 OS 是 `/usr/share/fonts`、`/usr/local/share/fonts`、`~/.fonts`、`~/.local/share/fonts`，
+  macOS 是 `/System/Library/Fonts`、`/Library/Fonts`。
 - 都找不到时回退到内置的 5×7 点阵字体，并在 stderr 提示一句；此时中文仍是方框。
 - 字体文件只在运行时读取，仓库里没有任何系统字体的拷贝。
 
@@ -116,6 +119,19 @@ zhulong：命令行与最小浏览器窗口
   缺字回退 `.notdef`；解析全程带边界检查，坏字体只会得到错误而不会 panic
 - **页面**：视口变化重排、滚动、整篇截图、命中测试、链接拾取、根元素背景铺满画布
 
+## 平台支持现状
+
+| 平台 | 状态 | 说明 |
+| --- | --- | --- |
+| **Windows（Win32）** | 已完成 | 窗口上屏、输入事件、系统字体发现都是 Win32 实现，是当前的开发与验收平台。 |
+| **Linux / 国产 OS** | 内核层与网络层跨平台可用，窗口后端待立项 | 统信 UOS、麒麟 Kylin、openEuler、Anolis、Deepin 等都是 Linux 内核。渲染流水线（HTML/CSS/布局/绘制/文字）与网络层（URL/HTTP/Cookie/缓存）**只依赖 `std`**，代码里没有任何 Windows 专属 API；系统字体目录按 Linux 口径查找（Noto CJK、文泉驿等）。但 `zl-platform` 在非 Windows 平台只有占位实现，`zhulong open` 还起不了窗口，只能用 `render` / `dom` / `layout` 这些不需要窗口的命令。 |
+| **macOS** | 未验证 | 代码里没有 macOS 专属分支，也没有在 macOS 上跑过测试。字体目录按 macOS 口径写了（`/System/Library/Fonts`、`/Library/Fonts`），仅此而已。 |
+
+**跨平台护栏**：`crates/zl-platform/tests/cross_platform.rs` 会扫描 `crates/` 下所有 Rust 源码，
+断言除 `crates/zl-platform/src/win32.rs`（内核里唯一允许出现 `unsafe` 与 Win32 API 的地方）之外，
+没有 `std::os::windows`、`winapi`、`windows-sys`、硬编码的盘符路径，
+也没有用反斜杠拼路径或在路径里拼 `.exe`。这条测试是给跨平台适配兜底的，改代码时别把它绕过去。
+
 ## 已知限制
 
 - **没有网络、没有 JavaScript**。只能打开本地文件，`http(s)` 链接点击后仅提示。
@@ -131,13 +147,14 @@ zhulong：命令行与最小浏览器窗口
 - `overflow: auto/scroll` 只画滚动条占位，不提供拖动与滚动容器内的独立滚动；页面级滚动由窗口负责。
 - `display: inline-flex` 的交叉轴对齐按容器统一处理，不读取单个 item 的覆盖值。
 - 没有增量布局与 GPU 合成：每次变化都全量重排，整帧软件光栅化（对当前规模的页面在 10ms 量级）。
-- 目前只实现了 Windows 窗口层；其他平台只有占位实现。
+- 目前只实现了 Windows 窗口层；其他平台只有占位实现（见[平台支持现状](#平台支持现状)）。
 
 ## 路线图
 
 - **M1 文本**（已完成）：TrueType/OpenType 解析与字形光栅化（抗锯齿、中文）、`kern` 字距、合成加粗
 - **M2 布局**（已完成）：外边距合并、定位、浮动、单轴 flex、溢出裁剪、行内对齐与断行禁则、渲染基线、浏览器外壳
-- **M3 网络**：HTTP/1.1 客户端、URL 解析、编码与 MIME 类型
+- **M3 网络**：HTTP/1.1 客户端、URL 解析、编码与 MIME 类型（进行中：纯函数层与存储层已完成，
+  网络上下文与内核接入在后续批次）
 - **M4 增量**：脏区重排、部分光栅化、合成
 - **M5 脚本**：在独立进程里运行的解释器，通过消息与页面交互
 

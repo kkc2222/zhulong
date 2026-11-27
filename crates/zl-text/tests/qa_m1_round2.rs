@@ -476,7 +476,11 @@ mod real_fonts {
     }
 
     fn font_dir() -> std::path::PathBuf {
-        std::path::Path::new(&std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts")
+        // 系统字体目录按平台查，不写死盘符路径。
+        match std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+            Some(windir) => std::path::PathBuf::from(windir).join("Fonts"),
+            None => std::path::PathBuf::from("/usr/share/fonts"),
+        }
     }
 
     fn sweep(bytes: &[u8], label: &str, face: u32) -> Report {

@@ -1,0 +1,13 @@
+[package]
+name = "zl-net"
+description = "Zhulong 浏览器内核 - URL / MIME / 字符集 / 头部 / Cookie 解析与 HTTP/1.1 客户端"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-inflate.workspace = true
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true

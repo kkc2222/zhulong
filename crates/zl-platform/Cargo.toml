@@ -7,3 +7,7 @@ license.workspace = true
 
 [dependencies]
 zl-paint.workspace = true
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true

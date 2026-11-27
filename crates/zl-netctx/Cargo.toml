@@ -1,0 +1,13 @@
+[package]
+name = "zl-netctx"
+description = "Zhulong 浏览器内核 - 网络上下文的 Cookie / 缓存 / HSTS 存储"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-net.workspace = true
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true

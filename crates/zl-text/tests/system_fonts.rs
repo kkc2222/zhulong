@@ -6,9 +6,25 @@ use std::time::Instant;
 
 use zl_text::{FontError, TextEngine, TextStyle, TrueTypeFont};
 
+/// 找系统字体目录。
+///
+/// Windows 用 `%WINDIR%\Fonts`；其他平台用常见的系统字体目录。
+/// 这里不写死任何盘符路径，避免测试代码绑死某一个平台。
+fn font_dir() -> PathBuf {
+    if let Some(windir) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+        return Path::new(&windir).join("Fonts");
+    }
+    for candidate in ["/usr/share/fonts", "/usr/local/share/fonts", "/Library/Fonts"] {
+        let path = PathBuf::from(candidate);
+        if path.is_dir() {
+            return path;
+        }
+    }
+    PathBuf::from("/usr/share/fonts")
+}
+
 fn system_font(name: &str) -> Option<PathBuf> {
-    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
-    let path = Path::new(&windir).join("Fonts").join(name);
+    let path = font_dir().join(name);
     path.is_file().then_some(path)
 }
 

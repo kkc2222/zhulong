@@ -22,19 +22,27 @@ pub const DEFAULT_HEIGHT: u32 = 720;
 
 /// 没有指定 `--font` 时，按这个顺序在系统字体目录里找第一个能加载的文件。
 ///
-/// 前五个是 Windows 自带的；后面几个是 Linux / macOS 常见的开源字体。
-/// 都是 TrueType 轮廓（CFF 的 `.otf` 不支持），带 CJK 或至少覆盖 Latin，
-/// 所以中文页面在多数机器上不再是方框。
+/// 前五个是 Windows 自带的（`simhei` 是黑体，中文页面在 Windows 上首选它）；
+/// 后面是 Linux / 国产 OS 与 macOS 上常见的开源字体，Linux 上优先 Noto 与文泉驿。
+/// 都是 TrueType 轮廓（CFF 轮廓的 `.otf` 加载不了，会被自动跳过），
+/// 带 CJK 或至少覆盖 Latin，所以中文页面在多数机器上不再是方框。
+///
+/// 注意：字体文件只在运行时读取，仓库里没有任何系统字体的拷贝。
 pub const FONT_CANDIDATES: &[&str] = &[
+    // Windows 自带。
     "simhei.ttf",
     "Deng.ttf",
     "msyh.ttc",
     "simsun.ttc",
     "arial.ttf",
     "Arial Unicode.ttf",
+    // Linux / 国产 OS 常见：Noto、思源黑体、文泉驿。
     "NotoSansCJK-Regular.ttc",
+    "NotoSerifCJK-Regular.ttc",
+    "SourceHanSansSC-Regular.otf",
     "wqy-microhei.ttc",
     "wqy-zenhei.ttc",
+    // 其余的拉丁字体兜底。
     "DejaVuSans.ttf",
     "LiberationSans-Regular.ttf",
 ];
@@ -60,17 +68,47 @@ impl TextEngineChoice {
     }
 }
 
-/// 系统字体目录（按优先级）：`%WINDIR%\Fonts`，然后是 Linux 与 macOS 的常见位置。
+/// 系统字体目录（按优先级）。
+///
+/// 按平台分支，全部用跨平台的 `std::path` 拼路径，不出现任何盘符字面量：
+///
+/// - **Windows**：`%WINDIR%\Fonts`、`%LOCALAPPDATA%\Microsoft\Windows\Fonts`；
+/// - **Linux 与国产 OS**（统信 UOS、麒麟 Kylin、openEuler、Anolis、Deepin 等
+///   都是 Linux 内核）：`/usr/share/fonts`、`/usr/local/share/fonts`、
+///   `~/.fonts`、`~/.local/share/fonts`；
+/// - **macOS**：`/System/Library/Fonts`、`/Library/Fonts`。
+///
+/// 环境变量缺失时对应的目录会被跳过，不会退回到硬编码的盘符路径。
 pub fn system_font_dirs() -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let windir = std::env::var("WINDIR").or_else(|_| std::env::var("SystemRoot")).unwrap_or_else(|_| "C:\\Windows".to_string());
-    dirs.push(Path::new(&windir).join("Fonts"));
-    for dir in ["/usr/share/fonts", "/usr/local/share/fonts", "/Library/Fonts", "/System/Library/Fonts"] {
-        dirs.push(PathBuf::from(dir));
+    let mut dirs: Vec<PathBuf> = Vec::new();
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(windir) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+            dirs.push(Path::new(&windir).join("Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            dirs.push(Path::new(&local).join("Microsoft").join("Windows").join("Fonts"));
+        }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(&home).join(".fonts"));
+
+    #[cfg(target_os = "macos")]
+    {
+        dirs.push(PathBuf::from("/System/Library/Fonts"));
+        dirs.push(PathBuf::from("/Library/Fonts"));
     }
+
+    // Linux 与其他 Unix（含统信、麒麟、openEuler 等国产发行版）。
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        dirs.push(PathBuf::from("/usr/share/fonts"));
+        dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        if let Some(home) = std::env::var_os("HOME") {
+            dirs.push(Path::new(&home).join(".fonts"));
+            dirs.push(Path::new(&home).join(".local").join("share").join("fonts"));
+        }
+    }
+
     dirs
 }
 
@@ -125,6 +163,9 @@ pub fn resolve_text_engine(path: Option<&Path>) -> Result<TextEngineChoice, Stri
 }
 
 /// 从文件加载页面。文件不存在或不是 UTF-8 兼容字节时返回错误说明。
+///
+/// 路径完全交给 `std::fs` 处理，不做任何盘符或分隔符假设，
+/// 因此 Linux、国产 OS 与 macOS 上的相对路径同样能用。
 ///
 /// `text` 是布局与绘制共用的文本引擎，见 [`resolve_text_engine`]。
 pub fn load_file(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<Page, String> {
@@ -189,6 +230,9 @@ pub enum ShellCommand {
 }
 
 /// `zhulong open` 不带文件名时打开的页面。
+///
+/// 先看当前目录下有没有 `examples/index.html`，没有就退回仓库里的那一份；
+/// 两处都用 `Path::join` 拼，不假设任何分隔符。
 pub fn default_home() -> PathBuf {
     let local = PathBuf::from("examples").join("index.html");
     if local.is_file() {
@@ -206,13 +250,21 @@ pub enum Resolved {
 }
 
 /// 把 `href` 相对当前页面解析成本地路径；`http(s)` 等协议保持为远程。
+///
+/// 全程用 `std::path` 拼路径，不假设任何盘符或分隔符：
+/// `href` 里的片段（`#...`）与查询（`?...`）会被去掉，
+/// 剩下的部分按相对于当前文件所在目录来解析。
 pub fn resolve_link(current: &Path, href: &str) -> Resolved {
     let lower = href.to_ascii_lowercase();
     if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("//") || lower.starts_with("javascript:") || href.starts_with('#') {
         return Resolved::Remote;
     }
-    let base = current.parent().unwrap_or(Path::new("."));
-    Resolved::Local(base.join(href.split('#').next().unwrap_or(href)))
+    let base = current.parent().unwrap_or_else(|| Path::new("."));
+    let target = href.split(['#', '?']).next().unwrap_or("");
+    if target.is_empty() {
+        return Resolved::Local(base.to_path_buf());
+    }
+    Resolved::Local(base.join(target))
 }
 
 /// 一个带工具栏、历史栈与滚动位置的浏览器外壳。

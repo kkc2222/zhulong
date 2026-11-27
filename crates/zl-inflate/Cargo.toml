@@ -1,0 +1,12 @@
+[package]
+name = "zl-inflate"
+description = "Zhulong 浏览器内核 - 自研 DEFLATE 解压与 gzip / zlib 容器解析"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true

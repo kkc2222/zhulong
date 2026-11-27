@@ -2,6 +2,14 @@
 resolver = "2"
 members = ["crates/*"]
 
+# 本仓库按架构文档的里程碑计划**提前**声明全部 crate：某个 crate 建好之后，
+# 要到后面的里程碑才会被别的 crate 依赖上（例如 zl-netctx 要等批次 B 的
+# zl-kernel 才用得上）。这会让 cargo 的 unused_workspace_dependencies 检查误报，
+# 所以在这里单独关掉这一项检查，其余检查保持默认。
+# 各 crate 的 Cargo.toml 里都有 `[lints] workspace = true`，会继承这里的设置。
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
@@ -17,6 +25,10 @@ zl-layout = { path = "crates/zl-layout" }
 zl-paint = { path = "crates/zl-paint" }
 zl-engine = { path = "crates/zl-engine" }
 zl-platform = { path = "crates/zl-platform" }
+zl-inflate = { path = "crates/zl-inflate" }
+zl-net = { path = "crates/zl-net" }
+zl-principal = { path = "crates/zl-principal" }
+zl-netctx = { path = "crates/zl-netctx" }
 
 [profile.release]
 lto = "thin"

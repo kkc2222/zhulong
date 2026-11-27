@@ -1499,7 +1499,12 @@ mod fuzz {
 
     #[test]
     fn corrupted_real_font_never_panics() {
-        let path = std::path::Path::new(&std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into())).join("Fonts").join("simhei.ttf");
+        // 系统字体目录按平台查，不写死盘符路径。
+        let font_dir = match std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
+            Some(windir) => std::path::PathBuf::from(windir).join("Fonts"),
+            None => std::path::PathBuf::from("/usr/share/fonts"),
+        };
+        let path = font_dir.join("simhei.ttf");
         let Ok(bytes) = std::fs::read(&path) else {
             eprintln!("跳过：本机没有 {}", path.display());
             return;
