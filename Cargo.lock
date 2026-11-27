@@ -9,6 +9,7 @@ dependencies = [
  "zl-css",
  "zl-engine",
  "zl-geom",
+ "zl-kernel",
  "zl-paint",
  "zl-platform",
  "zl-text",
@@ -56,6 +57,16 @@ name = "zl-inflate"
 version = "0.1.0"
 
 [[package]]
+name = "zl-kernel"
+version = "0.1.0"
+dependencies = [
+ "zl-net",
+ "zl-netctx",
+ "zl-platform",
+ "zl-principal",
+]
+
+[[package]]
 name = "zl-layout"
 version = "0.1.0"
 dependencies = [
@@ -78,6 +89,7 @@ name = "zl-netctx"
 version = "0.1.0"
 dependencies = [
  "zl-net",
+ "zl-principal",
 ]
 
 [[package]]

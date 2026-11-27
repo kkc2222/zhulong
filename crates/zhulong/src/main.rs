@@ -1,21 +1,24 @@
 //! `zhulong` 命令行工具。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use zhulong::{DEFAULT_HEIGHT, DEFAULT_WIDTH, TextEngineChoice, load_file, resolve_text_engine};
+use zhulong::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Location, TextEngineChoice, load_file, resolve_text_engine};
 
 const USAGE: &str = "\
 zhulong 0.1 — 烛龙浏览器内核
 
 用法：
-  zhulong open   [文件.html] [--width W] [--height H] [--font 字体.ttf]
+  zhulong open   [文件.html | http://… | file://…] [--width W] [--height H] [--font 字体.ttf]
                                                        打开浏览器窗口；省略文件时打开 examples/index.html
   zhulong render <文件.html> [--width W] [--height H] [--out 输出.png] [--full] [--font 字体.ttf]
                                                        渲染成 PNG（--full 输出整篇文档）
   zhulong dom    <文件.html>                           打印解析出的 DOM 树
   zhulong layout <文件.html> [--width W]               打印布局树（每个盒子的坐标）
+
+网络：open 命令接受 http:// 与 file:// 地址；请求经过网络上下文，
+      Cookie 与缓存按上下文隔离（跨域跳转不带 Cookie）。
 
 字体：不指定 --font 时在系统字体目录里按候选顺序找第一个能加载的——
       Windows 上是 simhei.ttf、Deng.ttf、msyh.ttc、simsun.ttc；
@@ -32,7 +35,8 @@ zhulong 0.1 — 烛龙浏览器内核
 /// 解析后的命令行选项。
 struct Options {
     command: String,
-    file: Option<PathBuf>,
+    /// 位置参数（文件路径或 URL）的原文。
+    target: Option<String>,
     width: u32,
     height: u32,
     out: Option<PathBuf>,
@@ -65,12 +69,19 @@ fn run() -> Result<(), String> {
         return Err(format!("未知命令 {command}"));
     }
     let options = parse_args(command, rest)?;
-    let file = options.file.clone().unwrap_or_else(|| if options.command == "open" { zhulong::default_home() } else { PathBuf::new() });
-    if file.as_os_str().is_empty() {
-        return Err("请指定要打开的 HTML 文件".to_string());
-    }
-    if !file.is_file() {
-        return Err(format!("文件不存在：{}", file.display()));
+    let location = match options.target.clone() {
+        Some(text) => zhulong::resolve_target(&text),
+        None if options.command == "open" => Location::File(zhulong::default_home()),
+        None => return Err("请指定要打开的 HTML 文件".to_string()),
+    };
+    // 本地文件要检查存在；URL 不检查。
+    if let Location::File(path) = &location {
+        if path.as_os_str().is_empty() {
+            return Err("请指定要打开的 HTML 文件".to_string());
+        }
+        if !path.is_file() {
+            return Err(format!("文件不存在：{}", path.display()));
+        }
     }
     let width = options.width;
     let height = options.height;
@@ -80,15 +91,19 @@ fn run() -> Result<(), String> {
         eprintln!("zhulong：{note}");
     }
     match options.command.as_str() {
-        "open" => zhulong::run_window(&file, width, height, choice.engine.as_ref()),
-        "render" => render(&file, &options, &choice),
+        "open" => {
+            // URL 需要一个网络会话：请求要经过网络上下文。
+            let session = location.is_url().then(zhulong::Session::new);
+            zhulong::run_window_at(&location, width, height, choice.engine.as_ref(), session)
+        }
+        "render" => render(&location, &options, &choice),
         "dom" => {
-            let page = load_file(&file, width, height, choice.engine.as_ref())?;
+            let page = load_local(&location, width, height, choice.engine.as_ref())?;
             println!("{:?}", page.dom());
             Ok(())
         }
         "layout" => {
-            let page = load_file(&file, width, height, choice.engine.as_ref())?;
+            let page = load_local(&location, width, height, choice.engine.as_ref())?;
             println!("{}", page.layout());
             Ok(())
         }
@@ -96,8 +111,21 @@ fn run() -> Result<(), String> {
     }
 }
 
+/// 只支持本地文件的命令（`render` / `dom` / `layout`）用的加载入口。
+fn load_local(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn zl_text::TextEngine,
+) -> Result<zl_engine::Page, String> {
+    match location {
+        Location::File(path) => load_file(path, width, height, text),
+        Location::Url(url) => Err(format!("这个命令暂不支持 URL（只支持本地文件）：{url}")),
+    }
+}
+
 fn parse_args(command: &str, rest: &[String]) -> Result<Options, String> {
-    let mut options = Options { command: command.to_string(), file: None, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, out: None, full: false, font: None };
+    let mut options = Options { command: command.to_string(), target: None, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, out: None, full: false, font: None };
     let number = |flag: &str, value: &str| -> Result<u32, String> {
         value.parse::<u32>().ok().filter(|v| *v > 0).ok_or_else(|| format!("{flag} 需要一个正整数，收到「{value}」"))
     };
@@ -123,7 +151,7 @@ fn parse_args(command: &str, rest: &[String]) -> Result<Options, String> {
             "--full" => options.full = true,
             "--font" => options.font = Some(PathBuf::from(value()?)),
             _ if arg.starts_with('-') => return Err(format!("未知选项 {arg}")),
-            _ if options.file.is_none() => options.file = Some(PathBuf::from(arg)),
+            _ if options.target.is_none() => options.target = Some(arg.to_string()),
             _ => return Err(format!("多余的参数 {arg}")),
         }
         i += 1;
@@ -131,10 +159,10 @@ fn parse_args(command: &str, rest: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
-fn render(file: &Path, options: &Options, choice: &TextEngineChoice) -> Result<(), String> {
+fn render(location: &Location, options: &Options, choice: &TextEngineChoice) -> Result<(), String> {
     let started = Instant::now();
     let text = choice.engine.as_ref();
-    let page = load_file(file, options.width, options.height, text)?;
+    let page = load_local(location, options.width, options.height, text)?;
     let canvas = if options.full {
         page.snapshot(text)
     } else {
@@ -143,7 +171,10 @@ fn render(file: &Path, options: &Options, choice: &TextEngineChoice) -> Result<(
         canvas
     };
     let elapsed = started.elapsed();
-    let out = options.out.clone().unwrap_or_else(|| file.with_extension("png"));
+    let out = options.out.clone().unwrap_or_else(|| match location {
+        Location::File(file) => file.with_extension("png"),
+        Location::Url(url) => PathBuf::from(url).with_extension("png"),
+    });
     canvas.save_png(&out).map_err(|e| format!("无法写入 {}：{e}", out.display()))?;
     let (w, h) = page.content_size();
     println!(

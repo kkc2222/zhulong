@@ -79,6 +79,11 @@ pub enum NetError {
         /// 说明。
         message: String,
     },
+    /// 上下文已经销毁，迟到的请求应当失败。
+    Gone {
+        /// 说明。
+        message: String,
+    },
     /// 响应体超过上限。
     BodyTooLarge {
         /// 上限。
@@ -101,6 +106,11 @@ impl NetError {
     pub fn is_unsupported(&self) -> bool {
         matches!(self, NetError::Unsupported { .. })
     }
+
+    /// 这个错误是不是「上下文已经没了」（迟到的请求）。
+    pub fn is_gone(&self) -> bool {
+        matches!(self, NetError::Gone { .. })
+    }
 }
 
 impl std::fmt::Display for NetError {
@@ -113,6 +123,7 @@ impl std::fmt::Display for NetError {
             Self::Protocol { message } => write!(f, "HTTP 响应不合法：{message}"),
             Self::Io { message } => write!(f, "网络 I/O 失败：{message}"),
             Self::Unsupported { message } => write!(f, "内核暂不支持这个能力：{message}"),
+            Self::Gone { message } => write!(f, "上下文已经失效：{message}"),
             Self::BodyTooLarge { limit } => write!(f, "响应体超过上限 {limit} 字节"),
         }
     }
@@ -247,6 +258,9 @@ impl HttpClient {
 
     /// 发送一个请求并读回响应。
     pub fn send(&self, request: &Request) -> Result<Response, NetError> {
+        // 先校验：没有这一层，调用方能通过 `\r\n` 塞进额外的头，
+        // 甚至多发一条请求（请求走私）。
+        validate_request(request)?;
         let mut stream = self.open_connection(&request.url)?;
 
         let head = build_request_head(request, &self.user_agent, self.accept_encoding);
@@ -349,6 +363,57 @@ fn connect(addresses: &[SocketAddr], timeout: Duration) -> Result<TcpStream, Net
     }
 }
 
+/// 校验一个请求：方法、请求目标与请求头里都不能有 CR/LF。
+///
+/// 没有这一层，调用方就能通过 `\r\n` 往请求里塞进额外的头，
+/// 甚至多发一条请求（请求走私）。这里统一在**建连之前**拒绝，
+/// 这样不合法的请求根本不会出现在网络上。
+fn validate_request(request: &Request) -> Result<(), NetError> {
+    if !is_token(&request.method) {
+        return Err(NetError::InvalidUrl(format!("请求方法不合法：{}", request.method)));
+    }
+    let target = request.url.path_and_query();
+    if target.contains('\r') || target.contains('\n') {
+        return Err(NetError::InvalidUrl("请求目标里不能有回车或换行".to_string()));
+    }
+    for (name, value) in request.headers.iter() {
+        if !is_token(name) {
+            return Err(NetError::InvalidUrl(format!("请求头名不合法：{name}")));
+        }
+        if value.contains('\r') || value.contains('\n') {
+            return Err(NetError::InvalidUrl(format!("请求头 {name} 的值里不能有回车或换行")));
+        }
+    }
+    Ok(())
+}
+
+/// 是不是合法的 HTTP 记号（token）。
+///
+/// RFC 7230 §3.2.6：`!#$%&'*+-.^_`|~` + 数字 + 字母。
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
 /// 拼出请求头。
 fn build_request_head(request: &Request, user_agent: &str, accept_encoding: bool) -> String {
     let mut head = String::with_capacity(256);
@@ -357,7 +422,12 @@ fn build_request_head(request: &Request, user_agent: &str, accept_encoding: bool
     head.push_str(&request.url.path_and_query());
     head.push_str(" HTTP/1.1\r\n");
     head.push_str(&format!("Host: {}\r\n", request.url.host_port()));
-    head.push_str(&format!("User-Agent: {user_agent}\r\n"));
+    // `User-Agent` 的优先级：请求里带了就用请求里的。
+    // 这样网络上下文可以自定义「客户端身份」，而没带的时候用客户端默认值。
+    match request.headers.get("User-Agent") {
+        Some(value) => head.push_str(&format!("User-Agent: {value}\r\n")),
+        None => head.push_str(&format!("User-Agent: {user_agent}\r\n")),
+    }
     head.push_str("Accept: */*\r\n");
     if accept_encoding {
         head.push_str("Accept-Encoding: gzip, deflate\r\n");
@@ -448,9 +518,11 @@ fn read_body<R: Read>(reader: &mut BufReader<R>, headers: &Headers, max_body: us
     }
     // 既没有 Content-Length 也没有 chunked：读到连接关闭为止。
     let mut body = Vec::new();
+    // 多读一个字节用来判断「超上限」；`max_body` 取 `usize::MAX` 时不能溢出。
+    let limit = (max_body as u64).saturating_add(1);
     let read = reader
         .by_ref()
-        .take(max_body as u64 + 1)
+        .take(limit)
         .read_to_end(&mut body)
         .map_err(|e| io_error("读取响应体", e))?;
     if read > max_body {

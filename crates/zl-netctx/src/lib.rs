@@ -1,12 +1,30 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! 网络上下文的存储层：Cookie、HTTP 缓存与 HSTS。
+//! 网络上下文：存储层 + 上下文对象 + 注册表。
 //!
-//! 这三个存储都是**每个网络上下文一份**，彼此之间没有任何共享状态
-//! （架构 §2.7 的 N-A1 隔离要求）：Cookie 读写只经过 [`CookieStore`]，
-//! 缓存只经过 [`CacheStore`]，两个上下文之间看不到对方的任何数据。
+//! 这一层回答三个问题：
+//!
+//! - **数据存在哪**：Cookie 罐、HTTP 缓存、HSTS 表（[`store`]）——
+//!   三者都是**每个网络上下文一份**，彼此之间没有任何共享状态
+//!   （架构 §2.7 的 N-A1 隔离要求）。
+//! - **请求怎么发**：[`context::NetworkContext`] 是文档发起请求的**唯一入口**，
+//!   按「jar → cache → http → 回写」的顺序编排，并负责重定向、流量统计与事件日志。
+//! - **谁能用哪个上下文**：[`registry::NetworkContextRegistry`] 管创建 / 销毁 / 克隆，
+//!   [`registry::check_bind`] 决定某个主体能不能绑定某个上下文。
 
+pub mod context;
+pub mod log;
+pub mod registry;
 pub mod store;
 
+pub use context::{
+    ClientIdentity, Clock, ContextPolicy, FixedClock, NetworkContext, NetworkContextId, NullObserver,
+    PartitionPolicy, ProxyConfig, RequestObserver, SystemClock, TrafficStats, MAX_REDIRECTS,
+};
+pub use log::{NetEvent, NetEventLog};
+pub use registry::{
+    check_bind, decide_bind, ApprovalKind, BindDecision, BindError, DenyReason, ElevationPolicy,
+    NetworkContextRegistry, RegistryError, TaskPolicy,
+};
 pub use store::{CacheStore, CachedResponse, CookieStore, HstsStore};

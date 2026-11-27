@@ -386,7 +386,10 @@ fn parse_parts(input: &str, special_hint: Option<bool>) -> Result<Parts, UrlErro
 /// 由解析结果拼出一个完整的 URL，并按协议做归一。
 fn build(scheme: String, mut parts: Parts) -> Result<Url, UrlError> {
     let special = is_special(&scheme);
-    if special && scheme != "file" && !parts.has_authority {
+    // 特殊协议（http/https/ws/wss/ftp）必须有主机名：
+    // `http://`、`http:///`、`http://:80/` 都是非法 URL（WHATWG 口径）。
+    // `file:` 是例外——`file:///a/b` 的主机本来就是空的。
+    if special && scheme != "file" && (!parts.has_authority || parts.host.is_empty()) {
         return Err(UrlError::InvalidHost(String::new()));
     }
     if scheme == "file" && parts.host.eq_ignore_ascii_case("localhost") {

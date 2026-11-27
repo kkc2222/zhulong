@@ -64,10 +64,15 @@ impl Huffman {
 
         // 从最短的码长开始，每层可用的前缀翻倍，再减去这一层实际用掉的码字。
         // 最后剩下的正数就是「空位」个数，负数说明超额分配。
+        //
+        // 注意：这一层必须**走到码长 15**（`1..=MAX_BITS`）。
+        // 少走一层就会漏掉「1 位码字已经占满前缀空间、却又出现 15 位码字」
+        // 这类超额分配——两个 1 位码字用掉了全部 1 位前缀，
+        // 此时任何更长的码字都无处安放。
         let mut left: i32 = 1;
-        for count in counts.iter().take(MAX_BITS).skip(1) {
+        for &count in &counts[1..=MAX_BITS] {
             left <<= 1;
-            left -= i32::from(*count);
+            left -= i32::from(count);
             if left < 0 {
                 return Err(InflateError::InvalidHuffmanTable("码长集合超额分配"));
             }
@@ -234,6 +239,21 @@ mod tests {
         // 三个 1 位码字：前缀空间只有两个，放不下三个。
         assert_eq!(
             Huffman::new(&[1, 1, 1]).unwrap_err(),
+            InflateError::InvalidHuffmanTable("码长集合超额分配")
+        );
+    }
+
+    #[test]
+    fn oversubscription_at_the_last_code_length_is_rejected() {
+        // 两个 1 位码字已经占满 1 位的全部前缀空间，
+        // 此时再出现一个 15 位码字就是超额分配。
+        // 这一层曾经被漏掉（检查循环只走到码长 14）。
+        let mut lengths = [0u8; 16];
+        lengths[0] = 1;
+        lengths[1] = 1;
+        lengths[15] = 15;
+        assert_eq!(
+            Huffman::new(&lengths).unwrap_err(),
             InflateError::InvalidHuffmanTable("码长集合超额分配")
         );
     }

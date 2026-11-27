@@ -1,7 +1,10 @@
-//! Win32 窗口：整个内核里唯一的 `unsafe` 所在地。
+//! Win32 窗口：平台实现层，整个内核里 `unsafe` 与系统调用绑定的所在地。
 //!
 //! 这里只做三件事：声明用到的 Win32 API、把画布通过 StretchDIBits 贴到窗口、
 //! 把消息翻译成 [`Event`]。没有渲染逻辑，任何绘制决策都不在这里做。
+//!
+//! 本文件是 [`WindowBackend`] 的实现之一；对外的窗口 API 由上层门面
+//! `zl_platform::Window` 提供，内核的其余部分看不到 Win32。
 //!
 //! 线程模型：窗口只能在创建它的线程上使用（Win32 的要求）。窗口过程由系统在同一线程
 //! 的消息分发中调用，因此主线程阻塞在 `GetMessageW` / `present` 期间，状态不会被并发访问。
@@ -12,7 +15,9 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
+use super::traits::{EventSource, PlatformError, WindowBackend};
 use super::{Cursor, Event, Key};
 use zl_paint::Canvas;
 
@@ -32,6 +37,11 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_NCDESTROY: u32 = 0x0082;
+const WM_QUIT: u32 = 0x0012;
+
+// PeekMessage 的移除标志
+const PM_REMOVE: u32 = 0x0001;
+const PM_NOYIELD: u32 = 0x0002;
 
 // 虚拟键码
 const VK_ESCAPE: usize = 0x1B;
@@ -138,6 +148,7 @@ extern "system" {
     fn CreateWindowExW(ex_style: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, width: i32, height: i32, parent: Handle, menu: Handle, instance: Handle, param: *mut c_void) -> Handle;
     fn DefWindowProcW(window: Handle, code: u32, w: usize, l: isize) -> isize;
     fn GetMessageW(message: *mut Message, window: Handle, filter_min: u32, filter_max: u32) -> i32;
+    fn PeekMessageW(message: *mut Message, window: Handle, filter_min: u32, filter_max: u32, remove: u32) -> i32;
     fn TranslateMessage(message: *const Message) -> i32;
     fn DispatchMessageW(message: *const Message) -> isize;
     fn PostQuitMessage(code: i32);
@@ -205,16 +216,19 @@ pub struct Window {
     hand: Handle,
 }
 
-impl Window {
+impl WindowBackend for Window {
     /// 创建并显示窗口。`width` / `height` 是客户区尺寸（物理像素）。
-    pub fn open(title: &str, width: u32, height: u32) -> Result<Window, String> {
+    fn open(title: &str, width: u32, height: u32) -> Result<Self, PlatformError>
+    where
+        Self: Sized,
+    {
         // SAFETY: 以下调用都传入有效的指针 / 句柄，并检查了可能失败的返回值。
         unsafe {
             // 让客户区坐标等于物理像素，避免系统缩放把画面弄糊
             SetProcessDPIAware();
             let instance = GetModuleHandleW(null());
             if instance.is_null() {
-                return Err("GetModuleHandleW 返回空".to_string());
+                return Err(PlatformError::Other("GetModuleHandleW 返回空".to_string()));
             }
             let arrow = LoadCursorW(null_mut(), IDC_ARROW);
             let hand = LoadCursorW(null_mut(), IDC_HAND);
@@ -255,7 +269,7 @@ impl Window {
             );
             if handle.is_null() {
                 let code = GetLastError();
-                return Err(format!("CreateWindowExW 失败，错误码 {code}"));
+                return Err(PlatformError::Other(format!("CreateWindowExW 失败，错误码 {code}")));
             }
             let mut state = Box::new(State {
                 pixels: Vec::new(),
@@ -271,12 +285,111 @@ impl Window {
     }
 
     /// 客户区尺寸（物理像素）。
-    pub fn client_size(&self) -> (u32, u32) {
+    fn client_size(&self) -> (u32, u32) {
         (self.state.width.max(0) as u32, self.state.height.max(0) as u32)
     }
 
-    /// 等待下一个事件。窗口关闭后永远返回 `None`。
-    pub fn poll_event(&mut self) -> Option<Event> {
+    /// 把画布贴到窗口上，并保留一份像素供系统重绘（`WM_PAINT`）使用。
+    fn present(&mut self, canvas: &Canvas) {
+        // SAFETY: 状态指针来自 `Box`，在 `Window` 存活期间有效。借用在调用 Win32 之前结束。
+        unsafe {
+            {
+                let state = self.state.as_mut();
+                state.pixels = canvas.bgra8();
+                state.width = canvas.width() as i32;
+                state.height = canvas.height() as i32;
+            }
+            let dc = GetDC(self.handle);
+            if dc.is_null() {
+                return;
+            }
+            blit(dc, self.handle, self.state.frame());
+            ReleaseDC(self.handle, dc);
+        }
+    }
+
+    /// 设置窗口标题。
+    fn set_title(&mut self, title: &str) {
+        // SAFETY: 句柄与以 NUL 结尾的缓冲区都有效。
+        unsafe {
+            let title = wide(title);
+            SetWindowTextW(self.handle, title.as_ptr());
+        }
+    }
+
+    /// 切换鼠标指针形状。
+    fn set_cursor(&mut self, cursor: Cursor) {
+        let handle = match cursor {
+            Cursor::Arrow => self.arrow,
+            Cursor::Hand => self.hand,
+        };
+        self.state.cursor = handle;
+        // SAFETY: 光标句柄来自 `LoadCursorW`，是共享的系统光标。
+        unsafe {
+            SetCursor(handle);
+        }
+    }
+
+    /// 请求系统立即重绘：走 `WM_PAINT`，用保留的最近一帧上屏。
+    fn repaint(&mut self) {
+        // SAFETY: 句柄有效；重绘会同步调用窗口过程，那里只用裸指针读状态。
+        unsafe {
+            RedrawWindow(self.handle, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
+        }
+    }
+
+    /// 读回客户区上一个像素的 RGB（物理像素坐标），用于自检上屏结果。
+    /// 窗口被遮挡或坐标越界时返回 `None`。
+    fn read_pixel(&self, x: u32, y: u32) -> Option<[u8; 3]> {
+        if x as i32 >= self.state.width || y as i32 >= self.state.height {
+            return None;
+        }
+        // SAFETY: 句柄有效；`GetDC` / `ReleaseDC` 成对调用。
+        unsafe {
+            let dc = GetDC(self.handle);
+            if dc.is_null() {
+                return None;
+            }
+            let pixel = GetPixel(dc, x as i32, y as i32);
+            ReleaseDC(self.handle, dc);
+            // COLORREF 是 0x00BBGGRR；`CLR_INVALID` 表示读取失败
+            (pixel != u32::MAX).then_some([pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8])
+        }
+    }
+}
+
+impl Window {
+    /// 非阻塞地抽干消息队列；遇到 `WM_QUIT` 返回 `false`（窗口已关闭）。
+    ///
+    /// 这是 `wait_event` 的内部工具：与阻塞式的 `GetMessageW` 不同，
+    /// 它不会在系统调用里等着，因此调用方能自己控制超时。
+    fn pump_messages(&mut self) -> bool {
+        // SAFETY: `Message` 由 PeekMessageW 填充；窗口销毁后不再解引用状态。
+        unsafe {
+            loop {
+                let mut message: Message = zeroed();
+                let has_message = PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE | PM_NOYIELD);
+                if has_message == 0 {
+                    return true;
+                }
+                if message.code == WM_QUIT {
+                    self.closed = true;
+                    return false;
+                }
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+}
+
+impl EventSource for Window {
+    /// 取下一个事件；窗口关闭后永远返回 `None`。
+    ///
+    /// 这里用的是**阻塞**的 `GetMessageW`：没有消息时就在系统调用里等着。
+    /// 需要「等一小段时间」的场景（内核事件循环）请用
+    /// [`EventSource::wait_event`]，它是非阻塞的。
+    fn poll_event(&mut self) -> Option<Event> {
         // SAFETY: `handle` 有效；`Message` 由 GetMessageW 填充。窗口销毁后不再解引用状态。
         unsafe {
             loop {
@@ -305,71 +418,29 @@ impl Window {
         }
     }
 
-    /// 把画布贴到窗口上，并保留一份像素供系统重绘（`WM_PAINT`）使用。
-    pub fn present(&mut self, canvas: &Canvas) {
-        // SAFETY: 状态指针来自 `Box`，在 `Window` 存活期间有效。借用在调用 Win32 之前结束。
-        unsafe {
-            {
-                let state = self.state.as_mut();
-                state.pixels = canvas.bgra8();
-                state.width = canvas.width() as i32;
-                state.height = canvas.height() as i32;
-            }
-            let dc = GetDC(self.handle);
-            if dc.is_null() {
-                return;
-            }
-            blit(dc, self.handle, self.state.frame());
-            ReleaseDC(self.handle, dc);
-        }
-    }
-
-    /// 设置窗口标题。
-    pub fn set_title(&mut self, title: &str) {
-        // SAFETY: 句柄与以 NUL 结尾的缓冲区都有效。
-        unsafe {
-            let title = wide(title);
-            SetWindowTextW(self.handle, title.as_ptr());
-        }
-    }
-
-    /// 切换鼠标指针形状。
-    pub fn set_cursor(&mut self, cursor: Cursor) {
-        let handle = match cursor {
-            Cursor::Arrow => self.arrow,
-            Cursor::Hand => self.hand,
-        };
-        self.state.cursor = handle;
-        // SAFETY: 光标句柄来自 `LoadCursorW`，是共享的系统光标。
-        unsafe {
-            SetCursor(handle);
-        }
-    }
-
-    /// 请求系统立即重绘：走 `WM_PAINT`，用保留的最近一帧上屏。
-    pub fn repaint(&mut self) {
-        // SAFETY: 句柄有效；重绘会同步调用窗口过程，那里只用裸指针读状态。
-        unsafe {
-            RedrawWindow(self.handle, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW);
-        }
-    }
-
-    /// 读回客户区上一个像素的 RGB（物理像素坐标），用于自检上屏结果。
-    /// 窗口被遮挡或坐标越界时返回 `None`。
-    pub fn read_pixel(&self, x: u32, y: u32) -> Option<[u8; 3]> {
-        if x as i32 >= self.state.width || y as i32 >= self.state.height {
-            return None;
-        }
-        // SAFETY: 句柄有效；`GetDC` / `ReleaseDC` 成对调用。
-        unsafe {
-            let dc = GetDC(self.handle);
-            if dc.is_null() {
+    /// 等待下一个事件，最多等 `timeout`；超时返回 `None`。
+    ///
+    /// 用非阻塞的 `PeekMessageW` 抽干消息队列，因此这个上限是**真的**上限，
+    /// 不会像阻塞式的 `GetMessageW` 那样一直等着。
+    fn wait_event(&mut self, timeout: Duration) -> Option<Event> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.closed {
                 return None;
             }
-            let pixel = GetPixel(dc, x as i32, y as i32);
-            ReleaseDC(self.handle, dc);
-            // COLORREF 是 0x00BBGGRR；`CLR_INVALID` 表示读取失败
-            (pixel != u32::MAX).then_some([pixel as u8, (pixel >> 8) as u8, (pixel >> 16) as u8])
+            if let Some(event) = self.state.pending.pop_front() {
+                return Some(event);
+            }
+            if !self.pump_messages() {
+                return None;
+            }
+            if let Some(event) = self.state.pending.pop_front() {
+                return Some(event);
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 }

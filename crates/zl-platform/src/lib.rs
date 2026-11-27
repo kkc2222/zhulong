@@ -3,11 +3,30 @@
 
 //! 平台层：把画布放上屏幕，并把系统输入翻译成内核事件。
 //!
-//! 这是整个内核里**唯一**含有 `unsafe` 的 crate，且 `unsafe` 全部封闭在私有的 `win32`
-//! 模块里：那里直接声明了二十几条 Win32 API（不依赖任何第三方绑定库），除此之外的代码
-//! 和其余 crate 一样受 `deny(unsafe_code)` 约束。内核的其他部分对窗口、消息循环一无所知。
+//! 这一层分成两半（架构 §3.4）：
 //!
-//! 目前只实现了 Windows；其他平台上 [`Window::open`] 返回错误。
+//! - **抽象层**（[`traits`]，将来的 `font` / `path` / `tls`）：只写安全代码，
+//!   用 trait 描述「平台能做什么」。内核的其余部分只认 trait，不认任何
+//!   具体系统 API。
+//! - **实现层**（`win32.rs`，将来的 `schannel.rs` / `x11.rs`）：直接声明
+//!   系统 API，是整个内核里**唯一**允许出现 `unsafe` 与系统调用绑定的
+//!   地方；每个实现文件自己写 `#![allow(unsafe_code)]`，覆盖 crate 根的
+//!   `deny(unsafe_code)`。
+//!
+//! [`Window`] 是**门面**：对外的公开方法与 M2 完全一致（七个方法加上
+//! `Window::open` 的 `Result<Window, String>`），内部持有一个
+//! `Box<dyn WindowBackend>`。后端的选择集中在**一个** `#[cfg]` 函数
+//! （[`open_platform_window`]）里，平台分支不会散落到别处。
+
+use std::time::Duration;
+
+use zl_paint::Canvas;
+
+pub mod path;
+pub mod traits;
+
+pub use path::{data_dir, file_url_to_path, path_to_file_url, FileUrlParts, PathError};
+pub use traits::{EventQueue, EventSink, EventSource, PlatformError, WindowBackend};
 
 /// 鼠标指针形状。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -78,14 +97,96 @@ pub enum Event {
     Key(Key),
 }
 
+/// 窗口：平台无关的门面。
+///
+/// 七个公开方法（`client_size` / `present` / `set_title` / `set_cursor` /
+/// `repaint` / `read_pixel` / `poll_event`）与 M2 一字未改，
+/// [`Window::open`] 的返回类型也仍然是 `Result<Window, String>`——
+/// 差别只在于内部多了一层 `Box<dyn WindowBackend>`。
+pub struct Window {
+    /// 具体后端。
+    inner: Box<dyn WindowBackend>,
+}
+
+impl Window {
+    /// 创建并显示窗口。`width` / `height` 是客户区尺寸（物理像素）。
+    ///
+    /// 错误文案是简体中文；无窗口能力时说明**为什么**（缺桌面会话 / 该平台未实现）。
+    pub fn open(title: &str, width: u32, height: u32) -> Result<Window, String> {
+        let inner = open_platform_window(title, width, height).map_err(|error| error.to_string())?;
+        Ok(Window { inner })
+    }
+
+    /// 客户区尺寸（物理像素）。
+    pub fn client_size(&self) -> (u32, u32) {
+        self.inner.client_size()
+    }
+
+    /// 取下一个事件；没有就返回 `None`（窗口已关闭时永远 `None`）。
+    ///
+    /// 这是 M2 就有的**固有方法**，转发到 [`EventSource`]，所以
+    /// `zhulong::run_window` 的调用点一行都不用改。
+    pub fn poll_event(&mut self) -> Option<Event> {
+        self.inner.poll_event()
+    }
+
+    /// 把一帧贴到窗口上。
+    pub fn present(&mut self, canvas: &Canvas) {
+        self.inner.present(canvas);
+    }
+
+    /// 设置窗口标题。
+    pub fn set_title(&mut self, title: &str) {
+        self.inner.set_title(title);
+    }
+
+    /// 切换鼠标指针形状。
+    pub fn set_cursor(&mut self, cursor: Cursor) {
+        self.inner.set_cursor(cursor);
+    }
+
+    /// 请求系统立即重绘（走系统的重绘路径，用保留的最近一帧上屏）。
+    pub fn repaint(&mut self) {
+        self.inner.repaint();
+    }
+
+    /// 读回客户区一个像素的 RGB（物理像素坐标）；越界或被遮挡时返回 `None`。
+    pub fn read_pixel(&self, x: u32, y: u32) -> Option<[u8; 3]> {
+        self.inner.read_pixel(x, y)
+    }
+}
+
+impl EventSource for Window {
+    fn poll_event(&mut self) -> Option<Event> {
+        self.inner.poll_event()
+    }
+
+    fn wait_event(&mut self, timeout: Duration) -> Option<Event> {
+        self.inner.wait_event(timeout)
+    }
+}
+
+/// 按平台挑一个窗口后端。
+///
+/// **后端选择集中在这一个 `#[cfg]` 函数里**：平台分支不会散落到别处，
+/// 内核的其余部分只看见 `Box<dyn WindowBackend>`。
+fn open_platform_window(
+    title: &str,
+    width: u32,
+    height: u32,
+) -> Result<Box<dyn WindowBackend>, PlatformError> {
+    #[cfg(windows)]
+    {
+        win32::Window::open(title, width, height).map(|window| Box::new(window) as Box<dyn WindowBackend>)
+    }
+    #[cfg(not(windows))]
+    {
+        stub::Window::open(title, width, height).map(|window| Box::new(window) as Box<dyn WindowBackend>)
+    }
+}
+
 #[cfg(windows)]
 mod win32;
 
-#[cfg(windows)]
-pub use win32::Window;
-
 #[cfg(not(windows))]
 mod stub;
-
-#[cfg(not(windows))]
-pub use stub::Window;

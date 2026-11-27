@@ -88,6 +88,17 @@ impl CookieStore {
         self.entries.iter().map(|entry| entry.cookie.clone()).collect()
     }
 
+    /// 导出全部 Cookie，**连同分区键**。
+    ///
+    /// 克隆上下文时要用这个：分区键是 Cookie 身份的一部分，
+    /// 丢掉它会让克隆出来的 Cookie 掉进默认分区。
+    pub fn snapshot_with_partitions(&self) -> Vec<(Cookie, Option<String>)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.cookie.clone(), entry.partition.clone()))
+            .collect()
+    }
+
     /// 导出某个分区里的 Cookie。
     pub fn snapshot_partition(&self, partition: Option<&str>) -> Vec<Cookie> {
         self.entries
@@ -281,6 +292,16 @@ impl CacheStore {
             self.total_bytes = self.total_bytes.saturating_sub(oldest.response.size());
         }
         true
+    }
+
+    /// 导出全部缓存条目（键 + 记录）。
+    ///
+    /// 克隆上下文时要把缓存一并复制过去；顺序是写入顺序（最旧的在前）。
+    pub fn snapshot(&self) -> Vec<(String, CachedResponse)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.url.clone(), entry.response.clone()))
+            .collect()
     }
 
     /// 删掉某个 URL 的缓存，返回是否真的删掉了。

@@ -4,10 +4,12 @@
 #![warn(missing_docs)]
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use zl_css::BorderStyle;
 use zl_engine::Page;
 use zl_geom::{Color, Edges, Rect};
+use zl_kernel::{resolve_url, Kernel, LoadError, LoadedDocument, NetworkContextId};
 use zl_paint::{draw_border, Canvas};
 use zl_platform::{Cursor, Event, Key, Window};
 use zl_text::{BitmapFont, PixelSink, SharedTextEngine, TextEngine, TrueTypeFont};
@@ -375,18 +377,186 @@ pub fn resolve_link(current: &Path, href: &str) -> Resolved {
     Resolved::Local(base.join(target))
 }
 
+/// 一个位置：本地文件或 URL。
+///
+/// 命令行既接受文件路径，也接受 `http://` 与 `file://` 地址。
+/// 这一层只负责**分清两种形态**，真正的加载在 [`Session`] 里。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Location {
+    /// 本地文件。
+    File(PathBuf),
+    /// URL（`http:` / `https:` / `file:`）。
+    Url(String),
+}
+
+impl Location {
+    /// 显示用的文本（本地路径或 URL 原文）。
+    pub fn display(&self) -> String {
+        match self {
+            Location::File(path) => path.display().to_string(),
+            Location::Url(url) => url.clone(),
+        }
+    }
+
+    /// 是不是 URL。
+    pub fn is_url(&self) -> bool {
+        matches!(self, Location::Url(_))
+    }
+}
+
+/// 判断命令行给的参数是 URL 还是本地路径。
+///
+/// 只有 `http://`、`https://`、`file://` 三种前缀算 URL；
+/// `C:\…` 这种盘符路径**不是** URL（`resolve_target` 不做任何盘符假设，
+/// 只看前缀）。
+pub fn resolve_target(arg: &str) -> Location {
+    let trimmed = arg.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://") {
+        return Location::Url(trimmed.to_string());
+    }
+    Location::File(PathBuf::from(trimmed))
+}
+
+/// 是不是一个绝对 URL（`http:` / `https:` / `file:`）。
+fn is_absolute_url(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
+}
+
+/// 一次浏览会话：一个网络上下文 + 一个文档加载器。
+///
+/// 会话里的请求**一定**经过网络上下文，因此 Cookie、缓存与重定向
+/// 都按上下文编排，页面之间不会互相串味。
+#[derive(Debug)]
+pub struct Session {
+    /// 内核雏形（持有主体表与上下文表）。
+    kernel: Arc<Kernel>,
+    /// 这个会话用的网络上下文。
+    context: NetworkContextId,
+}
+
+impl Default for Session {
+    fn default() -> Session {
+        Session::new()
+    }
+}
+
+impl Session {
+    /// 新建一个会话（用固定的人主体建一个网络上下文）。
+    pub fn new() -> Session {
+        Session::with_name("默认")
+    }
+
+    /// 用指定的名字新建会话。
+    pub fn with_name(name: &str) -> Session {
+        let mut kernel = Kernel::new();
+        let human = kernel.human();
+        let context = kernel.create_context(&human, name).expect("新建网络上下文不会失败");
+        Session { kernel: Arc::new(kernel), context }
+    }
+
+    /// 这个会话用的网络上下文 id。
+    pub fn context_id(&self) -> NetworkContextId {
+        self.context
+    }
+
+    /// 加载一个 URL。
+    pub fn load(&self, url: &str) -> Result<LoadedDocument, LoadError> {
+        self.kernel.load(self.context, url)
+    }
+}
+
+/// 加载失败（带上位置，才能给出准确的中文提示）。
+enum LoadFailure {
+    /// 本地文件读不到。
+    File(PathBuf),
+    /// URL 加载失败。
+    Url(String, String),
+}
+
+impl LoadFailure {
+    /// 面向用户的中文提示。
+    fn message(&self) -> String {
+        match self {
+            LoadFailure::File(path) => format!("无法打开 {}", path.display()),
+            LoadFailure::Url(url, reason) => format!("无法打开 {url}：{reason}"),
+        }
+    }
+}
+
+/// 按位置加载一份页面。
+fn load_location(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<&Session>,
+) -> Result<Page, LoadFailure> {
+    match location {
+        Location::File(path) => {
+            load_file(path, width, height, text).map_err(|_| LoadFailure::File(path.clone()))
+        }
+        Location::Url(url) => {
+            // `file:` 是本地文件，不需要网络会话。
+            if url.to_ascii_lowercase().starts_with("file://") {
+                let document = zl_kernel::DocumentLoader::new()
+                    .load_file_url(url)
+                    .map_err(|error| LoadFailure::Url(url.clone(), error.to_string()))?;
+                return Ok(Page::load(&document.bytes, viewport(width, height), text));
+            }
+            let Some(session) = session else {
+                return Err(LoadFailure::Url(url.clone(), "当前没有网络会话".to_string()));
+            };
+            let document = session.load(url).map_err(|error| LoadFailure::Url(url.clone(), error.to_string()))?;
+            Ok(Page::load(&document.bytes, viewport(width, height), text))
+        }
+    }
+}
+
+/// 把页面里的链接解析成一个位置。
+///
+/// - 绝对 URL（`http:` / `https:` / `file:`）→ [`Location::Url`]；
+/// - 当前页是 URL 时，相对链接按 **URL 规则**解析；
+/// - 当前页是本地文件时，相对链接按**文件路径**解析。
+pub fn resolve_link_location(current: &Location, href: &str) -> Location {
+    if is_absolute_url(href) {
+        return Location::Url(href.trim().to_string());
+    }
+    match current {
+        Location::Url(base) => match resolve_url(base, href) {
+            Some(url) => Location::Url(url),
+            None => current.clone(),
+        },
+        Location::File(path) => match resolve_link(path, href) {
+            Resolved::Local(target) => Location::File(target),
+            // `javascript:`、`#片段` 这类不是可导航的位置。
+            Resolved::Remote => current.clone(),
+        },
+    }
+}
+
 /// 一个带工具栏、历史栈与滚动位置的浏览器外壳。
 ///
 /// 所有状态都在 Rust 侧；窗口层只负责投递事件与把 [`BrowserShell::render`] 的画布贴到屏幕。
+///
+/// 当前位置既可以是**本地文件**，也可以是 **URL**：两种形态都存在历史栈里，
+/// 切换时只是换一种加载方式。
 pub struct BrowserShell {
     page: Page,
+    /// 当前置的显示文本（本地路径或 URL 原文）。
     path: PathBuf,
-    history: Vec<PathBuf>,
+    /// 当前位置。
+    location: Location,
+    /// 历史栈。
+    history: Vec<Location>,
     index: usize,
     scroll: (f32, f32),
     width: u32,
     height: u32,
     status: Option<String>,
+    /// 加载 URL 用的会话；`None` 表示只支持本地文件。
+    session: Option<Session>,
 }
 
 impl BrowserShell {
@@ -396,12 +566,41 @@ impl BrowserShell {
         Ok(BrowserShell {
             page,
             path: path.to_path_buf(),
-            history: vec![path.to_path_buf()],
+            location: Location::File(path.to_path_buf()),
+            history: vec![Location::File(path.to_path_buf())],
             index: 0,
             scroll: (0.0, 0.0),
             width,
             height,
             status: None,
+            session: None,
+        })
+    }
+
+    /// 打开一个位置（本地文件或 URL）。
+    ///
+    /// 打开 URL 时必须给一个 [`Session`]：请求要经过网络上下文，
+    /// 否则 Cookie 与缓存的隔离就不成立。
+    pub fn open_location(
+        location: &Location,
+        width: u32,
+        height: u32,
+        text: &dyn TextEngine,
+        session: Option<Session>,
+    ) -> Result<BrowserShell, String> {
+        let page = load_location(location, width, content_height(height), text, session.as_ref())
+            .map_err(|failure| failure.message())?;
+        Ok(BrowserShell {
+            page,
+            path: location_display_path(location),
+            location: location.clone(),
+            history: vec![location.clone()],
+            index: 0,
+            scroll: (0.0, 0.0),
+            width,
+            height,
+            status: None,
+            session,
         })
     }
 
@@ -411,8 +610,15 @@ impl BrowserShell {
     }
 
     /// 当前页面路径。
+    ///
+    /// 打开的是 URL 时，这里给的是 URL 文本（地址栏直接显示它）。
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 当前位置（本地文件或 URL）。
+    pub fn location(&self) -> &Location {
+        &self.location
     }
 
     /// 窗口标题。
@@ -527,13 +733,18 @@ impl BrowserShell {
         }
         let href = self.page.link_at(x, y - TOOLBAR_HEIGHT as f32, self.scroll);
         let Some(href) = href else { return false };
-        match resolve_link(&self.path, &href) {
-            Resolved::Local(target) => {
+        match resolve_link_location(&self.location, &href) {
+            Location::File(target) => {
                 self.navigate(&target, text, true);
                 true
             }
-            Resolved::Remote => {
-                self.status = Some(format!("暂不支持网络，无法打开 {href}"));
+            Location::Url(url) => {
+                // 有会话就真去打开；没会话就如实说「暂不支持网络」。
+                if self.session.is_some() {
+                    self.navigate_to(&Location::Url(url), text, true);
+                } else {
+                    self.status = Some(format!("暂不支持网络，无法打开 {href}"));
+                }
                 true
             }
         }
@@ -552,19 +763,29 @@ impl BrowserShell {
 
     /// 打开新页面并压入历史栈（最多 100 条）。
     pub fn navigate(&mut self, target: &Path, text: &dyn TextEngine, push: bool) {
-        let Ok(page) = load_file(target, self.width, content_height(self.height), text) else {
-            self.status = Some(format!("无法打开 {}", target.display()));
-            return;
+        self.navigate_to(&Location::File(target.to_path_buf()), text, push);
+    }
+
+    /// 打开一个新位置（本地文件或 URL）并压入历史栈（最多 100 条）。
+    pub fn navigate_to(&mut self, target: &Location, text: &dyn TextEngine, push: bool) {
+        let loaded = load_location(target, self.width, content_height(self.height), text, self.session.as_ref());
+        let page = match loaded {
+            Ok(page) => page,
+            Err(failure) => {
+                self.status = Some(failure.message());
+                return;
+            }
         };
         if push {
             self.history.truncate(self.index + 1);
-            self.history.push(target.to_path_buf());
+            self.history.push(target.clone());
             if self.history.len() > HISTORY_LIMIT {
                 self.history.remove(0);
             }
             self.index = self.history.len() - 1;
         }
-        self.path = target.to_path_buf();
+        self.path = location_display_path(target);
+        self.location = target.clone();
         self.page = page;
         self.scroll = (0.0, 0.0);
         self.status = None;
@@ -577,7 +798,7 @@ impl BrowserShell {
         }
         self.index -= 1;
         let target = self.history[self.index].clone();
-        self.navigate(&target, text, false);
+        self.navigate_to(&target, text, false);
     }
 
     /// 前进。
@@ -587,19 +808,19 @@ impl BrowserShell {
         }
         self.index += 1;
         let target = self.history[self.index].clone();
-        self.navigate(&target, text, false);
+        self.navigate_to(&target, text, false);
     }
 
     /// 刷新当前页。
     pub fn reload(&mut self, text: &dyn TextEngine) {
-        let target = self.path.clone();
-        self.navigate(&target, text, false);
+        let target = self.location.clone();
+        self.navigate_to(&target, text, false);
     }
 
     /// 回到中文首页。
     pub fn home(&mut self, text: &dyn TextEngine) {
-        let home = default_home();
-        self.navigate(&home, text, true);
+        let home = Location::File(default_home());
+        self.navigate_to(&home, text, true);
     }
 
     /// 把工具栏与网页内容合成一张完整画布，方便窗口上屏与截图复用。
@@ -619,6 +840,14 @@ impl BrowserShell {
 
 fn content_height(height: u32) -> u32 {
     height.saturating_sub(TOOLBAR_HEIGHT)
+}
+
+/// 位置的显示文本：本地路径原样，URL 当作路径文本用。
+fn location_display_path(location: &Location) -> PathBuf {
+    match location {
+        Location::File(path) => path.clone(),
+        Location::Url(url) => PathBuf::from(url),
+    }
 }
 
 fn title_of(page: &Page, path: &Path) -> String {
@@ -701,7 +930,18 @@ pub fn shell_canvas(
 
 /// 打开一个带工具栏的浏览器窗口，直到用户关闭窗口。
 pub fn run_window(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<(), String> {
-    let mut shell = BrowserShell::open(path, width, height, text)?;
+    run_window_at(&Location::File(path.to_path_buf()), width, height, text, None)
+}
+
+/// 打开一个位置（本地文件或 URL）的浏览器窗口，直到用户关闭窗口。
+pub fn run_window_at(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+) -> Result<(), String> {
+    let mut shell = BrowserShell::open_location(location, width, height, text, session)?;
     let mut window = Window::open(&shell.title(), width, height)?;
     let mut cursor_state = Cursor::Arrow;
     window.present(&shell.render(text));
