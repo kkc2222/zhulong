@@ -2027,6 +2027,10 @@ sequenceDiagram
 > | 批次 A 结项 | 截至 2026-11-27 | **867 / 0 / 2** |
 > | **当前锚点** | `f3de24d` | **870 / 0 / 2** |
 >
+> **`f3de24d` 的 870 / 0 / 2 是架构师独立实测的（2026-11-27），不是采信**：做法是 `git archive f3de24d` 解到**仓库外**的独立目录（**不碰主工作区、不动 `Cargo.lock`、不与别人的 `target/` 抢锁**），跑 `cargo test --workspace --offline`，再取输出里全部 71 条 `test result:` 行的 `passed` / `failed` / `ignored` **求和**——得 **870 / 0 / 2**，**与主理人的独立实测一致**。两条 `ignored` 也逐条对上了：`zhulong` 的 `window_shows_what_we_painted`（`crates/zhulong/tests/window_smoke.rs:18`）与 `zl-platform` 的 `窗口的固有方法与事件来源一致`（`crates/zl-platform/tests/platform_traits.rs:54`）——**正是第 8 条里说的那 2 条**。**全仓零第三方依赖**（根 `[workspace.dependencies]` 全是仓库内 path 依赖），所以 `--offline` **不需要 registry**，本机没有 crates 镜像也能跑全量基线。
+>
+> **Windows 上跑全量基线的一个坑（QA 与工程师都会踩，记一下）**：本机跑 `cargo test --workspace` 若报**大量 `failed to remove ... .rcgu.o: 拒绝访问 (os error 5)`** 并跟着 `could not compile X due to N previous errors`，**那不是代码坏了**，是 rustc 清增量编译的临时 `.o` 文件撞上了文件占用。**加 `CARGO_INCREMENTAL=0` 重跑即可**（实测：加之前全量编译失败，加之后 `EXIT=0`、基线 870 / 0 / 2）。**别把这种失败读成「代码有问题」而去返工**。
+>
 > **339** 是 **M2 收尾**时的数字（当时 339 / 0 / 1 忽略），**只保留在历史语境里**，不得出现在当前基线的表述中。**867 是「批次 A 结项时」的数字（历史锚点）；当前锚点是 870（截至 `f3de24d`）**——`f3de24d` 是 QA 修正一处过严断言、并补 3 条端到端断言的那次提交。工作区含工程师在途的批次 C 改动，**这个数会继续涨**——引用时务必带「截至某提交 / 某日」的锚点，**别让两个数打架**。
 >
 > 技术细节的澄清（某个 API 怎么用、某个报错怎么解读、文档某句话指什么）可以在工程师、架构师之间直接进行，**不必绕行**——只是**不要在澄清之外顺带改变任务范围**。
