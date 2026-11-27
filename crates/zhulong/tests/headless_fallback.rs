@@ -137,6 +137,33 @@ fn 未指定_out_时沿用_render_的同名_png_约定() {
 }
 
 #[test]
+fn 窗口注入变体把_opener_的错误原样透传且无全局状态() {
+    let location = zhulong::resolve_target(fixture().to_string_lossy().as_ref());
+    let error = zhulong::run_window_at_with_opener(
+        &location,
+        320,
+        240,
+        &BitmapFont,
+        None,
+        |_title, _width, _height| Err("测试后端拒绝打开窗口".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(error, "测试后端拒绝打开窗口");
+
+    // 再调一次默认 opener 之外的另一个错误，确认上一次注入没有被进程全局状态记住。
+    let second = zhulong::run_window_at_with_opener(
+        &location,
+        320,
+        240,
+        &BitmapFont,
+        None,
+        |_title, _width, _height| Err("第二次注入".to_string()),
+    )
+    .unwrap_err();
+    assert_eq!(second, "第二次注入");
+}
+
+#[test]
 fn m2_的窗口入口签名一字未改() {
     /// M2 原有的位置版窗口入口类型。
     type WindowAtEntry =

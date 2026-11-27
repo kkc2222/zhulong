@@ -820,10 +820,32 @@ pub fn run_headless_at(
     save_shell_png(&shell, text, location, out)
 }
 
+/// 构造浏览器外壳，并尝试用给定 opener 打开窗口。
+///
+/// 窗口失败不在此处转成错误，而是把结果交回调用方：
+/// 纯窗口入口原样透传，带降级的入口则改用同一张画布离屏输出。
+fn shell_and_window_with<F>(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    open_window: F,
+) -> Result<(BrowserShell, Result<Window, String>), String>
+where
+    F: FnOnce(&str, u32, u32) -> Result<Window, String>,
+{
+    let shell = BrowserShell::open_location(location, width, height, text, session)?;
+    let window = open_window(&shell.title(), width, height);
+    Ok((shell, window))
+}
+
 /// 用注入的窗口打开函数决定走窗口还是离屏渲染。
 ///
-/// 生产入口是 [`run_window_or_headless_at`]；测试注入一个返回 `Err` 的后端，
-/// 就能在有桌面会话的机器上复现「没有图形会话」，不需要平台分支或环境变量。
+/// 这是 [`run_window_or_headless_at`] 的可注入版本：注入点仅供测试与自定义后端使用，
+/// 生产路径请走 [`run_window_or_headless_at`]。测试注入返回 `Err` 的后端，
+/// 即可在有桌面会话的机器上复现「没有图形会话」，不写平台分支、不读环境变量、
+/// 也不依赖任何进程级全局状态。
 #[allow(clippy::too_many_arguments)]
 pub fn run_window_or_headless_with<F>(
     location: &Location,
@@ -836,14 +858,15 @@ pub fn run_window_or_headless_with<F>(
     open_window: F,
 ) -> Result<OpenOutcome, String>
 where
-    F: FnOnce(&str, u32, u32) -> Result<Window, String>,
+    F: Fn(&str, u32, u32) -> Result<Window, String>,
 {
     if headless {
         let path = run_headless_at(location, width, height, text, session, out)?;
         return Ok(OpenOutcome::Headless { path, reason: HeadlessReason::Explicit });
     }
-    let shell = BrowserShell::open_location(location, width, height, text, session)?;
-    let window = match open_window(&shell.title(), width, height) {
+    let (shell, window) =
+        shell_and_window_with(location, width, height, text, session, open_window)?;
+    let window = match window {
         Ok(window) => window,
         // 打不开窗口不等于任务失败：同一张画布换个交付形态。
         Err(_) => {
@@ -882,6 +905,29 @@ pub fn run_window(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -
     run_window_at(&Location::File(path.to_path_buf()), width, height, text, None)
 }
 
+/// 可注入窗口打开函数的窗口入口；仅供测试与自定义后端使用。
+///
+/// 生产路径请走 [`run_window_at`]，它本就把 `Window::open` 作为默认 opener。
+/// 注入的 opener 返回 `Err` 时本函数原样透传错误；若希望在无窗口时离屏渲染，
+/// 请使用 [`run_window_or_headless_with`]（ Err 会转成 [`HeadlessReason::NoDisplay`]）。
+/// 这里不写平台分支、不读环境变量、不设进程级全局状态。
+pub fn run_window_at_with_opener<F>(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    open_window: F,
+) -> Result<(), String>
+where
+    F: Fn(&str, u32, u32) -> Result<Window, String>,
+{
+    let (shell, window) =
+        shell_and_window_with(location, width, height, text, session, open_window)?;
+    let window = window?;
+    run_window_loop(shell, window, text)
+}
+
 /// 打开一个位置（本地文件或 URL）的浏览器窗口，直到用户关闭窗口。
 pub fn run_window_at(
     location: &Location,
@@ -890,9 +936,9 @@ pub fn run_window_at(
     text: &dyn TextEngine,
     session: Option<Session>,
 ) -> Result<(), String> {
-    let shell = BrowserShell::open_location(location, width, height, text, session)?;
-    let window = Window::open(&shell.title(), width, height)?;
-    run_window_loop(shell, window, text)
+    run_window_at_with_opener(location, width, height, text, session, |title, w, h| {
+        Window::open(title, w, h).map_err(|error| error.to_string())
+    })
 }
 
 /// M2 原有的窗口事件循环，代码一字未改（P07 只是在它外面加了一层降级判断）。
