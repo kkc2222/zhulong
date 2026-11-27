@@ -9,12 +9,19 @@
 //! 上层（网络上下文）持有自己的存储实例，实例之间不共享任何 `Arc` 或全局状态，
 //! 因此「A 上下文的 Cookie 不会出现在 B 上下文里」是结构上保证的，不是靠约定。
 //!
-//! # 分区（partition）
+//! # 键是什么
 //!
-//! Cookie 的键里带一个分区键（架构 §2.7）：
-//! `(域名, 路径, 名字, secure, 分区)`。
+//! Cookie 在罐子里的键是 `(域名, 路径, 名字, 分区)`（架构 §2.7）。
 //! 分区是**严格隔离**的：读的时候只返回分区完全相同的 Cookie，
 //! 没有分区（`None`）与有分区（`Some(..)`）互不相见。
+//!
+//! **键里不含 `secure`**：按 RFC 6265 §5.3 第 2 步，Cookie 的替换键是
+//! `(name, domain, path)`。所以 `sid=1` 与 `sid=2; Secure` 是**同一条**
+//! Cookie，后来的覆盖先来的，不会多出一条同名 Cookie。
+//!
+//! `secure` 描述的是「这条 Cookie 允许怎么用」，不是「这是谁」，
+//! 因此它**只在读取时生效**：只有走加密通道时才会带上这条 Cookie
+//! （见 `zl_net::cookie::matching`），它不参与身份。
 
 use zl_net::cookie::{matching, Cookie};
 use zl_net::headers::Headers;
@@ -44,7 +51,8 @@ impl CookieStore {
 
     /// 存入一个 Cookie。
     ///
-    /// 键是 `(域名, 路径, 名字, secure, 分区)`；键相同的会被新来的覆盖。
+    /// 键是 `(域名, 路径, 名字, 分区)`；键相同的会被新来的**覆盖**
+    /// （RFC 6265 §5.3 第 2 步）。
     pub fn insert(&mut self, cookie: Cookie, partition: Option<String>) {
         let key = CookieKey::of(&cookie, partition.as_deref());
         self.entries.retain(|entry| CookieKey::of(&entry.cookie, entry.partition.as_deref()) != key);
@@ -53,7 +61,8 @@ impl CookieStore {
 
     /// 取出与这个 URL 匹配、且分区相同的 Cookie。
     ///
-    /// 匹配口径（域名 / 路径 / secure）与 `zl_net::cookie::matching` 一致。
+    /// 匹配口径（域名 / 路径 / secure）与 `zl_net::cookie::matching` 一致：
+    /// `secure` 在这里才生效——明文通道上不会带出 `secure` 的 Cookie。
     pub fn matching(&self, url: &Url, partition: Option<&str>) -> Vec<Cookie> {
         self.entries
             .iter()
@@ -138,6 +147,10 @@ impl CookieStore {
 }
 
 /// Cookie 在罐子里的键。
+///
+/// 键是 `(域名, 路径, 名字, 分区)`——**不含 `secure`**：
+/// RFC 6265 §5.3 第 2 步的替换键是 `(name, domain, path)`，
+/// `secure` 只在读取时生效，不参与身份。
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CookieKey {
     /// 域名。
@@ -146,8 +159,6 @@ struct CookieKey {
     path: String,
     /// 名字。
     name: String,
-    /// 是否 secure。
-    secure: bool,
     /// 分区键。
     partition: Option<String>,
 }
@@ -158,7 +169,6 @@ impl CookieKey {
             domain: cookie.domain.to_ascii_lowercase(),
             path: cookie.path.clone(),
             name: cookie.name.clone(),
-            secure: cookie.secure,
             partition: partition.map(|text| text.to_string()),
         }
     }
@@ -489,6 +499,18 @@ mod tests {
         assert_eq!(store.len(), 1);
         let matched = store.matching(&url("https://example.com/"), None);
         assert_eq!(matched[0].value, "2");
+    }
+
+    #[test]
+    fn 同名_cookie_不因_secure_不同而多出一条() {
+        // RFC 6265 §5.3 第 2 步：替换键是 (name, domain, path)，不含 secure。
+        let mut store = CookieStore::new();
+        store.insert(cookie("sid=1", "https://example.com/"), None);
+        store.insert(cookie("sid=2; Secure", "https://example.com/"), None);
+        assert_eq!(store.len(), 1, "同名同域同路径的 Cookie 应当只有一条");
+        let matched = store.matching(&url("https://example.com/"), None);
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].value, "2", "后来的那条覆盖先来的那条");
     }
 
     #[test]

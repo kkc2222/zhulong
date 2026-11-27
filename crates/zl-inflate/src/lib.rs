@@ -346,7 +346,7 @@ impl<'a> Decoder<'a> {
         let literal = Huffman::new(&lengths[..literal_count])?;
         require_usable(&literal, "字面量与长度表不完整")?;
         let distance = Huffman::new(&lengths[literal_count..])?;
-        // 距离表允许是空的：这说明这个块里没有任何匹配。
+        require_usable_distance(&distance)?;
         Ok((literal, distance))
     }
 
@@ -406,6 +406,20 @@ fn require_usable(tree: &Huffman, reason: &'static str) -> Result<(), InflateErr
         Ok(())
     } else {
         Err(InflateError::InvalidHuffmanTable(reason))
+    }
+}
+
+/// 判断一张**距离码表**是否可用。
+///
+/// 口径与 zlib 的 `puff` 一致，但比 [`require_usable`] 多允许一种情形：
+/// **空表**（这个块里没有任何匹配，距离码一个都没有）是合法的。
+/// 其余不完整的距离码表（例如「一个 1 位码字 + 一个 2 位码字」这种
+/// 留了空位的）一律拒绝——照着这样的表解码只会解出乱七八糟的东西。
+fn require_usable_distance(tree: &Huffman) -> Result<(), InflateError> {
+    if tree.symbol_count() == 0 || tree.is_complete() || tree.is_single_one_bit_code() {
+        Ok(())
+    } else {
+        Err(InflateError::InvalidHuffmanTable("距离码表不完整"))
     }
 }
 

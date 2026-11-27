@@ -168,6 +168,9 @@ URL ──► zl-kernel（文档加载器：file: 与 http:）──► zl-netct
 - **没有 JavaScript；网络只到「能加载页面」这一层**。`zhulong open` 现在接受
   `http://` 与 `file://` 地址，但**还没有 TLS**：`https://` 会明确报「暂不支持」
   （与「请求失败」分开），TLS 属于 M3 批次 C 的 P06。
+  URL 层也不做 WHATWG 的百分号编码归一：路径或查询里有空格、中文等非法字符的
+  请求会在**发出之前**被明确拒绝（不会发出畸形的请求行，更不会被塞进第二条
+  请求），需要自己先做百分号编码。
 - **字体**：只支持 TrueType 轮廓（`.ttf`、`.ttc`）；CFF 轮廓的 `.otf`、WOFF、Variable 字体、
   OpenType 整形（GPOS/GSUB、连字、双向文本、印度系文字）都不支持，字距只认旧的 `kern` 表。
   没有字节码 hinting 与 LCD 亚像素渲染；粗体是水平膨胀出来的合成加粗，斜体没有实现；

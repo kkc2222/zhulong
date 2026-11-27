@@ -18,6 +18,21 @@
 //! **v1 不支持**：TLS（`https` 会返回 [`NetError::Unsupported`]）、keep-alive、
 //! 自动跟随重定向、代理。
 //!
+//! # 请求行与请求头在**建连之前**校验
+//!
+//! 方法名、请求目标（路径加查询）、请求头的名字与值里都不允许出现
+//! CR、LF 与其它控制字符；请求目标里还不允许出现空格与非 ASCII 字符。
+//! 没有这一层，一个 URL 或一个头值就能塞进第二条请求（请求走私）。
+//!
+//! v1 的 URL 层**不做** WHATWG 的百分号编码归一（路径里的空格原样保留，
+//! 这是 `zl_net::url` 里写明的已知偏差），所以「路径里有空格」这类请求
+//! 在这里被**明确拒绝**，而不是发出一个畸形的请求行。
+//!
+//! # `User-Agent` 的优先级
+//!
+//! 请求里带了 `User-Agent` 就用请求里的（网络上下文靠这个自定义客户端身份），
+//! 没带才用客户端的默认值。
+//!
 //! # 建立连接这一步是可替换的
 //!
 //! HTTP 的其余逻辑（写请求、读状态行与头部、按三种口径读体、解压）只关心
@@ -256,6 +271,14 @@ impl HttpClient {
         self
     }
 
+    /// 设置默认的 `User-Agent`。
+    ///
+    /// 请求里自带 `User-Agent` 时以请求里的为准，这个设置只是默认值。
+    pub fn with_user_agent(mut self, user_agent: impl Into<String>) -> HttpClient {
+        self.user_agent = user_agent.into();
+        self
+    }
+
     /// 发送一个请求并读回响应。
     pub fn send(&self, request: &Request) -> Result<Response, NetError> {
         // 先校验：没有这一层，调用方能通过 `\r\n` 塞进额外的头，
@@ -363,28 +386,74 @@ fn connect(addresses: &[SocketAddr], timeout: Duration) -> Result<TcpStream, Net
     }
 }
 
-/// 校验一个请求：方法、请求目标与请求头里都不能有 CR/LF。
+/// 校验一个请求：方法、请求目标与请求头里都不能有非法字符。
 ///
 /// 没有这一层，调用方就能通过 `\r\n` 往请求里塞进额外的头，
 /// 甚至多发一条请求（请求走私）。这里统一在**建连之前**拒绝，
 /// 这样不合法的请求根本不会出现在网络上。
+///
+/// 口径：
+///
+/// - 方法名必须是 HTTP 记号（token），因此天然不含空格与控制字符。
+/// - 请求目标（路径加查询）里不允许 C0 控制符、DEL、空格与非 ASCII 字符：
+///   请求行里出现这些字符就是畸形请求。
+/// - 请求头的名字必须是记号；值里不允许 C0 控制符与 DEL（值里**可以**有空格）。
 fn validate_request(request: &Request) -> Result<(), NetError> {
     if !is_token(&request.method) {
         return Err(NetError::InvalidUrl(format!("请求方法不合法：{}", request.method)));
     }
     let target = request.url.path_and_query();
-    if target.contains('\r') || target.contains('\n') {
-        return Err(NetError::InvalidUrl("请求目标里不能有回车或换行".to_string()));
+    if let Some(ch) = find_illegal_target_char(&target) {
+        return Err(NetError::InvalidUrl(format!("请求目标里不能出现{}", describe_char(ch))));
     }
     for (name, value) in request.headers.iter() {
         if !is_token(name) {
             return Err(NetError::InvalidUrl(format!("请求头名不合法：{name}")));
         }
-        if value.contains('\r') || value.contains('\n') {
-            return Err(NetError::InvalidUrl(format!("请求头 {name} 的值里不能有回车或换行")));
+        if let Some(ch) = find_illegal_header_char(value) {
+            return Err(NetError::InvalidUrl(format!("请求头 {name} 的值里不能出现{}", describe_char(ch))));
         }
     }
     Ok(())
+}
+
+/// 请求目标里第一个不允许出现的字符。
+///
+/// 请求行必须全是 ASCII 的可见字符（空格也不行）：路径与查询里的非 ASCII
+/// 字符应当先做百分号编码，v1 的 URL 层不做这一步，所以在这里拒绝。
+fn find_illegal_target_char(target: &str) -> Option<char> {
+    target.chars().find(|ch| {
+        let code = *ch as u32;
+        code <= 0x1f || code >= 0x7f || *ch == ' '
+    })
+}
+
+/// 请求头的值里第一个不允许出现的字符。
+///
+/// 值里可以有空格，但不能有控制字符（C0 与 DEL）——否则就能换行塞进新的头。
+fn find_illegal_header_char(value: &str) -> Option<char> {
+    value.chars().find(|ch| {
+        let code = *ch as u32;
+        code <= 0x1f || code == 0x7f
+    })
+}
+
+/// 描述一个不允许出现的字符。
+///
+/// 控制字符不原样写进错误消息（错误消息本身也可能被打印到日志里），
+/// 改成说清楚是哪个码位。
+fn describe_char(ch: char) -> String {
+    let code = ch as u32;
+    if code <= 0x1f {
+        return format!("控制字符 0x{code:02X}");
+    }
+    if code == 0x7f {
+        return "控制字符 0x7F".to_string();
+    }
+    if ch == ' ' {
+        return "空格".to_string();
+    }
+    format!("非 ASCII 字符 U+{code:04X}")
 }
 
 /// 是不是合法的 HTTP 记号（token）。
@@ -662,5 +731,77 @@ mod tests {
     fn timeout_is_recoverable() {
         assert!(NetError::Timeout { message: "x".into() }.is_recoverable());
         assert!(!NetError::Io { message: "x".into() }.is_recoverable());
+    }
+
+    #[test]
+    fn request_target_rejects_control_characters() {
+        let request = Request::get("http://example.com/a\r\nX-Injected: 1").expect("URL 应当能解析");
+        let error = validate_request(&request).unwrap_err();
+        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(error.to_string().contains("控制字符"), "{error}");
+    }
+
+    #[test]
+    fn request_target_rejects_space_and_non_ascii() {
+        let request = Request::get("http://example.com/a b").expect("URL 应当能解析");
+        let error = validate_request(&request).unwrap_err();
+        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(error.to_string().contains("空格"), "{error}");
+
+        let request = Request::get("http://example.com/中文").expect("URL 应当能解析");
+        let error = validate_request(&request).unwrap_err();
+        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(error.to_string().contains("非 ASCII"), "{error}");
+    }
+
+    #[test]
+    fn header_value_rejects_control_characters() {
+        let request = Request::get("http://example.com/")
+            .expect("URL 应当能解析")
+            .with_header("X-Test", "a\r\nX-Injected: 1");
+        let error = validate_request(&request).unwrap_err();
+        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(error.to_string().contains("控制字符"), "{error}");
+    }
+
+    #[test]
+    fn header_value_may_contain_spaces() {
+        let request = Request::get("http://example.com/")
+            .expect("URL 应当能解析")
+            .with_header("X-Test", "两个 词");
+        assert!(validate_request(&request).is_ok(), "头值里可以有空格：{request:?}");
+    }
+
+    #[test]
+    fn header_name_must_be_a_token() {
+        let mut request = Request::get("http://example.com/").expect("URL 应当能解析");
+        request.headers.append("X Bad", "1");
+        let error = validate_request(&request).unwrap_err();
+        assert!(matches!(error, NetError::InvalidUrl(_)));
+    }
+
+    #[test]
+    fn method_must_be_a_token() {
+        let mut request = Request::get("http://example.com/").expect("URL 应当能解析");
+        request.method = "GET /x HTTP/1.1\r\nX: 1".to_string();
+        let error = validate_request(&request).unwrap_err();
+        assert!(matches!(error, NetError::InvalidUrl(_)));
+    }
+
+    #[test]
+    fn request_user_agent_wins_over_client_default() {
+        let request = Request::get("http://example.com/")
+            .expect("URL 应当能解析")
+            .with_header("User-Agent", "Mine/1.0");
+        let head = build_request_head(&request, "Default/1.0", false);
+        assert!(head.contains("User-Agent: Mine/1.0\r\n"), "{head}");
+        assert_eq!(head.matches("User-Agent:").count(), 1, "不能写两遍：{head}");
+    }
+
+    #[test]
+    fn client_user_agent_is_used_when_request_has_none() {
+        let request = Request::get("http://example.com/").expect("URL 应当能解析");
+        let head = build_request_head(&request, "Default/1.0", false);
+        assert!(head.contains("User-Agent: Default/1.0\r\n"), "{head}");
     }
 }
