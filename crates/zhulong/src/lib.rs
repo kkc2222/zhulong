@@ -27,8 +27,9 @@ pub const DEFAULT_HEIGHT: u32 = 720;
 /// - **Windows 自带字体排在最前**：`simhei.ttf`（黑体）是首选，中文页面在
 ///   Windows 上一直用它，渲染基线不能变；后面是 `Deng.ttf`、`msyh.ttc`、
 ///   `simsun.ttc` 与两个拉丁字体。
-/// - **Linux / 国产 OS 优先文泉驿**：`wqy-zenhei.ttc` 与 `wqy-microhei.ttc`
-///   都是 TrueType（glyf）轮廓，内核能直接用。
+/// - **Linux / 国产 OS 优先文泉驿**：`wqy-microhei.ttc` 与 `wqy-zenhei.ttc`
+///   都是 TrueType（glyf）轮廓，内核能直接用；`DroidSansFallbackFull.ttf`
+///   同理。顺序与架构 §5.6.2 的 `FONT_CANDIDATES_LINUX` 一致。
 /// - **Noto CJK 与思源黑体排在文泉驿之后**：它们多数是 CFF 轮廓（`OTTO`），
 ///   当前内核只支持 glyf 轮廓，会被跳过并记进提示里；等 CFF 支持（M3 的 P03）
 ///   落地之后，这一组才应该排到前面。
@@ -43,9 +44,12 @@ pub const FONT_CANDIDATES: &[&str] = &[
     "simsun.ttc",
     "arial.ttf",
     "Arial Unicode.ttf",
-    // Linux / 国产 OS：文泉驿是 TrueType 轮廓，能直接用，排在最前。
-    "wqy-zenhei.ttc",
+    // Linux / 国产 OS：文泉驿与 Droid Sans Fallback 都是 TrueType 轮廓，
+    // 能直接用，排在 Noto 与思源之前（顺序与架构 §5.6.2 的
+    // `FONT_CANDIDATES_LINUX` 一致）。
     "wqy-microhei.ttc",
+    "wqy-zenhei.ttc",
+    "DroidSansFallbackFull.ttf",
     // Noto 与思源黑体：多为 CFF 轮廓，当前内核加载不了（等 M3 的 P03）。
     "NotoSansCJK-Regular.ttc",
     "NotoSerifCJK-Regular.ttc",
