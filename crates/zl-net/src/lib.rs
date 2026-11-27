@@ -18,6 +18,7 @@
 //! `scheme` / `host` / `path` 三段信息分开保存，不拼成单一字符串。
 
 pub mod charset;
+mod gb18030;
 pub mod cookie;
 pub mod headers;
 pub mod http;

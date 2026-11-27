@@ -3,29 +3,32 @@
 
 //! 字符集解码。
 //!
-//! v1 支持 UTF-8、UTF-16（带 BOM 与不带 BOM）、windows-1252。
+//! 支持 UTF-8、UTF-16（带 BOM 与不带 BOM）、windows-1252，
+//! 以及 GB18030 / GBK / GB2312（含四字节扩展，见下文）。
 //!
 //! - **UTF-8 容错**：非法字节序列替换成 U+FFFD，而不是报错——
 //!   真实网页里偶尔会有坏字节，直接失败会让整个页面打不开。
 //! - **UTF-16**：带 BOM 时按 BOM 决定字节序，不带 BOM 时按 UTF-16LE 处理
 //!   （与 WHATWG 一致）；奇数长度时最后一个字节替换成 U+FFFD。
 //! - **windows-1252**：0x80..=0x9F 走 WHATWG 的映射表，其余按 Latin-1。
+//! - **GB18030 / GBK / GB2312**：按 GB 18030-2000 国家标准解码（GB18030 是
+//!   GBK 的超集），双字节与四字节扩展都支持，别名 `gb2312`/`cp936`/`ms936`/
+//!   `x-gbk` 一律走 GB18030 解码器；非法字节按 U+FFFD 替换。
 //!
-//! # 预留位
+//! # GB 解码表的数据来源与许可口径
 //!
-//! **GB18030 与 GBK 已经进入字符集枚举，但解码表尚未实现**（计划在 M3 的
-//! P05 落地）。之所以先占位而不是等 P05 再加，是为了避免把「支持哪些
-//! 字符集」写死成 ASCII 系：国产操作系统的网页与本地文件大量使用
-//! GB18030/GBK，枚举里没有这两个名字的话，调用方只能把
-//! 「gb2312」「cp936」之类的别名当成完全未知的编码丢掉。
+//! 解码表是 **GB 18030-2000 国家标准的字符映射**：标准本身不限制实施。
+//! 本项目**不引入任何第三方 crate，也不拷贝第三方数据文件**，而是用仓库内的
+//! **零依赖程序化生成器**（`crates/zl-net/tests/support/gb18030_gen.rs`）产出表
+//! 文件 `crates/zl-net/src/gb18030_table.rs`，可用
+//! `cargo run -p zl-net --example gen_gb18030_table` 重新生成；测试
+//! `crates/zl-net/tests/charset_gb.rs` 断言入库表与生成器输出**逐字节一致**
+//! （架构 §9.9 的「零依赖程序化生成器」约定）。
 //!
-//! 占位期间的行为是：
-//!
-//! - [`decode_checked`] 明确返回 [`CharsetError::Unsupported`]，
-//!   调用方能区分「这个字符集内核不支持」与「解码过程失败」；
-//! - [`decode`] 宽容地退回 UTF-8 容错解码，至少不会把页面整个丢掉；
-//! - [`Charset::is_supported`] 为 `false`，[`Charset::is_reserved`] 为 `true`，
-//!   [`Charset::is_recognized`] 为 `true`——名字认得出来，表还没有。
+//! **生成脚本与产出的表文件随本仓库以 MIT/Apache-2.0 双许可发布**（与仓库其余
+//! 源码一致）；表里只含标准规定的码点映射，不含任何来自第三方实现的受版权
+//! 保护的数据。备选方案 `encoding_rs`（含 GBK/GB18030）会引入首个第三方 crate，
+//! 本轮按零依赖纪律不采用。
 //!
 //! Big5、Shift_JIS 等其它东亚编码暂时仍归入「认识但不支持」一类。
 
@@ -42,9 +45,9 @@ pub enum Charset {
     Utf16Be,
     /// windows-1252（西欧）。
     Windows1252,
-    /// GB18030（**预留位**：解码表计划在 M3 的 P05 实现）。
+    /// GB18030（GBK 的超集，支持四字节扩展）。
     Gb18030,
-    /// GBK / GB2312（**预留位**：解码表计划在 M3 的 P05 实现）。
+    /// GBK / GB2312（按 GB18030 解码，双字节为主）。
     Gbk,
     /// 认识但不支持的字符集。
     Unsupported(String),
@@ -67,14 +70,16 @@ impl Charset {
 
     /// 解码表是不是已经实现了。
     ///
-    /// GB18030 与 GBK 是预留位，当前仍然返回 `false`。
+    /// GB18030 与 GBK 已在 P05 落地，返回 `true`；只有完全未知的名字才不支持。
     pub fn is_supported(&self) -> bool {
-        !matches!(self, Charset::Gb18030 | Charset::Gbk | Charset::Unsupported(_))
+        !matches!(self, Charset::Unsupported(_))
     }
 
     /// 这个字符集是不是「名字认得出来、但解码表还没做」的预留位。
+    ///
+    /// GB 系已实现，不再是预留位，恒为 `false`。
     pub fn is_reserved(&self) -> bool {
-        matches!(self, Charset::Gb18030 | Charset::Gbk)
+        false
     }
 
     /// 内核是不是认识这个字符集的名字。
@@ -121,7 +126,7 @@ pub fn parse_charset(name: &str) -> Charset {
         "utf-16le" | "utf16le" => Charset::Utf16Le,
         "utf-16be" | "utf16be" => Charset::Utf16Be,
         "windows-1252" | "cp1252" | "iso-8859-1" | "latin1" | "latin-1" => Charset::Windows1252,
-        // GB 系：名字认得出来，但解码表还没做（预留位，见模块文档）。
+        // GB 系：按 GB18030 解码（别名统一映射到 Gbk，解码器与 Gb18030 共用）。
         "gb18030" => Charset::Gb18030,
         "gbk" | "gb2312" | "x-gbk" | "cp936" | "ms936" => Charset::Gbk,
         _ => Charset::Unsupported(name),
@@ -147,10 +152,9 @@ pub fn decode_checked(bytes: &[u8], charset: &Charset) -> Result<String, Charset
         Charset::Utf16Le => Ok(decode_utf16(bytes, true)),
         Charset::Utf16Be => Ok(decode_utf16(bytes, false)),
         Charset::Windows1252 => Ok(decode_windows1252(bytes)),
-        Charset::Gb18030 | Charset::Gbk => Err(CharsetError::Unsupported {
-            charset: charset.name().to_string(),
-            message: "内核还没有实现该字符集的解码表（计划在 M3 的 P05 落地）".to_string(),
-        }),
+        // GB18030 是 GBK 的超集：两个变体共用同一个解码器，别名 gb2312/cp936
+        // 走 GBK 分支，同样覆盖四字节扩展。
+        Charset::Gb18030 | Charset::Gbk => crate::gb18030::decode_gb18030(bytes),
         Charset::Unsupported(name) => Err(CharsetError::Unsupported {
             charset: name.clone(),
             message: "未知的字符集名称".to_string(),
@@ -262,7 +266,7 @@ mod tests {
 
     #[test]
     fn recognises_gb_charset_names() {
-        // GB 系是预留位：名字认得出来，但解码表还没做。
+        // GB 系在 P05 已落地：名字认得出来，也真的能解码。
         assert_eq!(parse_charset("gb18030"), Charset::Gb18030);
         assert_eq!(parse_charset("GB18030"), Charset::Gb18030);
         assert_eq!(parse_charset("gbk"), Charset::Gbk);
@@ -270,8 +274,8 @@ mod tests {
         assert_eq!(parse_charset("cp936"), Charset::Gbk);
         for charset in [Charset::Gb18030, Charset::Gbk] {
             assert!(charset.is_recognized(), "{:?} 应当被认识", charset);
-            assert!(charset.is_reserved(), "{:?} 应当是预留位", charset);
-            assert!(!charset.is_supported(), "{:?} 暂时还不能解码", charset);
+            assert!(!charset.is_reserved(), "{:?} 不再是预留位", charset);
+            assert!(charset.is_supported(), "{:?} 现在应能解码", charset);
         }
     }
 
@@ -349,15 +353,13 @@ mod tests {
     }
 
     #[test]
-    fn checked_decode_reports_unsupported_charset() {
-        let error = decode_checked(b"abc", &Charset::Gb18030).unwrap_err();
-        assert_eq!(error, CharsetError::Unsupported {
-            charset: "gb18030".to_string(),
-            message: "内核还没有实现该字符集的解码表（计划在 M3 的 P05 落地）".to_string(),
-        });
-        let text = error.to_string();
-        assert!(text.contains("暂不支持"), "{text}");
-        assert!(text.contains("gb18030"), "{text}");
+    fn checked_decode_succeeds_for_gb_charsets() {
+        // P05 之前 GB 系返回 Unsupported；现在按 GB18030 解码，ASCII 直通。
+        assert_eq!(decode_checked(b"abc", &Charset::Gb18030).unwrap(), "abc");
+        assert_eq!(decode_checked(&[0xd6, 0xd0, 0xce, 0xc4], &Charset::Gbk).unwrap(), "中文");
+        // 未知字符集仍然报 Unsupported，错误语义不变。
+        let error = decode_checked(b"abc", &Charset::Unsupported("shift_jis".to_string())).unwrap_err();
+        assert!(error.to_string().contains("shift_jis"), "{error}");
     }
 
     #[test]
@@ -375,15 +377,22 @@ mod tests {
     }
 
     #[test]
-    fn lenient_decode_falls_back_to_utf8_for_reserved_charsets() {
-        // 宽容入口不报错：GBK 的字节被当作 UTF-8 容错解码。
+    fn lenient_decode_uses_gb_decoder_for_gb_charsets() {
+        // 宽容入口现在走 GB18030 解码器：GBK 的中文字节能正确解出。
+        assert_eq!(decode(&[0xd6, 0xd0, 0xce, 0xc4], &Charset::Gbk), "中文");
+        assert_eq!(decode(&[0xd6, 0xd0, 0xce, 0xc4], &Charset::Gb18030), "中文");
+        // 坏字节按 U+FFFD 替换，仍有可读结果。
         let text = decode(&[0x61, 0xff, 0x62], &Charset::Gbk);
         assert_eq!(text, "a\u{fffd}b");
     }
 
     #[test]
-    fn checked_decode_by_content_type_reports_unsupported() {
-        let error = decode_content_type_checked("text/html; charset=gb2312", b"abc").unwrap_err();
-        assert!(error.to_string().contains("gbk"), "{error}");
+    fn checked_decode_by_content_type_succeeds_for_gb_charsets() {
+        // charset=gb2312 映射到 Gbk，现由 GB18030 解码器处理。
+        assert_eq!(decode_content_type_checked("text/html; charset=gb2312", b"abc").unwrap(), "abc");
+        assert_eq!(
+            decode_content_type_checked("text/html; charset=gb2312", &[0xd6, 0xd0]).unwrap(),
+            "中"
+        );
     }
 }
