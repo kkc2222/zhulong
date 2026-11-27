@@ -684,89 +684,6 @@ fn 响应体上限取最大值时不能_panic() {
 }
 
 // ---------------------------------------------------------------------------
-// K. 中文路径 / 中文查询参数：解析阶段规范化 → 请求行是合法的 ASCII
-// ---------------------------------------------------------------------------
-//
-// 契约（架构 §7.3 C02 / C04）：
-// - URL 层在**解析阶段**就把 path / query 规范化成百分号编码形态；
-// - 因此请求行里不会出现裸的非 ASCII 字符，也不会有裸空格；
-// - 已百分号编码过的串不会被二次编码。
-//
-// 这一份是我自己写的端到端断言（本地起服务器，看真正发出去的请求行），
-// 不复用工程师 `url_encoding.rs` 里的任何向量。
-
-#[test]
-fn 中文路径的_url_会按百分号编码后发出去() {
-    let (sender, receiver) = std::sync::mpsc::channel::<String>();
-    let address = spawn_server(move |mut stream| {
-        let head = read_head(&mut stream);
-        let body = response_with_length("200 OK", &[], b"ok");
-        write_raw(&mut stream, &body);
-        let _ = sender.send(head);
-    });
-    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
-    let request = Request::get(&format!("http://{address}/中文?q=中")).expect("URL 应当能解析");
-    let response = client.send(&request).expect("中文路径的 URL 应当发得出去");
-    assert_eq!(response.body, b"ok");
-
-    let head = receiver.recv_timeout(Duration::from_secs(5)).expect("应当收到请求头");
-    let request_line = head.lines().next().unwrap_or("");
-    assert_eq!(
-        request_line,
-        "GET /%E4%B8%AD%E6%96%87?q=%E4%B8%AD HTTP/1.1",
-        "请求行应当是百分号编码后的 ASCII：{head}"
-    );
-    // 请求行里不许出现裸的非 ASCII 字符。
-    assert!(
-        request_line.is_ascii(),
-        "请求行里出现了非 ASCII 字符：{request_line:?}"
-    );
-}
-
-#[test]
-fn 路径里的空格会被编码成_20_而不是被拒绝() {
-    let (sender, receiver) = std::sync::mpsc::channel::<String>();
-    let address = spawn_server(move |mut stream| {
-        let head = read_head(&mut stream);
-        let body = response_with_length("200 OK", &[], b"ok");
-        write_raw(&mut stream, &body);
-        let _ = sender.send(head);
-    });
-    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
-    let request = Request::get(&format!("http://{address}/a b")).expect("URL 应当能解析");
-    let response = client.send(&request).expect("带空格的路径应当能发出去");
-    assert_eq!(response.body, b"ok");
-
-    let head = receiver.recv_timeout(Duration::from_secs(5)).expect("应当收到请求头");
-    let request_line = head.lines().next().unwrap_or("");
-    assert_eq!(request_line, "GET /a%20b HTTP/1.1", "空格应当被编码成 %20：{head}");
-    assert!(!request_line.contains(' '), "请求行里不能有裸空格：{request_line:?}");
-}
-
-#[test]
-fn 已经百分号编码过的路径不会被二次编码() {
-    let (sender, receiver) = std::sync::mpsc::channel::<String>();
-    let address = spawn_server(move |mut stream| {
-        let head = read_head(&mut stream);
-        let body = response_with_length("200 OK", &[], b"ok");
-        write_raw(&mut stream, &body);
-        let _ = sender.send(head);
-    });
-    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
-    let request = Request::get(&format!("http://{address}/a%20b")).expect("URL 应当能解析");
-    let response = client.send(&request).expect("应当能发出去");
-    assert_eq!(response.body, b"ok");
-
-    let head = receiver.recv_timeout(Duration::from_secs(5)).expect("应当收到请求头");
-    let request_line = head.lines().next().unwrap_or("");
-    assert_eq!(
-        request_line,
-        "GET /a%20b HTTP/1.1",
-        "%20 不能被二次编码成 %2520：{head}"
-    );
-}
-
-// ---------------------------------------------------------------------------
 // J. 缺陷 D-02 的加强口径：非法请求在建连**之前**就被拒绝
 // ---------------------------------------------------------------------------
 //
@@ -836,4 +753,93 @@ fn 非法请求在建连之前就被拒绝_连连接都没建() {
         }
         Err(error) => panic!("accept 失败：{error}"),
     }
+}
+
+// ---------------------------------------------------------------------------
+// K. 中文路径 / 中文查询参数：解析阶段规范化 → 请求行是合法的 ASCII
+// ---------------------------------------------------------------------------
+//
+// 契约（架构 §7.3 C02 / C04）：
+// - URL 层在**解析阶段**就把 path / query 规范化成百分号编码形态；
+// - 因此请求行里不会出现裸的非 ASCII 字符，也不会有裸空格；
+// - 已百分号编码过的串不会被二次编码。
+//
+// 这一份是我自己写的端到端断言（本地起服务器，看真正发出去的请求行），
+// 不复用工程师 `url_encoding.rs` 里的任何向量。
+
+#[test]
+fn 中文路径的_url_会按百分号编码后发出去() {
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let address = spawn_server(move |mut stream| {
+        let head = read_head(&mut stream);
+        let body = response_with_length("200 OK", &[], b"ok");
+        write_raw(&mut stream, &body);
+        let _ = sender.send(head);
+    });
+    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
+    let request = Request::get(&format!("http://{address}/中文?q=中")).expect("URL 应当能解析");
+    let response = client.send(&request).expect("中文路径的 URL 应当发得出去");
+    assert_eq!(response.body, b"ok");
+
+    let head = receiver.recv_timeout(Duration::from_secs(5)).expect("应当收到请求头");
+    let request_line = head.lines().next().unwrap_or("");
+    assert_eq!(
+        request_line,
+        "GET /%E4%B8%AD%E6%96%87?q=%E4%B8%AD HTTP/1.1",
+        "请求行应当是百分号编码后的 ASCII：{head}"
+    );
+    // 请求行里不许出现裸的非 ASCII 字符。
+    assert!(
+        request_line.is_ascii(),
+        "请求行里出现了非 ASCII 字符：{request_line:?}"
+    );
+}
+
+#[test]
+fn 路径里的空格会被编码成_20_而不是被拒绝() {
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let address = spawn_server(move |mut stream| {
+        let head = read_head(&mut stream);
+        let body = response_with_length("200 OK", &[], b"ok");
+        write_raw(&mut stream, &body);
+        let _ = sender.send(head);
+    });
+    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
+    let request = Request::get(&format!("http://{address}/a b")).expect("URL 应当能解析");
+    let response = client.send(&request).expect("带空格的路径应当能发出去");
+    assert_eq!(response.body, b"ok");
+
+    let head = receiver.recv_timeout(Duration::from_secs(5)).expect("应当收到请求头");
+    let request_line = head.lines().next().unwrap_or("");
+    assert_eq!(request_line, "GET /a%20b HTTP/1.1", "空格应当被编码成 %20：{head}");
+    // 请求行是「方法 目标 版本」三段；**目标里**不许有裸空格
+    // （方法与版本之间的空格是分隔符，不算）。
+    let mut parts = request_line.split(' ');
+    assert_eq!(parts.clone().count(), 3, "请求行应当只有三段：{request_line:?}");
+    assert_eq!(parts.next(), Some("GET"));
+    assert_eq!(parts.next(), Some("/a%20b"), "目标里不能有裸空格：{request_line:?}");
+    assert_eq!(parts.next(), Some("HTTP/1.1"));
+}
+
+#[test]
+fn 已经百分号编码过的路径不会被二次编码() {
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let address = spawn_server(move |mut stream| {
+        let head = read_head(&mut stream);
+        let body = response_with_length("200 OK", &[], b"ok");
+        write_raw(&mut stream, &body);
+        let _ = sender.send(head);
+    });
+    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
+    let request = Request::get(&format!("http://{address}/a%20b")).expect("URL 应当能解析");
+    let response = client.send(&request).expect("应当能发出去");
+    assert_eq!(response.body, b"ok");
+
+    let head = receiver.recv_timeout(Duration::from_secs(5)).expect("应当收到请求头");
+    let request_line = head.lines().next().unwrap_or("");
+    assert_eq!(
+        request_line,
+        "GET /a%20b HTTP/1.1",
+        "%20 不能被二次编码成 %2520：{head}"
+    );
 }
