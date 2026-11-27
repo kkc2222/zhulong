@@ -3,7 +3,7 @@
 | 项目 | 内容 |
 | --- | --- |
 | 日期 | 2026-11-26 |
-| 阶段 | 开发中。M1 文本、M2 布局均已完成，代码基线 **339 测试 / 0 失败 / 1 忽略**（QA 独立 107 例全绿；10 条缺陷修复于 `5f55ebf`，2 条修复于 `449602c`）；**M3 批次 A（C01–C07 + 跨平台地基）已交付**（`37c090f`/`ecd434e`/`239a4fa`，未 push），批次 B（C08–C10 + P01/P04）待开工，批次 C（P02/P03/P05/P06/P07）待开工。M2 的 B09 表格按指令延后，最小浏览器外壳（B12）已落地，偏差裁定共 11 项见 `02-architecture.md` §7.2 |
+| 阶段 | 开发中。M1 文本、M2 布局均已完成，代码基线 **339 测试 / 0 失败 / 1 忽略**（QA 独立 107 例全绿；10 条缺陷修复于 `5f55ebf`，2 条修复于 `449602c`）；**M3 批次 A（C01–C07 + 跨平台地基）已交付**（`37c090f`/`ecd434e`/`239a4fa`，未 push），**QA 对批次 A 的独立验收完成**（报出 5 个源码缺陷，主理人核实属实并派回工程师修复；其中 D-04 / D-06 已同步进架构文档），批次 B（C08–C10 + P01/P04）进行中，批次 C（P02/P03/P05/P06/P07/**P08**）待开工。M2 的 B09 表格按指令延后，最小浏览器外壳（B12）已落地，偏差裁定共 11 项见 `02-architecture.md` §7.2 |
 | 文档 | `01-prd.md` 产品需求（许清楚）· `02-architecture.md` 架构与任务分解（高见远，v1.3）· `class-diagram.mermaid` / `sequence-diagram.mermaid` 平台层图 · 本页 汇总与待决清单（齐活林） |
 
 ## 这轮做了什么
@@ -24,7 +24,7 @@
 | --- | --- | --- | --- |
 | M1 文本 | TrueType 解析与光栅化，中文可显示 —— **已完成**（A01–A05 + A06 追记） | 5（+A06 追记） | 无 |
 | M2 布局 | 外边距合并、定位、浮动、单轴 flex、溢出裁剪、断行机会修正、10 页回归基线、最小浏览器外壳 —— **已完成**（`979b0e7` 交付 → `5f55ebf` 修 QA 的 10 条缺陷 → `449602c` 修 2 条 → `89d67f0` 入库 QA 107 例，339 测试 / 0 失败 / 1 忽略；B09 表格按指令延后；11 项偏差裁定见架构文档 §7.2） | 11 + B12 追记（B09 本轮范围外） | 无 |
-| M3 网络 | HTTP/1.1、URL、网络上下文 v1 —— **开工中**（批次 A：C01–C07；批次 B：C08–C10 + 跨平台地基 P01/P04；批次 C：P02/P03/P05/P06/P07）。**含跨平台地基**：平台层 trait 抽象、字体发现跨平台、路径与 `file://` 跨平台、GB18030、TLS Provider 抽象 + Windows SChannel、无窗口 headless 降级 | 11（C01–C11，C11 由 P06 承接）+ **11（P01–P11）** | 无（TLS 用 Windows SChannel，零第三方；跨平台 TLS 后置） |
+| M3 网络 | HTTP/1.1、URL、网络上下文 v1 —— **开工中**（批次 A：C01–C07；批次 B：C08–C10 + 跨平台地基 P01/P04；批次 C：P02/P03/P05/P06/P07/**P08 静态护栏**）。**含跨平台地基**：平台层 trait 抽象、字体发现跨平台、路径与 `file://` 跨平台、GB18030、TLS Provider 抽象 + Windows SChannel、无窗口 headless 降级、五条规则的静态检查护栏 | 11（C01–C11，C11 由 P06 承接）+ **11（P01–P11）** | 无（TLS 用 Windows SChannel，零第三方；跨平台 TLS 后置） |
 | M4 增量 | 脏集与增量样式/布局/绘制 | 4 | 无 |
 | M5 任务内核 | Task 模型、权限与审批、调度与配额、Headless、任务中心 | 18 | 无 |
 | M6 脚本 | 独立进程 + 自研 IPC + 自研 Web API 绑定 | 15 | JS 引擎（待批准） |
@@ -41,7 +41,7 @@
 | **目标发行版** | 统信 UOS（桌面/服务器）、银河麒麟 Kylin（桌面/服务器）、openEuler（含 Embedded）、Anolis OS、OpenCloudOS、Deepin —— 共同点：以 Linux 内核为基（一份源码覆盖全部）、服务器端多为 headless（**与内核 Headless 模式天然契合，是卖点**）、架构多样（x86_64/aarch64/loongarch64） |
 | **最可能出问题的三处** | ① **中文字体「找得到但读不懂」**：Noto Sans CJK / 思源黑体的 OTC/OTF 是 **CFF 轮廓**，当前 `zl-text` 只支持 glyf → 中文全是方框（对策 **P03**）；② **GB18030/GBK 缺失** → 国内站点乱码（对策 **P05**）；③ **无图形会话**（服务器版国产 OS / 容器 / CI）→ 窗口不可用（对策 **P07**：降级为离屏渲染出 PNG，退出码 0，与 M7 Semantic 同源） |
 | **构建目标** | `x86_64-unknown-linux-gnu`（直接支持）、`aarch64-unknown-linux-gnu`（鲲鹏/飞腾）、`x86_64-unknown-linux-musl`（**静态链接，国产环境离线部署主推**）、`loongarch64-unknown-linux-gnu`（龙芯）。**零第三方依赖 → 交叉编译只需 `rustup target add` + 一个 C 链接器，不联网、不拉包、不 vendoring**，这是国产化部署的显著优势 |
-| **CI 展望** | 矩阵构建（windows / linux / musl 容器 / aarch64 交叉 / loongarch64 交叉）、静态检查护栏（`unsafe` 边界、平台分支边界、`cargo tree` 白名单、平台环境变量、系统调用绑定边界——**五条规则统一落在 `crates/zl-platform/tests/cross_platform.rs`，批次 A 已落地雏形**）、渲染基线跨机复核（夹具字体，跨机一致） |
+| **CI 展望** | 矩阵构建（windows / linux / musl 容器 / aarch64 交叉 / loongarch64 交叉）、静态检查护栏（`unsafe` 边界、平台分支边界、`cargo tree` 白名单、平台环境变量、系统调用绑定边界——**五条规则统一落在 `crates/zl-platform/tests/cross_platform.rs`，批次 A 已落地雏形，批次 C 扩完**；规则 ①②④⑤ 由 CI 作业 **`check-platform`** 跑，规则 ③ 由 **`check-deps`** 单独跑）、渲染基线跨机复核（夹具字体，跨机一致） |
 | **本轮边界** | 本轮只做**地基**（trait 抽象 + 字体/路径跨平台化 + 静态护栏）；**X11 后端独立立项**（P11，约 800–1200 行手写 FFI），不在 M3 内；**TLS 抽象先行**，Windows 用 SChannel，**Linux 本轮明确报错**（有意识的取舍） |
 
 ## 需要你决定的事
@@ -88,6 +88,7 @@ Q13 名称仍为工作名；N1 `unsafe` 仍只在 `zl-platform` 的平台实现�
 - **跨平台（v1.3，2026-11-26）**：架构师先核对源码现状——`zl-platform/src/lib.rs` 的 `#[cfg(windows)] pub use win32::Window` / `#[cfg(not(windows))] pub use stub::Window` 两处分支、`stub.rs` 的全空实现与旧错误文案「当前平台暂不支持窗口（M0 只实现了 Windows）」、`win32.rs` 是全仓唯一含 `unsafe` 的文件（`#![allow(unsafe_code)]` + 每个 `unsafe` 块前有 `// SAFETY:`）、全仓 `cfg(...)` 仅出现在 `zl-platform/src/lib.rs` 的两处（其余 9 个 crate 零平台分支）、`zhulong/src/lib.rs` 的 `system_font_dirs()` 硬编码 `C:\Windows\Fonts` 与 `FONT_CANDIDATES` 的 Windows 名单、`zl-text/src/truetype.rs` 只支持 glyf 轮廓（CFF `OTTO`/WOFF 报 `Unsupported`）——均与转述一致。设计产出：三层分层与 5 个 trait（§3.4）、Linux/国产 OS 适配矩阵与「最可能出问题的三处」（§3.5）、构建目标矩阵与 CI 展望（§3.6）、平台抽象层接口与两张图（§5.6）、P01–P11 任务（§7.10）、R22–R29 与 N18–N21、以及 N4 的正式裁定。
 - 核对中发现的**一处重要事实**（已写入 R28 与 P03）：Linux 桌面版最常见的中文字体 Noto Sans CJK 与思源黑体的 OTC/OTF 发行版是 **CFF 轮廓**，而 `zl-text` 只支持 glyf → 即使字体文件在 `/usr/share/fonts` 里也会加载失败并回退到点阵字体 → 中文全是方框。过渡期可用文泉驿微米黑/正黑（TrueType 轮廓）。
 - **M3 批次 A 对账（v1.3 追记 A，2026-11-27）**：工程师交付批次 A（`37c090f`/`ecd434e`/`239a4fa`，未 push）。架构师逐项核对源码后确认四条与 v1.3 原设计有出入，并按「设计服从已落地事实」修订规格（**不要求工程师回改批次 A 的代码**）：① `zl-net/src/url.rs` 删除了 `Url::file_path()`/`from_file_path()`，改为 `scheme`/`host`/`path` 三段分开保存——**接受且更好**（路径↔URL 转换是平台知识，归 `zl-platform::path`），P04 规格随之改写；② `zhulong` 新增 `FontLoadError { NotFound, Unsupported, Invalid }` + `load_font_detailed()`，note 分三档——**接受**（这正是 §3.5.3 表 1 与 R28 说的「问题被掩盖成一行 note」的解法），`FontLocator` 签名从 `Option` 改为 `Result<_, FontLoadError>`，`FontLoadError` 与 `load_font_detailed` 随 P02 从 `zhulong` 移进 **`zl-text::font`**（`Unsupported`/`Invalid` 属字体格式层面，与 `zl_text::FontError` 同源；`zl-platform` 只能向下依赖 `zl-text`），`zhulong` 再导出；③ `zl-net/src/charset.rs` 已把 `Charset::Gb18030`/`Gbk` 预留进枚举——**接受，范围收窄**，P05 只需实现解码表；④ `crates/zl-platform/tests/cross_platform.rs` 已落地护栏雏形——**接受，改为扩展而非另起**，P08 在同一文件上扩出五条规则（新增第 5 条「系统调用绑定边界」）。另回答工程师关于 P06 白名单的提问：**§9.6 的白名单本来就含 `schannel.rs`，P06 不会被拦**；但 P06 落地时**必须**把该文件加进 `cross_platform.rs` 的豁免名单。详见架构文档 §7.10「批次 A 落地对账与 v1.3 追记」。
+- **M3 批次 A 验收对账（v1.3 追记 B，2026-11-27）**：QA 对批次 A 做独立验收，报出 5 个源码缺陷，主理人逐条核实属实并派回工程师修复。架构师据此同步三处规格：① **D-04（Cookie 罐的键）**——`zl-netctx/src/store.rs` 的 `CookieKey::of()` 把 `secure` 放进了键里，导致 `sid=1` 与 `sid=2; Secure` 变成**两条同名 Cookie**、`Cookie:` 头变成 `sid=1; sid=2`；RFC 6265 §5.3 第 2 步的替换键是 `(name, domain, path)`，**不含 `secure`**（`secure` 是属性不是身份）→ 键裁定为 **`(domain, path, name, partition)`**，`insert` 是**替换**不是追加，已写入架构文档 §2.7 / §5.2 / §7.3 C07；② **D-06（主体 ID 唯一性）**——代码不改描述，但补进 §9.1 共享约定：「主体 ID 在注册表内唯一；`PrincipalId::HUMAN`（0 号）是人的固定 ID，重复登记**视为更新**」，`zl-kernel` 主体表与 `zl-netctx` 的 `owner` 字段都依赖这条；③ **护栏实测漏报 G1–G5**——QA 用故意违规的**孤儿 `.rs`** 实测 `crates/zl-platform/tests/cross_platform.rs`（机制**确实会失败**，10 个违规模式抓到 5 个），漏报是 G1 字面量换行、G2 `Path :: new` 带空格、G3 `MAIN_SEPARATOR`、G4 `windows_sys` 下划线写法、G5 原始字符串盘符路径 → 全部写进 P08 任务书，并加一条验收：违规样例必须被护栏抓住，**且样例本身不能被 `cargo test` 当成测试编译**；④ **批次调整**：**P08 从「M3 收尾」提前到批次 C**（批次 C 要动的 `zl-platform/src/{font,schannel}.rs` 正是护栏要豁免的文件，先扩完再豁免少返工一次），依赖改为 P01 + P02 + P06。详见架构文档 §7.10「QA 批次 A 复核对账与 v1.3 追记 B」。
 - 设计阶段只新增了 `docs/` 下三个文件，没有改动任何代码；M0/M1/M2 实现阶段由工程师改代码，架构师本轮（v1.3）同样只改 `docs/`（新增 `class-diagram.mermaid` / `sequence-diagram.mermaid` 两张图）。
 
 ## 另外提醒
