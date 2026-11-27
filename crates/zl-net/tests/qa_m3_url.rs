@@ -5,8 +5,9 @@
 //! 百分号编解码、非法输入、以及非 ASCII 主机名的中文错误文案。
 //!
 //! **不测**路径 ↔ URL 的双向转换：那是批次 B 的 `zl-platform::path`（P04）的职责。
-//! 注意：本文件末尾的 `只有协议的_url_应当被拒绝` 是**缺陷 D-01 的复现断言**，
-//! 在工程师修好 `zl-net/src/url.rs` 之前它是红的（红是预期状态）。
+//! 注意：本文件末尾的 `只有协议的_url_应当被拒绝` 是**缺陷 D-01 的复现断言**；
+//! 缺陷已于 M3 批次 B 修好——`zl-net/src/url.rs` 现在会拒绝空主机名
+//! （`http://`、`http://:80/` 这类），这条断言现在是绿的。
 //!
 
 use zl_net::url::{parse, percent_decode, percent_decode_bytes, percent_encode, resolve_relative, EncodeSet, Url, UrlError};
@@ -285,12 +286,39 @@ fn 主机名里的非法字符会被拒绝() {
 }
 
 #[test]
-fn 路径里的空格不会被百分号编码() {
-    // 已知偏差：WHATWG 会把路径里的空格编码成 %20，本内核只做首尾空白裁剪。
-    // 这里把现状固定下来，方便上层知道边界在哪（HTTP 层必须自己校验请求行）。
+fn 路径里的空格会被百分号编码成_20() {
+    // WHATWG 口径：路径里的空格编码成 %20。
+    // 解析阶段就规范化好了，所以 `path` 拿到的已经是编码形态。
     let parsed = url("http://example.com/a b");
-    assert_eq!(parsed.path, "/a b");
+    assert_eq!(parsed.path, "/a%20b");
+    assert_eq!(parsed.decoded_path(), "/a b", "解码后应当还原成原来的形态");
+}
+
+#[test]
+fn 已经百分号编码过的串不会被二次编码() {
+    // `%` 不在编码集里，所以 `%20` 不会被变成 `%2520`。
+    let parsed = url("http://example.com/a%20b");
+    assert_eq!(parsed.path, "/a%20b");
     assert_eq!(parsed.decoded_path(), "/a b");
+}
+
+#[test]
+fn 路径里的非_ascii_字符会按_utf8_百分号编码() {
+    // 裸的中文按 UTF-8 编码成 %XX——这样请求行才是合法的 ASCII。
+    let parsed = url("http://example.com/中文");
+    assert_eq!(parsed.path, "/%E4%B8%AD%E6%96%87");
+    assert_eq!(parsed.decoded_path(), "/中文");
+}
+
+#[test]
+fn 百分号编码是幂等的() {
+    // 同一个资源的两种写法（`/中文` 与 `/%E4%B8%AD%E6%96%87`）得到同一个串，
+    // 编码后的串再 parse 一次还是同一个——往返幂等。
+    let raw = url("http://example.com/中文");
+    let encoded = url("http://example.com/%E4%B8%AD%E6%96%87");
+    assert_eq!(raw.to_string(), encoded.to_string());
+    let again = url(&raw.to_string());
+    assert_eq!(again.to_string(), raw.to_string());
 }
 
 #[test]

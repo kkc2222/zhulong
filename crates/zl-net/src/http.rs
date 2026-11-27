@@ -24,9 +24,15 @@
 //! CR、LF 与其它控制字符；请求目标里还不允许出现空格与非 ASCII 字符。
 //! 没有这一层，一个 URL 或一个头值就能塞进第二条请求（请求走私）。
 //!
-//! v1 的 URL 层**不做** WHATWG 的百分号编码归一（路径里的空格原样保留，
-//! 这是 `zl_net::url` 里写明的已知偏差），所以「路径里有空格」这类请求
-//! 在这里被**明确拒绝**，而不是发出一个畸形的请求行。
+//! URL 层在**解析阶段**就把路径与查询规范化成了百分号编码（裸的空格与
+//! 非 ASCII 字符都变成 `%XX`），所以正常解析出来的请求目标一定是合法的
+//! ASCII 串。这一层是**纵深防御**：`Url` 的字段是 `pub` 的，手工构造的
+//! `Url` 可能绕过解析器，这类请求同样在建连之前被**明确拒绝**，
+//! 而不是发出一个畸形的请求行。
+//!
+//! 这一类错误的变体是 [`NetError::InvalidRequest`]（**调用方错误**，
+//! 重试没有意义），不是 [`NetError::InvalidUrl`]——后者只留给 URL 本身
+//! 的问题（解析失败、主机为空、端口非法）。
 //!
 //! # `User-Agent` 的优先级
 //!
@@ -59,7 +65,17 @@ pub const DEFAULT_USER_AGENT: &str = "Zhulong/0.1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NetError {
     /// URL 非法。
+    ///
+    /// 只用于 **URL 本身**的问题：解析失败、主机为空、端口非法。
+    /// 「请求本身」不合法（方法名、请求目标、请求头）用
+    /// [`NetError::InvalidRequest`]。
     InvalidUrl(String),
+    /// 请求本身不合法。
+    ///
+    /// 属于**调用方错误**：方法名不是 HTTP 记号、请求目标里出现 C0 控制符 /
+    /// DEL / 空格 / 非 ASCII 字符、请求头名不是记号、请求头值里出现控制符。
+    /// 这类错误**重试没有意义**——换一个地址再试一次，错的地方还是错的。
+    InvalidRequest(String),
     /// DNS 解析失败。
     Dns {
         /// 主机名。
@@ -109,9 +125,21 @@ pub enum NetError {
 impl NetError {
     /// 这个错误是不是可恢复的。
     ///
-    /// 按架构 §9.2 的口径：超时是可恢复的，其余（I/O、协议、连接失败）不可恢复。
+    /// 按架构 §9.2 的口径：错误分三类——**可恢复**（超时，换个时间再试）、
+    /// **不可恢复**（I/O、协议、连接失败）、**调用方错误**
+    /// （[`NetError::InvalidRequest`]，重试没有意义）。这里只把超时算作
+    /// 可恢复。
     pub fn is_recoverable(&self) -> bool {
         matches!(self, NetError::Timeout { .. })
+    }
+
+    /// 这个错误是不是「调用方自己写错了请求」。
+    ///
+    /// 架构 §9.2 的第三类：**调用方错误**。它既不是「网络出问题了」，
+    /// 也不是「内核还没这个能力」，所以上层不应当按「换个地址重试」处置——
+    /// 该做的是把非法的地方改对。
+    pub fn is_caller_error(&self) -> bool {
+        matches!(self, NetError::InvalidRequest(_))
     }
 
     /// 这个错误是不是「内核还没做这个能力」，而不是「尝试了但失败了」。
@@ -132,6 +160,7 @@ impl std::fmt::Display for NetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::InvalidUrl(message) => write!(f, "URL 非法：{message}"),
+            Self::InvalidRequest(message) => write!(f, "请求非法：{message}"),
             Self::Dns { host, message } => write!(f, "无法解析主机 {host}：{message}"),
             Self::Connect { address, message } => write!(f, "连接失败 {address}：{message}"),
             Self::Timeout { message } => write!(f, "网络操作超时：{message}"),
@@ -400,18 +429,18 @@ fn connect(addresses: &[SocketAddr], timeout: Duration) -> Result<TcpStream, Net
 /// - 请求头的名字必须是记号；值里不允许 C0 控制符与 DEL（值里**可以**有空格）。
 fn validate_request(request: &Request) -> Result<(), NetError> {
     if !is_token(&request.method) {
-        return Err(NetError::InvalidUrl(format!("请求方法不合法：{}", request.method)));
+        return Err(NetError::InvalidRequest(format!("请求方法不合法：{}", request.method)));
     }
     let target = request.url.path_and_query();
     if let Some(ch) = find_illegal_target_char(&target) {
-        return Err(NetError::InvalidUrl(format!("请求目标里不能出现{}", describe_char(ch))));
+        return Err(NetError::InvalidRequest(format!("请求目标里不能出现{}", describe_char(ch))));
     }
     for (name, value) in request.headers.iter() {
         if !is_token(name) {
-            return Err(NetError::InvalidUrl(format!("请求头名不合法：{name}")));
+            return Err(NetError::InvalidRequest(format!("请求头名不合法：{name}")));
         }
         if let Some(ch) = find_illegal_header_char(value) {
-            return Err(NetError::InvalidUrl(format!("请求头 {name} 的值里不能出现{}", describe_char(ch))));
+            return Err(NetError::InvalidRequest(format!("请求头 {name} 的值里不能出现{}", describe_char(ch))));
         }
     }
     Ok(())
@@ -419,8 +448,10 @@ fn validate_request(request: &Request) -> Result<(), NetError> {
 
 /// 请求目标里第一个不允许出现的字符。
 ///
-/// 请求行必须全是 ASCII 的可见字符（空格也不行）：路径与查询里的非 ASCII
-/// 字符应当先做百分号编码，v1 的 URL 层不做这一步，所以在这里拒绝。
+/// 请求行必须全是 ASCII 的可见字符（空格也不行）。URL 层在**解析阶段**
+/// 就把路径与查询规范化成了百分号编码，所以正常解析出来的请求目标一定是
+/// 合法的；这里是**纵深防御**——`Url` 的字段是 `pub` 的，手工构造的
+/// `Url` 可能绕过解析器，这类请求同样在建连之前被挡住。
 fn find_illegal_target_char(target: &str) -> Option<char> {
     target.chars().find(|ch| {
         let code = *ch as u32;
@@ -735,23 +766,46 @@ mod tests {
 
     #[test]
     fn request_target_rejects_control_characters() {
-        let request = Request::get("http://example.com/a\r\nX-Injected: 1").expect("URL 应当能解析");
+        let mut request = Request::get("http://example.com/a").expect("URL 应当能解析");
+        // 绕过解析器直接改字段：URL 层会把 CR/LF 编码成 %0D/%0A，
+        // 这里要验的是「手工构造的目标同样被挡住」。
+        request.url.path = "/a\r\nX-Injected: 1".to_string();
         let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(matches!(error, NetError::InvalidRequest(_)));
         assert!(error.to_string().contains("控制字符"), "{error}");
     }
 
     #[test]
     fn request_target_rejects_space_and_non_ascii() {
-        let request = Request::get("http://example.com/a b").expect("URL 应当能解析");
+        let mut request = Request::get("http://example.com/a").expect("URL 应当能解析");
+        request.url.path = "/a b".to_string();
         let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(matches!(error, NetError::InvalidRequest(_)));
         assert!(error.to_string().contains("空格"), "{error}");
 
-        let request = Request::get("http://example.com/中文").expect("URL 应当能解析");
+        let mut request = Request::get("http://example.com/a").expect("URL 应当能解析");
+        request.url.path = "/中文".to_string();
         let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(matches!(error, NetError::InvalidRequest(_)));
         assert!(error.to_string().contains("非 ASCII"), "{error}");
+    }
+
+    #[test]
+    fn url_layer_encodes_the_request_target() {
+        // URL 层在解析阶段就把空格与非 ASCII 字符编码掉了，
+        // 所以正常解析出来的请求目标一定是合法的 ASCII 串。
+        let request = Request::get("http://example.com/a b?q=中").expect("URL 应当能解析");
+        assert_eq!(request.url.path_and_query(), "/a%20b?q=%E4%B8%AD");
+        assert!(validate_request(&request).is_ok(), "编码过的请求目标应当合法");
+    }
+
+    #[test]
+    fn invalid_request_is_a_caller_error() {
+        let error = NetError::InvalidRequest("请求方法不合法：GET /x".to_string());
+        assert!(error.is_caller_error());
+        assert!(!error.is_recoverable(), "调用方错误不该被当成可恢复");
+        assert!(!error.is_unsupported());
+        assert!(error.to_string().contains("请求非法"), "{error}");
     }
 
     #[test]
@@ -760,7 +814,7 @@ mod tests {
             .expect("URL 应当能解析")
             .with_header("X-Test", "a\r\nX-Injected: 1");
         let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(matches!(error, NetError::InvalidRequest(_)));
         assert!(error.to_string().contains("控制字符"), "{error}");
     }
 
@@ -777,7 +831,7 @@ mod tests {
         let mut request = Request::get("http://example.com/").expect("URL 应当能解析");
         request.headers.append("X Bad", "1");
         let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(matches!(error, NetError::InvalidRequest(_)));
     }
 
     #[test]
@@ -785,7 +839,7 @@ mod tests {
         let mut request = Request::get("http://example.com/").expect("URL 应当能解析");
         request.method = "GET /x HTTP/1.1\r\nX: 1".to_string();
         let error = validate_request(&request).unwrap_err();
-        assert!(matches!(error, NetError::InvalidUrl(_)));
+        assert!(matches!(error, NetError::InvalidRequest(_)));
     }
 
     #[test]

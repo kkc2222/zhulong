@@ -1,4 +1,3 @@
-//! 在工程师修好 `zl-net/src/http.rs` 之前它们是红的（红是预期状态）。
 //! QA 独立验收：HTTP/1.1 客户端。
 //!
 //! 全部用本机 `TcpListener`（`127.0.0.1:0`）起临时服务器，**不访问外网**。
@@ -9,14 +8,20 @@
 //! 服务器中途关闭、非法响应行、响应体超限），最后是 `NetError` 的
 //! `is_unsupported` / `is_recoverable` 语义。
 //! 注意：本文件末尾的 `请求行里不能有_crlf_注入` / `请求头的值里不能有_crlf_注入` /
-//! `响应体上限取最大值时不能_panic` 是**缺陷 D-02、D-05 的复现断言**，
+//! `响应体上限取最大值时不能_panic` 是**缺陷 D-02、D-05 的复现断言**；
+//! 两条缺陷已于 M3 批次 B 修好——`zl-net/src/http.rs` 现在会在建连前校验请求
+//! （方法须是 token、请求目标不含控制符/空格/非 ASCII、请求头名须是 token、
+//! 请求头值不含控制符），响应体上限改用饱和加法不再溢出，
+//! 这三条断言现在都是绿的。
 //!
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
 
+use zl_net::headers::Headers;
 use zl_net::http::{HttpClient, NetError, Request};
+use zl_net::url::parse;
 
 // ---------------------------------------------------------------------------
 // 本地测试服务器
@@ -609,20 +614,20 @@ fn 请求行里不能有_crlf_注入() {
     let result = client.send(&request);
     let head = receiver.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
 
-    if let Err(NetError::InvalidUrl { .. }) = result {
+    if let Err(NetError::InvalidUrl { .. }) | Err(NetError::InvalidRequest { .. }) = result {
         // 修法一：直接拒绝这个 URL。
         return;
     }
     assert!(!head.is_empty(), "服务器应当收到了请求");
     let request_line = head.lines().next().unwrap_or("");
     assert!(
-        !request_line.contains("X-Injected"),
-        "请求行里被塞进了第二行：{request_line:?}"
-    );
-    assert!(
         request_line.ends_with(" HTTP/1.1"),
         "请求行不完整：{request_line:?}"
     );
+    // 服务器看到的请求头里不能多出 X-Injected 这一条。
+    // 注意：**不能**断言请求行里不含 "X-Injected" 这几个字——URL 层现在把
+    // CR/LF 百分号编码掉，路径里会留下 "%0D%0AX-Injected:%201" 这种
+    // **被转义过的**文本，它是路径的一部分，不是第二条请求行。
     assert!(
         !head.lines().skip(1).any(|line| line.starts_with("X-Injected")),
         "被注入了一条额外的头：{head}"
@@ -645,7 +650,7 @@ fn 请求头的值里不能有_crlf_注入() {
     let result = client.send(&request);
     let head = receiver.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
 
-    if let Err(NetError::InvalidUrl { .. }) = result {
+    if let Err(NetError::InvalidUrl { .. }) | Err(NetError::InvalidRequest { .. }) = result {
         return;
     }
     assert!(!head.is_empty(), "服务器应当收到了请求");
@@ -676,4 +681,159 @@ fn 响应体上限取最大值时不能_panic() {
     let request = Request::get(&format!("http://{address}/")).expect("URL 应当能解析");
     let response = client.send(&request).expect("不应 panic");
     assert_eq!(response.body, b"body-without-length");
+}
+
+// ---------------------------------------------------------------------------
+// K. 中文路径 / 中文查询参数：解析阶段规范化 → 请求行是合法的 ASCII
+// ---------------------------------------------------------------------------
+//
+// 契约（架构 §7.3 C02 / C04）：
+// - URL 层在**解析阶段**就把 path / query 规范化成百分号编码形态；
+// - 因此请求行里不会出现裸的非 ASCII 字符，也不会有裸空格；
+// - 已百分号编码过的串不会被二次编码。
+//
+// 这一份是我自己写的端到端断言（本地起服务器，看真正发出去的请求行），
+// 不复用工程师 `url_encoding.rs` 里的任何向量。
+
+#[test]
+fn 中文路径的_url_会按百分号编码后发出去() {
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let address = spawn_server(move |mut stream| {
+        let head = read_head(&mut stream);
+        let body = response_with_length("200 OK", &[], b"ok");
+        write_raw(&mut stream, &body);
+        let _ = sender.send(head);
+    });
+    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
+    let request = Request::get(&format!("http://{address}/中文?q=中")).expect("URL 应当能解析");
+    let response = client.send(&request).expect("中文路径的 URL 应当发得出去");
+    assert_eq!(response.body, b"ok");
+
+    let head = receiver.recv_timeout(Duration::from_secs(5)).expect("应当收到请求头");
+    let request_line = head.lines().next().unwrap_or("");
+    assert_eq!(
+        request_line,
+        "GET /%E4%B8%AD%E6%96%87?q=%E4%B8%AD HTTP/1.1",
+        "请求行应当是百分号编码后的 ASCII：{head}"
+    );
+    // 请求行里不许出现裸的非 ASCII 字符。
+    assert!(
+        request_line.is_ascii(),
+        "请求行里出现了非 ASCII 字符：{request_line:?}"
+    );
+}
+
+#[test]
+fn 路径里的空格会被编码成_20_而不是被拒绝() {
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let address = spawn_server(move |mut stream| {
+        let head = read_head(&mut stream);
+        let body = response_with_length("200 OK", &[], b"ok");
+        write_raw(&mut stream, &body);
+        let _ = sender.send(head);
+    });
+    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
+    let request = Request::get(&format!("http://{address}/a b")).expect("URL 应当能解析");
+    let response = client.send(&request).expect("带空格的路径应当能发出去");
+    assert_eq!(response.body, b"ok");
+
+    let head = receiver.recv_timeout(Duration::from_secs(5)).expect("应当收到请求头");
+    let request_line = head.lines().next().unwrap_or("");
+    assert_eq!(request_line, "GET /a%20b HTTP/1.1", "空格应当被编码成 %20：{head}");
+    assert!(!request_line.contains(' '), "请求行里不能有裸空格：{request_line:?}");
+}
+
+#[test]
+fn 已经百分号编码过的路径不会被二次编码() {
+    let (sender, receiver) = std::sync::mpsc::channel::<String>();
+    let address = spawn_server(move |mut stream| {
+        let head = read_head(&mut stream);
+        let body = response_with_length("200 OK", &[], b"ok");
+        write_raw(&mut stream, &body);
+        let _ = sender.send(head);
+    });
+    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
+    let request = Request::get(&format!("http://{address}/a%20b")).expect("URL 应当能解析");
+    let response = client.send(&request).expect("应当能发出去");
+    assert_eq!(response.body, b"ok");
+
+    let head = receiver.recv_timeout(Duration::from_secs(5)).expect("应当收到请求头");
+    let request_line = head.lines().next().unwrap_or("");
+    assert_eq!(
+        request_line,
+        "GET /a%20b HTTP/1.1",
+        "%20 不能被二次编码成 %2520：{head}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// J. 缺陷 D-02 的加强口径：非法请求在建连**之前**就被拒绝
+// ---------------------------------------------------------------------------
+//
+// 期望：请求不合法时，客户端**一个连接都不建**、一个字节都不发——
+// 不只是「发出去的请求行里没有注入内容」。
+// 实际：`validate_request` 在 `HttpClient::send` 的第一行做校验，
+// 位置：crates/zl-net/src/http.rs。
+//
+// 注意口径：URL 层现在在**解析阶段**就把路径与查询百分号编码了，
+// 所以「解析出来的 URL」几乎不可能再带出非法的请求目标；请求层的守卫
+// 是**纵深防御**——`Url` 的字段是 `pub` 的，手工构造的 `Url` 绕过了
+// 解析器，这类请求同样要在建连之前被挡住。
+
+#[test]
+fn 非法请求在建连之前就被拒绝_连连接都没建() {
+    // 挂一个**非阻塞**的监听器：如果客户端真的建了连，`accept` 会成功；
+    // 否则返回 `WouldBlock`。
+    let listener = TcpListener::bind("127.0.0.1:0").expect("应当能监听本地端口");
+    listener.set_nonblocking(true).expect("应当能切成非阻塞");
+    let address = listener.local_addr().expect("应当能拿到本地地址");
+
+    let client = HttpClient::new().with_timeout(Duration::from_secs(5));
+
+    // 一、手工构造一个**绕过解析器**的 Url（`Url` 的字段是 pub 的），
+    // 路径里留一个裸空格——URL 层不会帮它编码，所以会真的进到请求层。
+    let mut url = parse(&format!("http://{address}/ok")).expect("URL 应当能解析");
+    url.path = "/a b".to_string();
+    let request = Request {
+        method: "GET".to_string(),
+        url,
+        headers: Headers::new(),
+        body: None,
+    };
+    let result = client.send(&request);
+    assert!(
+        matches!(result, Err(NetError::InvalidRequest(_))),
+        "手工构造的非法请求目标应当被拒绝，实际是：{result:?}"
+    );
+
+    // 二、请求头名不是 token。
+    let request = Request::get(&format!("http://{address}/ok"))
+        .expect("URL 应当能解析")
+        .with_header("Bad Name", "x");
+    let result = client.send(&request);
+    assert!(
+        matches!(result, Err(NetError::InvalidRequest(_))),
+        "非法的请求头名应当被拒绝，实际是：{result:?}"
+    );
+
+    // 三、请求头值里有控制符。
+    let request = Request::get(&format!("http://{address}/ok"))
+        .expect("URL 应当能解析")
+        .with_header("X-Test", "a\u{0}b");
+    let result = client.send(&request);
+    assert!(
+        matches!(result, Err(NetError::InvalidRequest(_))),
+        "头值里的控制符应当被拒绝，实际是：{result:?}"
+    );
+
+    // 四、整个过程里，服务器一次连接都没有收到。
+    match listener.accept() {
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+        Ok((mut stream, _)) => {
+            let mut buffer = [0u8; 64];
+            let read = stream.read(&mut buffer).unwrap_or(0);
+            panic!("服务器不该收到连接，却收到了 {read} 个字节");
+        }
+        Err(error) => panic!("accept 失败：{error}"),
+    }
 }

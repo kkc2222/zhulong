@@ -26,9 +26,32 @@
 //! - 国际化域名（IDNA / Punycode）：主机名里有非 ASCII 字符时直接返回
 //!   [`UrlError::NonAsciiHost`]，不做转写。
 //! - 路径里的 `\` 转义：`file:` 之外的协议不做反斜杠归一。
-//! - 端口以外的「特殊端口」限制、空白字符的百分号编码归一（WHATWG 会把
-//!   路径里的制表符与换行删掉，这里只做首尾空白裁剪）。
+//! - 端口以外的「特殊端口」限制。
 //! - 公共后缀列表（PSL）：域名的合法性不查 PSL。
+//!
+//! # 百分号编码的契约
+//!
+//! **解析阶段**就把 `path` / `query` / `fragment` 规范化成百分号编码形态
+//! （编码集见 [`EncodeSet`]，与 WHATWG 的编码集一致）：
+//!
+//! - 裸的非 ASCII 字符按 **UTF-8** 编码成 `%XX`（`/中文` → `/%E4%B8%AD`）；
+//! - 空格编码成 `%20`，C0 控制符编码成 `%0D`、`%0A` 这样的小写十六进制；
+//! - **已经合法的 `%XX` 原样保留**，不会被二次编码（`/a%20b` 仍然是
+//!   `/a%20b`，不会变成 `/a%2520b`）——因为 `%` 本身不在编码集里。
+//!
+//! 因此从 [`parse`] / [`resolve_relative`] 得到的 [`Url`]：
+//!
+//! - `path_and_query()` 是**可以直接放进 HTTP 请求行的合法 ASCII 串**
+//!   （没有裸空格，也没有裸的非 ASCII 字符）；
+//! - `to_string()` 出来的串**再 parse 回去得到同一个 `Url`**（往返幂等）；
+//! - 同一个资源的两种写法（`/中文` 与 `/%E4%B8%AD`）得到**同一个串**，
+//!   所以拿 `to_string()` 当缓存键不会分裂成两条。
+//!
+//! 顺序按 WHATWG：**先消点段（`..`、`.`），后百分号编码**——反过来会把
+//! `%2E%2E`（用户显式编码的 `..`）误当成点段消掉。
+//!
+//! 与 WHATWG 的差别：WHATWG 会把路径里的制表符与换行**删掉**，这里是把它们
+//! 编码成 `%09`、`%0A` 保留下来。
 //!
 //! # 与 WHATWG 的差异
 //!
@@ -102,11 +125,14 @@ pub struct Url {
     pub host: String,
     /// 显式写出的端口号；没有写、或写的是协议默认端口时为 `None`。
     pub port: Option<u16>,
-    /// 路径（保持百分号编码的原样）。
+    /// 路径（**已百分号编码**）。
+    ///
+    /// 解析阶段就规范化好了：裸的空格与非 ASCII 字符都已经变成 `%XX`，
+    /// 合法的 `%XX` 原样保留。需要解码后的形态用 [`Url::decoded_path`]。
     pub path: String,
-    /// 查询串（不含 `?`，保持百分号编码的原样）。
+    /// 查询串（不含 `?`，**已百分号编码**）。
     pub query: Option<String>,
-    /// 片段（不含 `#`，保持百分号编码的原样）。
+    /// 片段（不含 `#`，**已百分号编码**）。
     pub fragment: Option<String>,
     /// 原始串里有没有 `//` 这一段 authority。
     pub has_authority: bool,
@@ -147,6 +173,13 @@ impl Url {
     }
 
     /// 请求行里用的路径加查询。
+    ///
+    /// 由 [`parse`] / [`resolve_relative`] 得到的 `Url`，返回值是**可以直接
+    /// 放进 HTTP 请求行的合法 ASCII 串**：没有裸空格，也没有裸的非 ASCII
+    /// 字符（路径与查询在解析阶段就已经百分号编码过了）。
+    ///
+    /// 字段是 `pub` 的，所以手工构造的 `Url` 可能不满足这个契约——那种情况
+    /// 由 HTTP 层的请求守卫在建连之前拒绝（见 `zl_net::http`）。
     pub fn path_and_query(&self) -> String {
         let mut out = if self.path.is_empty() { "/".to_string() } else { self.path.clone() };
         if let Some(query) = &self.query {
@@ -188,6 +221,8 @@ impl fmt::Display for Url {
                 write!(f, ":{port}")?;
             }
         }
+        // `path` / `query` / `fragment` 在解析阶段就已经百分号编码好了，
+        // 所以这里直接原样输出。
         f.write_str(&self.path)?;
         if let Some(query) = &self.query {
             write!(f, "?{query}")?;
@@ -232,44 +267,52 @@ pub fn resolve_relative(base: &Url, reference: &str) -> Result<Url, UrlError> {
         out.host = parts.host;
         out.port = parts.port;
         out.has_authority = true;
-        out.path = normalize_path(&parts.path, special);
-        out.query = parts.query;
-        out.fragment = parts.fragment;
+        out.path = normalize_and_encode_path(&parts.path, special);
+        out.query = encode_query(parts.query);
+        out.fragment = encode_fragment(parts.fragment);
         return Ok(out);
     }
 
     // 纯片段：路径与查询都沿用基准。
     if text.starts_with('#') {
-        out.fragment = parts.fragment;
+        out.fragment = encode_fragment(parts.fragment);
         return Ok(out);
     }
     // 纯查询：路径沿用基准。
     if text.starts_with('?') {
-        out.query = parts.query;
-        out.fragment = parts.fragment;
+        out.query = encode_query(parts.query);
+        out.fragment = encode_fragment(parts.fragment);
         return Ok(out);
     }
     // 普通相对路径。
     if parts.path.is_empty() {
+        // 基准的路径与查询已经是编码过的形态，直接沿用。
         out.path = base.path.clone();
         out.query = base.query.clone();
     } else if parts.path.starts_with('/') {
         // 根相对路径：基准的路径整段丢掉。
-        out.path = normalize_path(&parts.path, special);
+        out.path = normalize_and_encode_path(&parts.path, special);
         // 引用里带了 '?' 就用它自己的查询，否则沿用基准的。
-        out.query = if text.contains('?') { parts.query } else { base.query.clone() };
+        out.query = if text.contains('?') { encode_query(parts.query) } else { base.query.clone() };
     } else {
-        out.path = normalize_path(&merge_paths(&base.path, &parts.path), special);
+        // 基准路径已经是编码过的形态，引用路径还是原始形态：拼起来之后再走
+        // 一次「消点段 → 百分号编码」。`%` 不在编码集里，所以基准里已经
+        // 编码过的部分不会被二次编码；`/` 也不在编码集里，所以
+        // `merge_paths` 用 `rfind('/')` 找分隔段的逻辑不受影响。
+        out.path = normalize_and_encode_path(&merge_paths(&base.path, &parts.path), special);
         // 引用里带了 '?' 就用它自己的查询，否则沿用基准的。
-        out.query = if text.contains('?') { parts.query } else { base.query.clone() };
+        out.query = if text.contains('?') { encode_query(parts.query) } else { base.query.clone() };
     }
-    out.fragment = parts.fragment;
+    out.fragment = encode_fragment(parts.fragment);
     Ok(out)
 }
 
 /// 百分号编码。
 ///
 /// 非 ASCII 字符一律按 UTF-8 编码后逐字节转成 `%XX`。
+///
+/// **幂等**：`%` 不在任何编码集里，所以已经编码过的串再编一次不会变
+/// （`/a%20b` 不会变成 `/a%2520b`）。规范化因此可以安全地做多遍。
 pub fn percent_encode(input: &str, set: EncodeSet) -> String {
     let mut out = String::with_capacity(input.len());
     for ch in input.chars() {
@@ -406,6 +449,11 @@ fn build(scheme: String, mut parts: Parts) -> Result<Url, UrlError> {
         }
         path = remove_dot_segments(&path);
     }
+    // 规范化百分号编码（WHATWG 的顺序：先消点段，后编码）。
+    // 这是最后一步，保证存下来的 `path` 已经是编码形态。
+    path = percent_encode(&path, EncodeSet::Path);
+    let query = parts.query.map(|text| percent_encode(&text, EncodeSet::Query));
+    let fragment = parts.fragment.map(|text| percent_encode(&text, EncodeSet::Fragment));
     // 显式写出的默认端口按 WHATWG 的做法丢掉。
     if parts.port.is_some() && parts.port == Url::default_port(&scheme) {
         parts.port = None;
@@ -417,8 +465,8 @@ fn build(scheme: String, mut parts: Parts) -> Result<Url, UrlError> {
         host: parts.host,
         port: parts.port,
         path,
-        query: parts.query,
-        fragment: parts.fragment,
+        query,
+        fragment,
         has_authority: parts.has_authority,
     })
 }
@@ -550,6 +598,24 @@ fn normalize_path(path: &str, special: bool) -> String {
         path.push('/');
     }
     remove_dot_segments(&path)
+}
+
+/// 归一路径并做规范化百分号编码。
+///
+/// 顺序按 WHATWG：**先消点段，后百分号编码**。反过来会把 `%2E%2E`
+/// （用户显式编码的 `..`）误当成点段消掉。
+fn normalize_and_encode_path(path: &str, special: bool) -> String {
+    percent_encode(&normalize_path(path, special), EncodeSet::Path)
+}
+
+/// 规范化查询串（可选）。
+fn encode_query(query: Option<String>) -> Option<String> {
+    query.map(|text| percent_encode(&text, EncodeSet::Query))
+}
+
+/// 规范化片段（可选）。
+fn encode_fragment(fragment: Option<String>) -> Option<String> {
+    fragment.map(|text| percent_encode(&text, EncodeSet::Fragment))
 }
 
 /// 合并基准路径与相对路径（WHATWG 的 path state）。
@@ -938,5 +1004,65 @@ mod tests {
     #[test]
     fn decoded_path_is_available() {
         assert_eq!(url("http://example.com/a%20b").decoded_path(), "/a b");
+    }
+
+    #[test]
+    fn percent_encodes_bare_utf8_in_path() {
+        // 「中」的 UTF-8 编码是 E4 B8 AD，「文」是 E6 96 87。
+        assert_eq!(url("http://example.com/中").path, "/%E4%B8%AD");
+        assert_eq!(url("http://example.com/中文").path, "/%E4%B8%AD%E6%96%87");
+        assert_eq!(url("http://example.com/中文").decoded_path(), "/中文");
+    }
+
+    #[test]
+    fn percent_encodes_bare_utf8_in_query_and_fragment() {
+        let parsed = url("http://example.com/p?q=中#中");
+        assert_eq!(parsed.query.as_deref(), Some("q=%E4%B8%AD"));
+        assert_eq!(parsed.fragment.as_deref(), Some("%E4%B8%AD"));
+    }
+
+    #[test]
+    fn keeps_existing_percent_escapes() {
+        // `%` 不在编码集里，所以已经编码过的串不会被二次编码。
+        assert_eq!(url("http://example.com/a%20b").path, "/a%20b");
+        assert_eq!(url("http://example.com/a%20b").path_and_query(), "/a%20b");
+    }
+
+    #[test]
+    fn encodes_spaces_in_path_and_query() {
+        assert_eq!(url("http://example.com/a b").path, "/a%20b");
+        assert_eq!(url("http://example.com/a?q=a b").query.as_deref(), Some("q=a%20b"));
+    }
+
+    #[test]
+    fn serialized_url_parses_back_to_the_same_url() {
+        for text in [
+            "http://example.com/中文",
+            "http://example.com/a%20b",
+            "http://example.com/p?q=中#中",
+            "http://example.com/a b?q=c d",
+        ] {
+            let parsed = url(text);
+            let again = url(&parsed.to_string());
+            assert_eq!(parsed, again, "{text} 往返之后应当不变");
+            assert_eq!(parsed.to_string(), again.to_string());
+        }
+    }
+
+    #[test]
+    fn bare_and_encoded_spellings_share_one_url() {
+        // 缓存键用 `to_string()`，所以两种写法必须得到同一个串。
+        assert_eq!(
+            url("http://example.com/中文").to_string(),
+            url("http://example.com/%E4%B8%AD%E6%96%87").to_string()
+        );
+    }
+
+    #[test]
+    fn resolves_relative_against_an_encoded_base() {
+        let base = url("http://example.com/中文/x.html");
+        let resolved = resolve_relative(&base, "y.html").unwrap();
+        assert_eq!(resolved.path, "/%E4%B8%AD%E6%96%87/y.html");
+        assert_eq!(resolved.to_string(), "http://example.com/%E4%B8%AD%E6%96%87/y.html");
     }
 }

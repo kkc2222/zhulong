@@ -3,11 +3,23 @@
 //! 缺陷现象：请求头是拿字符串拼出来的，方法名、路径、请求头的名字与值
 //! 里要是能塞进 `\r\n`，就能往一条请求里塞进第二条请求（请求走私）。
 //!
-//! 期望：下面五类注入**全部**返回 `NetError::InvalidUrl`，而且**一个字节
+//! 期望：下面五类注入**全部**返回 `NetError::InvalidRequest`，而且**一个字节
 //! 都不会发到网络上**（不建连、不写请求头）。
 //!
 //! 顺带验收 `User-Agent` 的优先级：请求里带了就用请求里的，没带才用
 //! 客户端的默认值——网络上下文的「客户端身份」靠这个生效。
+//!
+//! # 与 URL 层的关系
+//!
+//! URL 层在**解析阶段**就把路径与查询规范化成了百分号编码（裸的空格与
+//! 非 ASCII 字符都变成 `%XX`），所以正常解析出来的请求目标一定是合法的
+//! ASCII 串。这一层是**纵深防御**：`Url` 的字段是 `pub` 的，手工构造的
+//! `Url` 可能绕过解析器，因此下面四条**路径类**用例都**直接改字段**来构造
+//! 非法目标——断言的强度没有降低，反而更明确地钉住了「守卫是最后一道网」。
+//!
+//! `InvalidRequest` 与 `InvalidUrl` 的分工：`InvalidUrl` 只用于 **URL 本身**
+//! 的问题（解析失败、主机为空、端口非法）；「请求本身」不合法一律用
+//! `InvalidRequest`（架构 §9.2 的**调用方错误**，重试没有意义）。
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -55,7 +67,7 @@ fn read_head(stream: &mut TcpStream) -> String {
 fn assert_rejected(request: &Request, receiver: &Receiver<String>) {
     let error = HttpClient::new().with_timeout(Duration::from_secs(5)).send(request).unwrap_err();
     assert!(
-        matches!(error, NetError::InvalidUrl(_)),
+        matches!(error, NetError::InvalidRequest(_)),
         "应当在建连前被拒绝，实际是：{error}"
     );
     assert!(
@@ -64,11 +76,21 @@ fn assert_rejected(request: &Request, receiver: &Receiver<String>) {
     );
 }
 
+/// 绕开 URL 解析器，直接把路径改成非法形态。
+///
+/// URL 层在解析阶段就会把空格、控制符与非 ASCII 字符编码掉，所以要验
+/// 「请求守卫会挡住非法请求目标」，只能绕过解析器——这也正是守卫存在的
+/// 理由：`Url` 的字段是 `pub` 的，手工构造的 `Url` 同样必须被挡住。
+fn with_raw_path(address: SocketAddr, raw: &str) -> Request {
+    let mut request = Request::get(&format!("http://{address}/ok")).expect("URL 应当能解析");
+    request.url.path = raw.to_string();
+    request
+}
+
 #[test]
 fn 请求行里不能有_crlf_注入() {
     let (address, receiver) = spawn_server();
-    let request = Request::get(&format!("http://{address}/a\r\nX-Injected: 1"))
-        .expect("URL 应当能解析");
+    let request = with_raw_path(address, "/a\r\nX-Injected: 1");
     assert_rejected(&request, &receiver);
 }
 
@@ -100,17 +122,17 @@ fn 方法名里不能有注入() {
 
 #[test]
 fn 路径里有空格会被拒绝() {
-    // v1 的 URL 层不做 WHATWG 的百分号编码归一（路径里的空格原样保留），
-    // 所以这一层负责挡住它：宁可报错，也不发一个畸形的请求行。
+    // 请求行里不允许出现裸空格。URL 层会把空格编码成 `%20`（所以正常
+    // 解析出来的 URL 不会走到这里），但手工构造的 URL 必须在建连前被挡住。
     let (address, receiver) = spawn_server();
-    let request = Request::get(&format!("http://{address}/a b")).expect("URL 应当能解析");
+    let request = with_raw_path(address, "/a b");
     assert_rejected(&request, &receiver);
 }
 
 #[test]
 fn 路径里有控制字符会被拒绝() {
     let (address, receiver) = spawn_server();
-    let request = Request::get(&format!("http://{address}/a\u{0}b")).expect("URL 应当能解析");
+    let request = with_raw_path(address, "/a\u{0}b");
     assert_rejected(&request, &receiver);
 }
 
@@ -118,8 +140,33 @@ fn 路径里有控制字符会被拒绝() {
 fn 路径里有非_ascii_字符会被拒绝() {
     // 请求行必须是 ASCII：非 ASCII 的路径应当先做百分号编码。
     let (address, receiver) = spawn_server();
-    let request = Request::get(&format!("http://{address}/中文")).expect("URL 应当能解析");
+    let request = with_raw_path(address, "/中文");
     assert_rejected(&request, &receiver);
+}
+
+#[test]
+fn 路径里的空格被_url_层编码后照常发出() {
+    // 另一半：URL 层已经做规范化，所以带空格的地址**不再**被拒绝，
+    // 而是被编码成 `%20` 后照常发出去（服务器收到的请求行里没有裸空格）。
+    let (address, receiver) = spawn_server();
+    let request = Request::get(&format!("http://{address}/a b")).expect("URL 应当能解析");
+    assert_eq!(request.url.path, "/a%20b");
+    HttpClient::new()
+        .with_timeout(Duration::from_secs(5))
+        .send(&request)
+        .expect("编码过的请求应当能发出去");
+
+    let head = receiver.recv_timeout(Duration::from_secs(3)).expect("服务器应当收到请求");
+    let request_line = head.lines().next().unwrap_or("");
+    assert_eq!(request_line, "GET /a%20b HTTP/1.1", "请求行应当是编码后的形态");
+    // 请求**目标**里不能有裸空格（请求行里分隔方法与版本的两个空格不算）。
+    let target = request_line
+        .strip_prefix("GET ")
+        .and_then(|rest| rest.strip_suffix(" HTTP/1.1"))
+        .expect("请求行应当能拆出请求目标");
+    assert_eq!(target, "/a%20b");
+    assert!(!target.contains(' '), "请求目标里不能有裸空格：{target:?}");
+    assert!(target.is_ascii(), "请求目标必须是 ASCII：{target:?}");
 }
 
 #[test]
