@@ -82,6 +82,7 @@ name = "zl-net"
 version = "0.1.0"
 dependencies = [
  "zl-inflate",
+ "zl-platform",
 ]
 
 [[package]]

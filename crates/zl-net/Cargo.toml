@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 zl-inflate.workspace = true
+# P06：SChannel 后端在 zl-platform 实现层，网络层只向下依赖平台抽象层。
+zl-platform.workspace = true
 
 # 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 [lints]

@@ -15,8 +15,9 @@
 //! - DNS 走 `std::net::ToSocketAddrs`。
 //! - 超时、连接被拒绝、协议错误都返回结构化的 [`NetError`]，不会 panic。
 //!
-//! **v1 不支持**：TLS（`https` 会返回 [`NetError::Unsupported`]）、keep-alive、
-//! 自动跟随重定向、代理。
+//! **`https` / `wss`**：装了 [`crate::tls::TlsProvider`] 时走注入的加密后端
+//! （Windows 的 SChannel）；没装时明确返回 [`NetError::Unsupported`]，
+//! 不会伪装成连接失败。**v1 仍不支持**：keep-alive、跟随重定向、代理。
 //!
 //! # 请求行与请求头在**建连之前**校验
 //!
@@ -44,14 +45,17 @@
 //! HTTP 的其余逻辑（写请求、读状态行与头部、按三种口径读体、解压）只关心
 //! 「一条可读可写的字节流」，与底下是明文 TCP 还是 TLS 无关。
 //! 因此建连被单独抽成 [`HttpClient::open_connection`] 这一个私有入口：
-//! **此处预留给 P06 的 TLS 注入**——接入 `TlsProvider` 之后，
-//! `https` / `wss` 会改由 provider 建立加密连接，本模块的其余代码不用改。
+//! P06 已在这里接入 `TlsProvider`——`https` / `wss` 由 provider 建立加密连接，
+//! 明文 `http` 仍走 TCP，本模块的其余代码（写请求、读头、读体、解压）不用改。
 
+use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::headers::{parse_headers, Headers};
+use crate::tls::{TlsErrorKind, TlsProvider};
 use crate::url::Url;
 
 /// 默认的连接与读写超时。
@@ -259,7 +263,7 @@ trait Connection: Read + Write {}
 impl<T: Read + Write + ?Sized> Connection for T {}
 
 /// HTTP 客户端。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct HttpClient {
     /// 连接与读写超时。
     timeout: Duration,
@@ -269,6 +273,20 @@ pub struct HttpClient {
     user_agent: String,
     /// 是否声明支持压缩。
     accept_encoding: bool,
+    /// P06 注入的 TLS 后端；`None` 时 `https` 明确报 Unsupported。
+    tls: Option<Arc<dyn TlsProvider>>,
+}
+
+impl fmt::Debug for HttpClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpClient")
+            .field("timeout", &self.timeout)
+            .field("max_body", &self.max_body)
+            .field("user_agent", &self.user_agent)
+            .field("accept_encoding", &self.accept_encoding)
+            .field("tls", &self.tls.as_ref().map(|provider| provider.name()))
+            .finish()
+    }
 }
 
 impl Default for HttpClient {
@@ -278,6 +296,7 @@ impl Default for HttpClient {
             max_body: DEFAULT_MAX_BODY,
             user_agent: DEFAULT_USER_AGENT.to_string(),
             accept_encoding: true,
+            tls: None,
         }
     }
 }
@@ -308,6 +327,20 @@ impl HttpClient {
         self
     }
 
+    /// 注入 TLS 后端；`https` / `wss` 会改由它完成握手与加解密。
+    ///
+    /// 用 `Arc` 内部保存，保留 `HttpClient` 的 `Clone`；`HttpClient::new()`
+    /// 的行为不变（仍未安装后端）。
+    pub fn set_tls_provider(mut self, provider: Box<dyn TlsProvider>) -> HttpClient {
+        self.tls = Some(Arc::from(provider));
+        self
+    }
+
+    /// 当前注入的 TLS 后端名字；没有后端时为 `None`。
+    pub fn tls_provider_name(&self) -> Option<&'static str> {
+        self.tls.as_ref().map(|provider| provider.name())
+    }
+
     /// 发送一个请求并读回响应。
     pub fn send(&self, request: &Request) -> Result<Response, NetError> {
         // 先校验：没有这一层，调用方能通过 `\r\n` 塞进额外的头，
@@ -335,23 +368,13 @@ impl HttpClient {
 
     /// 建立连接的唯一入口。
     ///
-    /// **此处预留给 P06 的 TLS 注入**：接入 `TlsProvider` 之后，
-    /// `https` / `wss` 会改由 provider 建立加密连接（并且把「连接被拒绝」
-    /// 与「内核没有 TLS 实现」这两类错误分开），`http` 仍然走明文 TCP。
+    /// `https` / `wss` 走注入的 [`TlsProvider`]，明文 `http` 走 `TcpStream`；
+    /// 「内核没有 TLS 后端」与「连接失败 / 握手失败」是不同错误，绝不混报。
     /// 因为 HTTP 的其余逻辑只依赖 [`Connection`]，替换这一步不会影响
     /// 请求格式、响应解析与解压。
     fn open_connection(&self, url: &Url) -> Result<Box<dyn Connection>, NetError> {
-        if url.scheme == "https" || url.scheme == "wss" {
-            // 此处预留给 P06 的 TLS 注入：现在内核没有可用的 TLS 实现，
-            // 所以明确报「暂不支持」，而不是伪装成连接失败。
-            return Err(NetError::Unsupported {
-                message: format!(
-                    "{} 需要 TLS 加密通道，当前内核尚未提供 TLS 实现（计划在 M3 批次 C 的 P06 接入）",
-                    url.scheme
-                ),
-            });
-        }
-        if url.scheme != "http" {
+        let secure = url.scheme == "https" || url.scheme == "wss";
+        if !secure && url.scheme != "http" {
             return Err(NetError::Unsupported {
                 message: format!("不支持的协议：{}", url.scheme),
             });
@@ -360,7 +383,27 @@ impl HttpClient {
         if host.is_empty() {
             return Err(NetError::InvalidUrl("缺少主机名".to_string()));
         }
-        let port = url.effective_port().unwrap_or(80);
+        let port = url.effective_port().unwrap_or(if secure { 443 } else { 80 });
+
+        if secure {
+            let Some(provider) = self.tls.as_ref() else {
+                return Err(NetError::Unsupported {
+                    message: format!(
+                        "{} 需要 TLS 加密通道，当前平台暂不支持 TLS：未安装 TLS 后端",
+                        url.scheme
+                    ),
+                });
+            };
+            let stream = provider.connect(&host, port).map_err(|error| match error.kind {
+                TlsErrorKind::Unsupported => NetError::Unsupported { message: error.message },
+                TlsErrorKind::Io => NetError::Io { message: error.message },
+                TlsErrorKind::Handshake | TlsErrorKind::Certificate => NetError::Connect {
+                    address: format!("{host}:{port}"),
+                    message: error.message,
+                },
+            })?;
+            return Ok(Box::new(stream));
+        }
 
         let addresses = resolve(&host, port)?;
         let stream = connect(&addresses, self.timeout)?;

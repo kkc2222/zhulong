@@ -8,7 +8,9 @@
 //! - **纯函数部分**（`url`、`mime`、`charset`、`headers`、`cookie`）：没有 I/O，
 //!   没有全局状态，纯粹是「字符串进、结构出」，便于写大量单测，也便于将来
 //!   放进别的宿主环境里复用。
-//! - **有 I/O 的部分**（`http`）：只依赖 `std::net`，每个请求新建一条连接。
+//! - **有 I/O 的部分**（`http`、`tls`）：`http` 只依赖 `std::net` 与注入的
+//!   [`TlsProvider`]，每个请求新建一条连接；`tls` 是零 `unsafe`、零平台
+//!   分支的 trait 抽象（P06），SChannel 实现在 `zl-platform` 平台层。
 //!
 //! 压缩解码复用自研的 `zl-inflate`（零第三方依赖），见 [`zl_inflate`]。
 //!
@@ -23,6 +25,7 @@ pub mod cookie;
 pub mod headers;
 pub mod http;
 pub mod mime;
+pub mod tls;
 pub mod url;
 
 pub use charset::{
@@ -35,4 +38,5 @@ pub use cookie::{
 pub use headers::{parse_headers, Headers};
 pub use http::{send, HttpClient, NetError, Request, Response};
 pub use mime::MimeType;
+pub use tls::{TlsError, TlsErrorKind, TlsProvider, TlsStream, UnsupportedTlsProvider};
 pub use url::{parse, resolve_relative, Url, UrlError};
