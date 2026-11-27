@@ -759,6 +759,124 @@ pub fn shell_canvas(
     canvas
 }
 
+/// 打开一个位置后的结果：正常窗口，或换一种交付形态的离屏渲染。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpenOutcome {
+    /// 正常打开了浏览器窗口，行为与 M2 完全一致。
+    Window,
+    /// 走了离屏渲染，附带 PNG 路径与触发原因。
+    Headless {
+        /// 写出的 PNG 路径。
+        path: PathBuf,
+        /// 触发原因。
+        reason: HeadlessReason,
+    },
+}
+
+/// 离屏渲染的触发原因。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeadlessReason {
+    /// 用户显式给了 `--headless`。
+    Explicit,
+    /// 窗口打不开，判定为没有图形会话而自动降级。
+    NoDisplay,
+}
+
+/// 离屏渲染的提示文案；CLI 与测试共用同一口径。
+pub fn headless_notice(reason: HeadlessReason, path: &Path) -> String {
+    match reason {
+        HeadlessReason::NoDisplay => {
+            format!("当前环境没有图形会话，已改为离屏渲染：{}", path.display())
+        }
+        HeadlessReason::Explicit => format!("已按 --headless 离屏渲染：{}", path.display()),
+    }
+}
+
+/// 把浏览器外壳画成 PNG；输出路径缺省沿用 `render` 的命名约定。
+pub fn save_shell_png(
+    shell: &BrowserShell,
+    text: &dyn TextEngine,
+    location: &Location,
+    out: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let canvas = shell.render(text);
+    let path = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| location_display_path(location).with_extension("png"));
+    canvas.save_png(&path).map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
+    Ok(path)
+}
+
+/// 无条件离屏渲染：显式 `--headless` 路径，不尝试打开窗口。
+pub fn run_headless_at(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    out: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let shell = BrowserShell::open_location(location, width, height, text, session)?;
+    save_shell_png(&shell, text, location, out)
+}
+
+/// 用注入的窗口打开函数决定走窗口还是离屏渲染。
+///
+/// 生产入口是 [`run_window_or_headless_at`]；测试注入一个返回 `Err` 的后端，
+/// 就能在有桌面会话的机器上复现「没有图形会话」，不需要平台分支或环境变量。
+#[allow(clippy::too_many_arguments)]
+pub fn run_window_or_headless_with<F>(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    headless: bool,
+    out: Option<&Path>,
+    open_window: F,
+) -> Result<OpenOutcome, String>
+where
+    F: FnOnce(&str, u32, u32) -> Result<Window, String>,
+{
+    if headless {
+        let path = run_headless_at(location, width, height, text, session, out)?;
+        return Ok(OpenOutcome::Headless { path, reason: HeadlessReason::Explicit });
+    }
+    let shell = BrowserShell::open_location(location, width, height, text, session)?;
+    let window = match open_window(&shell.title(), width, height) {
+        Ok(window) => window,
+        // 打不开窗口不等于任务失败：同一张画布换个交付形态。
+        Err(_) => {
+            let path = save_shell_png(&shell, text, location, out)?;
+            return Ok(OpenOutcome::Headless { path, reason: HeadlessReason::NoDisplay });
+        }
+    };
+    run_window_loop(shell, window, text)?;
+    Ok(OpenOutcome::Window)
+}
+
+/// 生产入口：`Window::open` 失败时自动离屏渲染而不是报错退出。
+pub fn run_window_or_headless_at(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    headless: bool,
+    out: Option<&Path>,
+) -> Result<OpenOutcome, String> {
+    run_window_or_headless_with(
+        location,
+        width,
+        height,
+        text,
+        session,
+        headless,
+        out,
+        |title, w, h| Window::open(title, w, h).map_err(|error| error.to_string()),
+    )
+}
+
 /// 打开一个带工具栏的浏览器窗口，直到用户关闭窗口。
 pub fn run_window(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<(), String> {
     run_window_at(&Location::File(path.to_path_buf()), width, height, text, None)
@@ -772,8 +890,13 @@ pub fn run_window_at(
     text: &dyn TextEngine,
     session: Option<Session>,
 ) -> Result<(), String> {
-    let mut shell = BrowserShell::open_location(location, width, height, text, session)?;
-    let mut window = Window::open(&shell.title(), width, height)?;
+    let shell = BrowserShell::open_location(location, width, height, text, session)?;
+    let window = Window::open(&shell.title(), width, height)?;
+    run_window_loop(shell, window, text)
+}
+
+/// M2 原有的窗口事件循环，代码一字未改（P07 只是在它外面加了一层降级判断）。
+fn run_window_loop(mut shell: BrowserShell, mut window: Window, text: &dyn TextEngine) -> Result<(), String> {
     let mut cursor_state = Cursor::Arrow;
     window.present(&shell.render(text));
     while let Some(event) = window.poll_event() {

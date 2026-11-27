@@ -11,7 +11,10 @@ zhulong 0.1 — 烛龙浏览器内核
 
 用法：
   zhulong open   [文件.html | http://… | file://…] [--width W] [--height H] [--font 字体.ttf]
+                 [--headless] [--out 输出.png]
                                                        打开浏览器窗口；省略文件时打开 examples/index.html
+                                                       --headless 直接离屏渲染出 PNG（不尝试开窗口）；
+                                                       没有图形会话时也会自动降级为离屏渲染
   zhulong render <文件.html> [--width W] [--height H] [--out 输出.png] [--full] [--font 字体.ttf]
                                                        渲染成 PNG（--full 输出整篇文档）
   zhulong dom    <文件.html>                           打印解析出的 DOM 树
@@ -27,6 +30,7 @@ zhulong 0.1 — 烛龙浏览器内核
       只支持 TrueType 轮廓的 .ttf 与 .ttc（取第一个能用的 face）；
       CFF 轮廓的 .otf（例如 Noto CJK、思源黑体）当前不支持。
 
+离屏渲染：open 的 --out 沿用 render 的约定；不指定时用目标文件的 .png 同名文件。
 窗口操作：←→ 按钮后退/前进、R 刷新、H 首页；地址栏显示标题与当前路径。
 快捷键：Alt+←/→ 前进后退、F5 刷新、Alt+Home 首页；
         ↑↓ 滚动、PgUp/PgDn 翻页、Home/End 到顶/底、Esc 退出。
@@ -42,6 +46,8 @@ struct Options {
     out: Option<PathBuf>,
     full: bool,
     font: Option<PathBuf>,
+    /// `open` 的显式离屏开关。
+    headless: bool,
 }
 
 fn main() -> ExitCode {
@@ -94,7 +100,19 @@ fn run() -> Result<(), String> {
         "open" => {
             // URL 需要一个网络会话：请求要经过网络上下文。
             let session = location.is_url().then(zhulong::Session::new);
-            zhulong::run_window_at(&location, width, height, choice.engine.as_ref(), session)
+            let outcome = zhulong::run_window_or_headless_at(
+                &location,
+                width,
+                height,
+                choice.engine.as_ref(),
+                session,
+                options.headless,
+                options.out.as_deref(),
+            )?;
+            if let zhulong::OpenOutcome::Headless { path, reason } = outcome {
+                println!("{}", zhulong::headless_notice(reason, &path));
+            }
+            Ok(())
         }
         "render" => render(&location, &options, &choice),
         "dom" => {
@@ -125,7 +143,7 @@ fn load_local(
 }
 
 fn parse_args(command: &str, rest: &[String]) -> Result<Options, String> {
-    let mut options = Options { command: command.to_string(), target: None, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, out: None, full: false, font: None };
+    let mut options = Options { command: command.to_string(), target: None, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, out: None, full: false, font: None, headless: false };
     let number = |flag: &str, value: &str| -> Result<u32, String> {
         value.parse::<u32>().ok().filter(|v| *v > 0).ok_or_else(|| format!("{flag} 需要一个正整数，收到「{value}」"))
     };
@@ -149,6 +167,7 @@ fn parse_args(command: &str, rest: &[String]) -> Result<Options, String> {
             "--height" => options.height = number(&key, &value()?)?,
             "--out" => options.out = Some(PathBuf::from(value()?)),
             "--full" => options.full = true,
+            "--headless" => options.headless = true,
             "--font" => options.font = Some(PathBuf::from(value()?)),
             _ if arg.starts_with('-') => return Err(format!("未知选项 {arg}")),
             _ if options.target.is_none() => options.target = Some(arg.to_string()),

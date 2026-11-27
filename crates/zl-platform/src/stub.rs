@@ -20,8 +20,9 @@ impl Window {
     fn unsupported() -> PlatformError {
         PlatformError::Unsupported(
             "当前平台没有可用的窗口后端：Linux 与国产 OS 的窗口实现还没有立项\
-             （架构 §3.5 的 X11 后端是 P11，尚未开始），\
-             因此只能用 render / dom / layout 这些不需要窗口的命令"
+             （架构 §3.5 的 X11 后端是 P11，尚未开始）；\
+             可用 `zhulong open --headless --out 输出.png` 离屏渲染，\
+             也可用 render / dom / layout 这些不需要窗口的命令"
                 .to_string(),
         )
     }
