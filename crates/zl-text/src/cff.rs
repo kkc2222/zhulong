@@ -1085,7 +1085,9 @@ impl<'a> Interpreter<'a> {
                     return Ok(());
                 }
                 12 => {
-                    // 双字节算子：flex（12 34/35）等本模块不支持，按规范清栈忽略。
+                    // charstring 的双字节转义算子（如 flex）；这里与 Top DICT 的
+                    // (12, n) 编号是两套独立命名空间，绝不互相猜测别名。
+                    // 本模块不支持的转义算子按规范忽略并清栈。
                     let _second = u8_at(code, pos)?;
                     pos += 1;
                     stack.clear();
@@ -1212,6 +1214,33 @@ mod tests {
         assert_eq!(values.len(), 6);
         assert!((values[2].as_f64() - 0.001).abs() < 1e-9);
         assert_eq!(parsed.int((12, 36)), None);
+    }
+
+    #[test]
+    fn 双字节算子编号严格唯一映射不猜别名() {
+        // Top DICT 的编号是唯一映射，不存在「容错别名」：
+        // (12,30)=ROS，(12,34)=CIDCount，(12,36)=FDArray，(12,37)=FDSelect。
+        // 每条只认自己的编号，绝不把 12 34 当 ROS 或 CIDFontResources。
+        // 391/392 超出单字节范围，用 28 短整数编码；139 是 0。
+        let dict = vec![
+            28, 0x01, 0x87, 28, 0x01, 0x88, 139, 12, 30, // ROS: 391, 392, 0
+            28, 0x00, 0x64, 12, 34, // CIDCount: 100
+            139, 12, 36, // FDArray: 0
+            139, 12, 37, // FDSelect: 0
+            139, 139, 139, 139, 139, 139, 12, 7, // FontMatrix: 六个 0
+        ];
+        let parsed = Dict::parse(&dict).expect("解析 DICT");
+        assert_eq!(parsed.values((12, 30)).map(|v| v.len()), Some(3), "ROS 只认 (12 30)");
+        assert_eq!(parsed.int((12, 30)), Some(391));
+        assert_eq!(parsed.int((12, 34)), Some(100), "(12 34) 只能是 CIDCount");
+        assert_eq!(parsed.int((12, 36)), Some(0), "(12 36) 只能是 FDArray");
+        assert_eq!(parsed.int((12, 37)), Some(0), "(12 37) 只能是 FDSelect");
+        assert_eq!(parsed.values((12, 7)).map(|v| v.len()), Some(6), "FontMatrix 只认 (12 7)");
+        // 不存在的编号不能凭别名被「猜」出来。
+        assert_eq!(parsed.int((12, 31)), None, "本 DICT 没有 CIDFontVersion");
+        assert_eq!(parsed.int((12, 38)), None);
+        // 12 34 的值绝不能泄漏到 ROS 上。
+        assert_ne!(parsed.int((12, 30)), parsed.int((12, 34)));
     }
 
     #[test]
