@@ -9,9 +9,10 @@
 //! 内置两个实现：
 //! - [`BitmapFont`]：5×7 点阵字体，不依赖任何系统字体，保证在任何平台上都有可用的输出；
 //! - [`TrueTypeFont`]：手写的 TrueType 解析器与覆盖率光栅化器（零第三方依赖），
-//!   支持 TTC 集合、简单/复合字形、cmap 格式 4/12、`kern` 字距调整与合成加粗。
+//!   支持 TTC 集合、简单/复合字形、cmap 格式 4/12、`kern` 字距调整与合成加粗；
+//!   `OTTO` 字体自动改走 [`cff`] 的 CFF1/CID-keyed 轮廓解析，两者共用同一套光栅化。
 //!
-//! 模块划分：[`sfnt`]（容器与表目录）→ [`glyf`]（字形轮廓）→ [`raster`]（覆盖率掩码），
+//! 模块划分：[`sfnt`]（容器与表目录）→ [`glyf`] / [`cff`]（字形轮廓）→ [`raster`]（覆盖率掩码），
 //! [`cmap`] 与 [`shape`] 负责字符到字形的映射与整形，[`truetype`] 把它们拼成 `TextEngine`。
 //!
 //! [`font`] 是「一个字体文件」这一层：加载、错误分类（[`FontLoadError`]）与
@@ -19,6 +20,7 @@
 //! 字体是平台层（`zl-platform::font`）的事。
 
 mod bitmap;
+mod cff;
 mod cmap;
 pub mod font;
 mod glyf;
@@ -49,7 +51,7 @@ mod tiny_font;
 pub enum FontError {
     /// 文件损坏、截断或不符合规范。
     Invalid(String),
-    /// 格式识别出来了但当前不支持（例如 CFF 轮廓的 `OTTO`）。
+    /// 格式识别出来了但当前不支持（例如 WOFF 压缩字体）。
     Unsupported(String),
 }
 

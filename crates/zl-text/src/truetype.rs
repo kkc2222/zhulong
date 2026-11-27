@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use zl_geom::Color;
 
+use crate::cff::CffFont;
 use crate::cmap::{Cmap, hmtx_advance};
 use crate::glyf::{self, Outline};
 use crate::raster::{self, Mask};
@@ -50,6 +51,8 @@ pub struct TrueTypeFont {
     kern: Option<KernTable>,
     /// 每个字形的步进（字体单位），从 `hmtx` 一次性抽出。
     advances: Vec<u16>,
+    /// CFF 轮廓（`OTTO`）；`None` 表示字体走 `glyf`/`loca`。
+    cff: Option<CffFont>,
     masks: Mutex<HashMap<MaskKey, Arc<Mask>>>,
 }
 
@@ -73,7 +76,14 @@ impl TrueTypeFont {
         let kern = sfnt.table(b"kern").and_then(|t| KernTable::parse(t).ok());
         let hmtx = sfnt.table(b"hmtx").ok_or_else(|| FontError::Invalid("缺少 hmtx 表".to_string()))?;
         let advances = (0..sfnt.num_glyphs).map(|g| hmtx_advance(hmtx, sfnt.num_h_metrics, g)).collect();
-        Ok(TrueTypeFont { sfnt, cmap, kern, advances, masks: Mutex::new(HashMap::new()) })
+        // 按 sfnt 版本选择轮廓来源：`OTTO` 走 CFF，其余走 glyf/loca。
+        let cff = if sfnt.is_cff() {
+            let table = sfnt.table(b"CFF ").ok_or_else(|| FontError::Invalid("缺少 CFF 表".to_string()))?;
+            Some(CffFont::parse(table, sfnt.units_per_em)?)
+        } else {
+            None
+        };
+        Ok(TrueTypeFont { sfnt, cmap, kern, advances, cff, masks: Mutex::new(HashMap::new()) })
     }
 
     /// 读取文件并加载第一个 face。读取失败会带上路径说明。
@@ -112,9 +122,58 @@ impl TrueTypeFont {
         self.advances.get(usize::from(glyph)).copied().unwrap_or(0)
     }
 
+    /// 是否为 CFF（`OTTO`）轮廓字体。
+    pub fn is_cff(&self) -> bool {
+        self.cff.is_some()
+    }
+
+    /// 是否为 CID-keyed CFF 字体。
+    pub fn is_cid_keyed(&self) -> bool {
+        self.cff.as_ref().is_some_and(|cff| cff.is_cid_keyed())
+    }
+
+    /// CID-keyed 字体的 `ROS`（registry、ordering、supplement）；其余为 `None`。
+    pub fn ros(&self) -> Option<(String, String, i32)> {
+        let info = self.cff.as_ref()?.ros()?;
+        Some((info.registry.clone(), info.order.clone(), info.supplement))
+    }
+
+    /// CID-keyed 字体 `ROS` 的 registry / ordering SID 与 supplement。
+    pub fn ros_sids(&self) -> Option<(i32, i32, i32)> {
+        let info = self.cff.as_ref()?.ros()?;
+        Some((info.registry_sid, info.order_sid, info.supplement))
+    }
+
+    /// CFF 字体的字形程序数量；`glyf` 字体返回 `None`。
+    pub fn cff_num_glyphs(&self) -> Option<usize> {
+        self.cff.as_ref().map(|cff| cff.num_glyphs())
+    }
+
+    /// CFF 字体里 GID 对应的 CID（charset）；`glyf` 字体返回 `None`。
+    pub fn cff_cid(&self, glyph: u16) -> Option<u16> {
+        self.cff.as_ref()?.cid(glyph)
+    }
+
+    /// CFF 字体里字形的宽度（字体单位）；`glyf` 字体返回 `None`。
+    pub fn cff_glyph_width(&self, glyph: u16) -> Option<i32> {
+        let cff = self.cff.as_ref()?;
+        cff.glyph_width(glyph).ok().flatten()
+    }
+
+    /// CFF 字体 String INDEX 里的自定义字符串（SID 从 391 起）；`glyf` 字体返回空切片。
+    pub fn cff_custom_strings(&self) -> &[String] {
+        self.cff.as_ref().map_or(&[], |cff| cff.strings())
+    }
+
     /// 字形的轮廓（字体单位，y 向上）；空字形返回空轮廓。
+    ///
+    /// `OTTO` 字体由 CFF 解释器生成轮廓，其余由 `glyf` 解码；两者产出同构的
+    /// 二次 [`Outline`]，光栅化路径完全共用。
     pub fn outline(&self, glyph: u16) -> FontResult<Outline> {
-        glyf::load(&self.sfnt, glyph)
+        match &self.cff {
+            Some(cff) => cff.outline(glyph),
+            None => glyf::load(&self.sfnt, glyph),
+        }
     }
 
     /// `name` 表里的字体家族名（如 `SimHei`）；没有或读不出时为 `None`。

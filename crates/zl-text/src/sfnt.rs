@@ -99,6 +99,8 @@ pub struct Sfnt {
     pub line_gap: i16,
     /// `hmtx` 里带左跨距的度量项数量（`hhea.numberOfHMetrics`）。
     pub num_h_metrics: u16,
+    /// 轮廓来源：`true` 表示 `CFF ` 表（`OTTO`），`false` 表示 `glyf`/`loca`。
+    is_cff: bool,
     /// 整个文件（或 TTC）的字节；所有表都从这里切片。
     data: Arc<[u8]>,
 }
@@ -146,16 +148,26 @@ impl Sfnt {
             descender: 0,
             line_gap: 0,
             num_h_metrics: 0,
+            is_cff: read_u32(&data, base) == Some(MAGIC_OTTO),
             data,
         };
         sfnt.read_head()?;
         sfnt.read_hhea()?;
         sfnt.read_maxp()?;
-        for tag in [TAG_LOCA, TAG_GLYF, TAG_HMTX, TAG_CMAP] {
-            sfnt.table(tag).ok_or_else(|| missing(tag))?;
+        if sfnt.is_cff {
+            // CFF 轮廓：没有 glyf/loca，改由 `CFF ` 表提供字形程序。
+            sfnt.table(b"CFF ").ok_or_else(|| missing(b"CFF "))?;
+            for tag in [TAG_HMTX, TAG_CMAP] {
+                sfnt.table(tag).ok_or_else(|| missing(tag))?;
+            }
+            sfnt.check_hmtx()?;
+        } else {
+            for tag in [TAG_LOCA, TAG_GLYF, TAG_HMTX, TAG_CMAP] {
+                sfnt.table(tag).ok_or_else(|| missing(tag))?;
+            }
+            sfnt.check_loca()?;
+            sfnt.check_hmtx()?;
         }
-        sfnt.check_loca()?;
-        sfnt.check_hmtx()?;
         Ok(sfnt)
     }
 
@@ -164,7 +176,15 @@ impl Sfnt {
         match read_u32(data, 0) {
             Some(MAGIC_TTCF) => read_u32(data, 8).ok_or_else(|| truncated("TTC 头")),
             Some(VERSION_1_0) | Some(MAGIC_TRUE) => Ok(1),
-            Some(MAGIC_OTTO) => Err(FontError::Unsupported(CFF_MESSAGE.to_string())),
+            // OTTO 是单字体文件（CFF 轮廓的集合是 OTC，以 `ttcf` 开头）。
+            // 只有表目录完整且含 `CFF ` 表才算可识别；裸魔数仍是不支持的格式。
+            Some(MAGIC_OTTO) => {
+                if otto_directory_ok(data, 0) {
+                    Ok(1)
+                } else {
+                    Err(FontError::Unsupported(CFF_MESSAGE.to_string()))
+                }
+            }
             Some(MAGIC_WOFF) => Err(FontError::Unsupported("WOFF/WOFF2 压缩字体".to_string())),
             Some(other) => Err(FontError::Unsupported(format!("不是 TrueType/OpenType 字体（魔数 0x{other:08x}）"))),
             None => Err(truncated("文件头")),
@@ -174,6 +194,11 @@ impl Sfnt {
     /// 整个文件的字节。
     pub fn data(&self) -> &[u8] {
         &self.data
+    }
+
+    /// 轮廓是否来自 `CFF ` 表（`OTTO` 字体）。
+    pub fn is_cff(&self) -> bool {
+        self.is_cff
     }
 
     /// 按标签取表数据；没有该表返回 `None`。
@@ -317,8 +342,34 @@ impl Sfnt {
     }
 }
 
-/// CFF 轮廓字体（`OTTO`）的统一错误说明。
-pub(crate) const CFF_MESSAGE: &str = "CFF 轮廓的 OpenType（OTTO）字体，请改用 TrueType 轮廓的 .ttf 文件";
+/// 只有魔数、没有 `CFF ` 表的 `OTTO` 残片：沿用旧的「不支持」分类。
+pub(crate) const CFF_MESSAGE: &str = "CFF 轮廓的 OpenType（OTTO）字体缺少完整的 CFF 表，无法解析";
+
+/// 检查 `base` 处的 OTTO 是否有一个完整、且含 `CFF ` 表的表目录。
+///
+/// 这样既能让真正的 OTTO 走 CFF 路径，又能让「裸魔数」或「把 glyf 字体
+/// 的表目录改写成 OTTO」这类残片继续按不支持处理（保持 M1 的既有语义）。
+fn otto_directory_ok(data: &[u8], base: usize) -> bool {
+    let Some(num_tables) = read_u16(data, base + 4) else {
+        return false;
+    };
+    if num_tables == 0 || num_tables as usize > MAX_TABLES {
+        return false;
+    }
+    let Some(end) = (base + 12).checked_add(num_tables as usize * 16) else {
+        return false;
+    };
+    if end > data.len() {
+        return false;
+    }
+    for index in 0..num_tables as usize {
+        let pos = base + 12 + index * 16;
+        if &data[pos..pos + 4] == b"CFF " {
+            return true;
+        }
+    }
+    false
+}
 
 /// 定位第 `face_index` 个 face 的表目录在文件里的偏移。
 fn face_offset(data: &[u8], face_index: u32) -> FontResult<usize> {
@@ -330,7 +381,17 @@ fn face_offset(data: &[u8], face_index: u32) -> FontResult<usize> {
             }
             Ok(0)
         }
-        MAGIC_OTTO => Err(FontError::Unsupported(CFF_MESSAGE.to_string())),
+        // 完整的 OTTO（表目录含 `CFF `）交给 `Sfnt::parse` 走 CFF 路径；
+        // 裸魔数或只是把别的表伪装成 OTTO 的残片沿用旧的 Unsupported 分类。
+        MAGIC_OTTO => {
+            if !otto_directory_ok(data, 0) {
+                return Err(FontError::Unsupported(CFF_MESSAGE.to_string()));
+            }
+            if face_index != 0 {
+                return Err(FontError::Invalid(format!("普通 OTTO 文件只有一个 face，不存在第 {face_index} 个")));
+            }
+            Ok(0)
+        }
         MAGIC_WOFF => Err(FontError::Unsupported("WOFF/WOFF2 压缩字体".to_string())),
         MAGIC_TTCF => {
             let version = read_u32(data, 4).ok_or_else(|| truncated("TTC 头"))?;
@@ -351,7 +412,15 @@ fn face_offset(data: &[u8], face_index: u32) -> FontResult<usize> {
             }
             match read_u32(data, base) {
                 Some(VERSION_1_0) | Some(MAGIC_TRUE) => Ok(base),
-                Some(MAGIC_OTTO) => Err(FontError::Unsupported(format!("TTC 第 {face_index} 个 face 是 {CFF_MESSAGE}"))),
+                // OTC 容器里的 OTTO face：表目录相对整个文件，base 即为起点，
+                // 且必须含 `CFF ` 表；否则是被误标的 face，仍按不支持处理。
+                Some(MAGIC_OTTO) => {
+                    if otto_directory_ok(data, base) {
+                        Ok(base)
+                    } else {
+                        Err(FontError::Unsupported(format!("TTC 第 {face_index} 个 face 是 {CFF_MESSAGE}")))
+                    }
+                }
                 _ => Err(FontError::Invalid(format!("TTC 第 {face_index} 个 face 的版本不认识"))),
             }
         }

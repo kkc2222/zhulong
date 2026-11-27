@@ -7,13 +7,13 @@
 //!
 //! - [`FontLoadError::NotFound`]：文件都读不到——路径写错了、权限不对；
 //! - [`FontLoadError::Unsupported`]：文件读到了，但内核不认识这种格式
-//!   （最典型的是 CFF 轮廓的 `OTTO` 字体）；
+//!   （最典型的是 WOFF/WOFF2 压缩字体）；
 //! - [`FontLoadError::Invalid`]：文件是字体，但数据损坏或被截断。
 //!
 //! 「没找到」与「格式不支持」必须能分开：前者是**部署问题**，后者是**内核
-//! 能力边界**——在 Linux 上，前者说明机器上没装中文字体，后者说明装的是
-//! Noto CJK、思源黑体这类 CFF 轮廓字体，而内核当前只支持 TrueType 轮廓。
-//! 混成一句话就把真问题掩盖掉了。
+//! 能力边界**。CFF 轮廓的 `OTTO` 字体（Noto CJK、思源黑体）现在由
+//! [`crate::cff`] 解析，能和 TrueType 一样加载；真正不支持的是 WOFF 等
+//! 压缩格式。混成一句话就把真问题掩盖掉了。
 
 use std::path::{Path, PathBuf};
 
@@ -78,10 +78,12 @@ fn classify_font_error(path: &Path, error: FontError) -> FontLoadError {
     }
 }
 
-/// 加载一个字体文件（TTF / TTC 的任意 face），返回带原因的错误。
+/// 加载一个字体文件（TTF / OTTO / TTC / OTC 的任意 face），返回带原因的错误。
 ///
-/// 错误分三类（见 [`FontLoadError`]），调用方可以据此区分
-/// 「没找到字体」与「找到了但内核不支持这种轮廓」。
+/// 门面按 sfnt 版本自动选轮廓解析器：`0x00010000` / `true` 走 `glyf`，
+/// `OTTO` 走 CFF（含 CID-keyed）；两者的公开 API 完全一致。
+/// 错误分三类（见 [`FontLoadError`]），调用方可以据此区分「没找到字体」与
+/// 「找到了但内核不支持这种格式」。
 pub fn load_font_detailed(path: &Path) -> Result<SharedTextEngine, FontLoadError> {
     let bytes = std::fs::read(path).map_err(|e| FontLoadError::NotFound {
         path: path.to_path_buf(),
@@ -104,7 +106,7 @@ pub fn load_font_bytes(path: &Path, bytes: Vec<u8>) -> Result<SharedTextEngine, 
             }
         }
     }
-    // TTC 里每个 face 都加载失败（例如全是 CFF 轮廓）：给出第一个原因
+    // TTC/OTC 里每个 face 都加载失败：给出第一个原因
     Err(match first_error {
         Some(e) => classify_font_error(path, e),
         None => FontLoadError::Invalid {
