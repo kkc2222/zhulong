@@ -1,7 +1,7 @@
 //! QA 独立验收：字符集解码、MIME 类型与 HTTP 头部。
 //!
 //! 覆盖：UTF-8 容错、UTF-16（BOM / 无 BOM / 代理对 / 落单代理）、
-//! windows-1252 高位映射、GB 系占位语义（这是**架构验收项**）、
+//! windows-1252 高位映射、GB 系解码落地（P05 后由占位转为真解码，架构验收项）、
 //! MIME 解析的各种形态、以及头部的大小写不敏感 / 合并 / 折叠 / obs-fold。
 
 use zl_net::charset::{
@@ -131,11 +131,11 @@ fn windows1252_的_ascii_部分与_ascii_一致() {
 }
 
 // ---------------------------------------------------------------------------
-// D. GB 系占位（架构验收项）
+// D. GB 系真解码（P05 落地；架构验收项）
 // ---------------------------------------------------------------------------
 
 #[test]
-fn gb_系的字符集名字认得出来但暂时不能解码() {
+fn gb_系的字符集名字认得出来而且现在能解码() {
     for name in ["gb18030", "GB18030", "gbk", "GBK", "gb2312", "cp936", "ms936", "x-gbk"] {
         let charset = parse_charset(name);
         assert!(
@@ -156,7 +156,7 @@ fn gb2312_会被映射成_gbk() {
 }
 
 #[test]
-fn decode_checked_对_gb_系返回_unsupported_且中文说明提到字符集() {
+fn decode_checked_对_gb_系直通_未知字符集仍报_unsupported() {
     // P05 后 GB 系 checked 入口成功解码，ASCII 直通。
     for charset in [Charset::Gb18030, Charset::Gbk] {
         assert_eq!(decode_checked(b"abc", &charset).unwrap(), "abc", "{charset:?} 现在应能解码");
@@ -169,15 +169,20 @@ fn decode_checked_对_gb_系返回_unsupported_且中文说明提到字符集() 
 }
 
 #[test]
-fn decode_对_gb_系回退到_utf8_容错而不是_panic() {
+fn decode_对_gb_系真解码_坏字节容错不panic() {
     let text = decode(&[0x61, 0xff, 0x62], &Charset::Gbk);
     assert_eq!(text, "a\u{fffd}b");
     // P05 后走 GB18030 解码器：用真正的 GBK 字节 D6 D0 CE C4 解出「中文」。
     let text = decode(&[0xd6, 0xd0, 0xce, 0xc4], &Charset::Gb18030);
     assert_eq!(text, "中文");
-    // UTF-8 的「中文」字节按 GB18030 解本来就是乱码，只断言不 panic 且结果非空。
+    // UTF-8 的「中文」字节 E4 B8 AD E6 96 87 按 GB18030 解出确定的乱码串：
+    // 三个双字节对 E4 B8→涓(U+6D93)、AD E6→PUA(U+E15F)、96 87→枃(U+6783)；
+    // 该串经独立参考（Python gb18030 codec + 独立解析入库表）双向核对。
+    // P05 前这条之所以等于「中文」，只是因为预留位回退 UTF-8、根本没解码；
+    // 现在精确断言解出的乱码，避免 !is_empty() 这种过弱断言掩盖假绿。
     let text = decode("中文".as_bytes(), &Charset::Gb18030);
-    assert!(!text.is_empty(), "UTF-8 字节按 GB18030 解得乱码，但不应 panic");
+    assert_eq!(text, "\u{6d93}\u{e15f}\u{6783}", "UTF-8 字节按 GB18030 的解应精确可预期");
+    assert_ne!(text, "中文", "P05 后不再有「回退 UTF-8」造成的假「中文」");
 }
 
 #[test]
