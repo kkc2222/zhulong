@@ -1061,12 +1061,36 @@ pub fn cookie_header<'a>(cookies: impl Iterator<Item = &'a Cookie>) -> String;
 
 #### URL 的百分号编码不变式（v1.3 追记 D 追加）
 
-**`zl_net::Url` 的 `path` 与 `query` 恒为 ASCII 的百分号编码形式**——解析时即完成规范化，不留「原始形态」与「线上形态」两份表示。
+**`zl_net::Url` 的 `path`、`query` 与 `fragment` 恒为 ASCII 的百分号编码形式**——解析时即完成规范化，不留「原始形态」与「线上形态」两份表示。
 
 - **谁负责编码**：**URL 层**（`zl-net::url`）。**HTTP 层只负责拒绝**（`http.rs` 的 `find_illegal_target_char`），不再承担规范化职责——它保留下来是**纵深防御**：万一将来有人绕过 URL 层直接构造请求目标，仍然拦得住。
-- **用什么编码**：**已有的** `zl_net::url::percent_encode(text, EncodeSet::Path / Query)`——**零新增依赖、零新增编码器**。它的 `%` 语义正好满足「**已编码的不二次编码**」（`%` 不在编码集里）。
+- **用什么编码**：**已有的** `zl_net::url::percent_encode(text, EncodeSet::Path / Query / Fragment)`——**零新增依赖、零新增编码器**。它的 `%` 语义正好满足「**已编码的不二次编码**」（`%` 不在编码集里）。
 - **为什么必须在解析时规范化（而不是发请求时才编）**：`CacheStore` 用 `url.to_string()` 作缓存键（`zl-netctx/src/store.rs`）。若 `/中文` 与 `/%E4%B8%AD` 规范化后不等价，同一个资源会占**两条缓存条目**。解析时规范化保证「同一资源只有一个键」。
-- **`decoded_path()` 不受影响**：它对已规范化的 `path` 再做一次百分号解码，仍得到原始的中文路径。
+- **`decoded_path()` 不受影响**：它对已规范化的 `path` 再做一次百分号解码，仍得到原始的中文路径（`query` / `fragment` 要原始形态时用已公开的 `zl_net::url::percent_decode`）。
+
+**编码顺序（v1.3 追记 D 补充一，主理人裁定）：先 `normalize_path`，再 `percent_encode`。**
+
+- 顺序按 **WHATWG**：**点段处理在前、百分号编码在后**。两步的分工是——`normalize_path`（去点段、special scheme 的 `\`→`/`）处理**路径结构**，`percent_encode` 处理**字符集**。
+- **为什么不能反**：点段消解要在**未编码**的路径上做。`..` 是路径分段符，若先编码会变成 `%2E%2E`（转义后的两个字面字符），**绕开**点段消解——`/a/../b` 这类相对路径逃逸会重新出现。反过来先消解点段、再编码，则 `..` 永远在编码之前就被吃掉了。
+- **`resolve_relative` 的连带要求**：`merge_paths(&base.path, &parts.path)` 拼接后要**再走一次「normalize_path → percent_encode」**两步；此时 **`base.path` 已是编码后的形态**。两点要注意：① `/` 在保留字符集里（**不会被编码**），所以 `merge_paths` 找「最后一个 `/`」在编码后的 `base.path` 上**仍然成立**；② 拼出来的是「编码过的基准路径 + 未编码的相对路径」，**两段形态不一致**，所以两步都要**重跑**——只重跑其中一步都会漏（只跑 `normalize_path` 会留下非 ASCII；只跑 `percent_encode` 会留下点段）。
+
+**fragment 一并规范化（v1.3 追记 D 补充二，主理人裁定）**：fragment 按 **`EncodeSet::Fragment`** 一并规范化。这**不是扩大范围**，是把「URL 层负责编码」的口径**补完整**：`Url` 的 `Display` 是**对外的序列化口**，若 fragment 不编码，`Display` 就可能输出带**裸空格**的非法 URL（`http://a/p#片段 带空格`）。path 与 query 有「请求目标必须是 ASCII」这条硬约束逼着它们必须编码，fragment 没有对应的下游约束——**只有 `Display` 这一个出口**，因此必须在 URL 层就规范化。
+
+**字段语义变更（v1.3 追记 D 补充二，主理人裁定，必须同步到源码）**：`Url` 结构体的 `pub path` / `pub query` / `pub fragment` 三个字段的**文档注释**要改写：
+
+| 字段 | 原文案 | **新文案** |
+| --- | --- | --- |
+| `pub path: String` | 「路径（保持百分号编码的原样）。」 | 「路径（**已百分号编码**）。`%XX` 不二次编码；需要原始形态用 `decoded_path()`。」 |
+| `pub query: Option<String>` | 「查询串（不含 `?`，保持百分号编码的原样）。」 | 「查询串（不含 `?`，**已百分号编码**）。」 |
+| `pub fragment: Option<String>` | 「片段（不含 `#`，保持百分号编码的原样）。」 | 「片段（不含 `#`，**已百分号编码**）。」 |
+
+这是**对外可见的语义变更**：这三个字段不再承诺「输入的原样」，而是承诺「规范化后的编码形态」。凡是按旧文案理解、以为可以直接拿到原始路径/查询的调用点，都要改用 `decoded_path()` / `percent_decode()`。**这三个字段的文案若不同步，规格与实现就会各说各话**——这是本条裁定要求同步到源码的原因。
+
+**缓存键等值性（v1.3 追记 D 补充三，主理人裁定，硬断言）**：
+
+> `parse("http://a/中文")` 与 `parse("http://a/%E4%B8%AD")` 必须得到**相等的 `Url`**——两者的 `to_string()` 结果**完全相同**。
+
+这条是「缓存键不分裂」的**直接证明**，比「编码正确」更具体、更好验：它不关心编码成什么样，只关心**同一个资源必须收敛到同一个键**（`CacheStore` 用 `url.to_string()` 作键）。它同时也是「`%` 不二次编码」这条语义的回归防线——若 `percent_encode` 误把 `%` 编成 `%25`，`http://a/%E4%B8%AD` 会变成 `http://a/%25E4%25B8%25AD`，这条断言立刻失败。
 
 #### 百分号编码的两个契约（**不要把它们「统一」**）
 
@@ -1849,9 +1873,9 @@ sequenceDiagram
 | 编号 | 任务 | 涉及文件 | 要做的事 | 验收 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
 | C01 | inflate 解码 | `zl-inflate/src/lib.rs`、`src/huffman.rs`、`src/gzip.rs`、`tests/vectors.rs` | 存储/固定/动态块、`max_out` 解压炸弹上限、gzip 头与尾部校验（Adler-32 实现拷贝自 `zl-paint::adler32` 并注明） | RFC 1951 向量往返；`max_out` 超限返回 `Err` | — |
-| C02 | URL 解析 | `zl-net/src/url.rs` | WHATWG 子集：scheme/authority/path/query/fragment，相对解析，百分号编码/解码；非 ASCII 主机名 v1 拒绝。**解析时规范化 path/query 的百分号编码**（v1.3 追记 D）：`Url::path` / `Url::query` 恒为 ASCII 的百分号编码形式，用**已有的** `percent_encode(text, EncodeSet::Path / Query)`；已编码的 `%XX` **不二次编码** | 单测 30 条（相对/绝对/`..`/默认端口）；**中文路径与中文查询参数的 URL，解析后 `path` 是 `%E4%B8%AD` 这样的 ASCII**；**`/中文` 与 `/%E4%B8%AD` 解析后得到同一个 `Url`**（缓存键不分裂）；`decoded_path()` 仍给回中文 | — |
+| C02 | URL 解析 | `zl-net/src/url.rs` | WHATWG 子集：scheme/authority/path/query/fragment，相对解析，百分号编码/解码；非 ASCII 主机名 v1 拒绝。**解析时规范化 path / query / fragment 的百分号编码**（v1.3 追记 D + Q3-1/Q3-2）：`Url::path` / `Url::query` / `Url::fragment` 恒为 ASCII 的百分号编码形式，用**已有的** `percent_encode(text, EncodeSet::Path / Query / Fragment)`；已编码的 `%XX` **不二次编码**。**顺序：先 `normalize_path`（去点段、special scheme 的 `\`→`/`），再做 `percent_encode`**（点段在前、编码在后，WHATWG 口径）；**`resolve_relative` 的 `merge_paths(&base.path, &parts.path)` 拼接后再走一次这两步**（`base.path` 已是编码后的形态）。**三个字段的文档注释改成「已百分号编码」**（原为「保持百分号编码的原样」，属对外可见的字段语义变更） | 单测 30 条（相对/绝对/`..`/默认端口）；**中文路径与中文查询参数的 URL，解析后 `path` 是 `%E4%B8%AD` 这样的 ASCII**；**`/中文` 与 `/%E4%B8%AD` 解析后得到同一个 `Url`**（缓存键不分裂）；**硬断言：`parse("http://a/中文")` 与 `parse("http://a/%E4%B8%AD")` 的 `to_string()` 结果完全相同**（Q3-3，缓存键等值性）；**fragment 同样规范化**（含非 ASCII 与空格的 fragment 在 `Display` 里不得出现裸空格）；**相对解析的顺序**：先消解点段再编码，`/a/../b` 解析后不得残留 `%2E%2E`；`decoded_path()` 仍给回中文 | — |
 | C03 | MIME 与字符集 | `zl-net/src/mime.rs`、`src/charset.rs`、`src/headers.rs` | `Content-Type` 解析；UTF-8（容错）/UTF-16 BOM/windows-1252 解码；头部折叠与大小写 | 单测 | — |
-| C04 | HTTP/1.1 客户端 | `zl-net/src/http.rs`、`tests/http_server.rs` | `std::net::TcpStream`：请求行/头、`Content-Length` 与 `chunked`、状态码、`Content-Encoding: gzip/deflate`、每请求新建连接；DNS 经 `ToSocketAddrs`；测试用 `TcpListener` 起本地服务器。**`NetError` 变体**：`InvalidUrl` / **`InvalidRequest`** / `Dns` / `Connect` / `Timeout` / `Protocol` / `Io` / `Unsupported` / **`Gone`**（上下文已销毁后的迟到请求，配 `is_gone()`）/ **`BodyTooLarge`**。**请求头优先级**：`User-Agent` **请求头优先、客户端默认值兜底**；`host`/`content-length`/`connection` 由客户端独占写 | 对本地服务器 GET/POST/chunked/gzip 通过；超时与拒绝连接返回 `NetError`；**请求自带 `User-Agent` 时发出的就是它**（不被客户端默认值覆盖）；**中文路径的 URL 应当发得出去**，请求行是百分号编码后的 ASCII（`http://example.com/中文` → 请求行 `GET /%E4%B8%AD HTTP/1.1`）；**请求方法 / 请求目标 / 请求头名 / 请求头值不合法时报 `InvalidRequest` 而不是 `InvalidUrl`**（见 §9.2 的三类错误） | C01 C02 C03 |
+| C04 | HTTP/1.1 客户端 | `zl-net/src/http.rs`、`tests/http_server.rs` | `std::net::TcpStream`：请求行/头、`Content-Length` 与 `chunked`、状态码、`Content-Encoding: gzip/deflate`、每请求新建连接；DNS 经 `ToSocketAddrs`；测试用 `TcpListener` 起本地服务器。**`NetError` 变体**：`InvalidUrl` / **`InvalidRequest`** / `Dns` / `Connect` / `Timeout` / `Protocol` / `Io` / `Unsupported` / **`Gone`**（上下文已销毁后的迟到请求，配 `is_gone()`）/ **`BodyTooLarge`**。**请求头优先级**：`User-Agent` **请求头优先、客户端默认值兜底**；`host`/`content-length`/`connection` 由客户端独占写 | 对本地服务器 GET/POST/chunked/gzip 通过；超时与拒绝连接返回 `NetError`；**请求自带 `User-Agent` 时发出的就是它**（不被客户端默认值覆盖）；**中文路径的 URL 应当发得出去**，请求行是百分号编码后的 ASCII（`http://example.com/中文` → 请求行 `GET /%E4%B8%AD HTTP/1.1`）；**请求方法 / 请求目标 / 请求头名 / 请求头值不合法时报 `InvalidRequest` 而不是 `InvalidUrl`**（见 §9.2 的三类错误）；**请求目标里出现非 ASCII / 空格时仍报 `InvalidRequest`**（纵深防御：URL 层已保证发出的请求目标是 ASCII 的百分号编码形式，这里守的是最后一道——万一有人绕过 URL 层直接构造请求目标，仍然拦得住） | C01 C02 C03 |
 | C05 | Cookie 解析与生成 | `zl-net/src/cookie.rs` | `Set-Cookie` 全部属性、`Cookie:` 头生成、domain/path/secure 匹配规则（纯函数） | 单测覆盖过期/HttpOnly/SameSite/非法丢弃 | C02 |
 | C06 | 主体身份 | `zl-principal/src/lib.rs` | `PrincipalId(u32)`、`PrincipalKind`、`Principal`、单调分配器 | 单测：id 不重复 | — |
 | C07 | Cookie 与缓存存储 | `zl-netctx/src/store.rs` | `CookieStore`（**键 = (domain, path, name, partition)**，`secure` 不参与键；`insert` 是**替换**而非追加，见 §2.7）、`CacheStore`（字节上限、`no-store/no-cache` 不缓存）、`HstsStore` | 单测：两份 store 互不可见；过期清理；**同名同域同路径后设置的覆盖先设置的**（先 `sid=1` 再 `sid=2; Secure` → 罐里只剩一条，`matching()` 只返回一条，`Cookie:` 头不出现 `sid=1; sid=2`）；partition 不同则互不覆盖 | C05 |
@@ -1968,20 +1992,31 @@ sequenceDiagram
 
 > **P08 提前到批次 C 的理由（v1.3 追记 B，2026-11-27，主理人定）**：批次 C 要动 `crates/zl-platform/src/{font,schannel}.rs`——**正是护栏要豁免的两个文件**。若 P08 留在 M3 收尾，工程师要先在批次 C 里「违规」地新增文件、到收尾时再回头扩豁免名单，等于**返工两次**；而且收尾阶段才第一次跑护栏，风险暴露得太晚。因此 P08 提前到批次 C：**批次 C 内先把护栏扩完，再做豁免**，一次到位。
 
-> **批次纪律（v1.3 追记 A 追加，2026-11-27，主理人定）**：
+> **批次纪律（v1.3 追记 A 追加，2026-11-27，主理人定；追记 D 补充第 5–7 条与事故案例）**：
 >
 > 1. **按批交付，不得跨批顺手做**。批次 B 只做 C08–C10 + P01 + P04；批次 C 只做 P02/P03/P05/P06/P07/**P08**；**P09、P10 属 M3 收尾**。**在批次 B 里提前做批次 C 的事**（例如把 `FontLoadError` 提前迁出 `zhulong`）会让批次 C 的验收清单对不上账，因此**不做**。
 > 2. **范围与接口归属的变更，先由主理人定**。本表的「涉及文件 / 要做的事 / 验收 / 依赖」四列是批次验收的唯一依据；任何会改变**任务范围**或**跨 crate 接口归属**的修订（例如把某个类型挪到另一个 crate、增删一条依赖），先经主理人裁定，再回写本表。
 > 3. **依赖改动要错开**。根 `Cargo.toml` 的 `[workspace.dependencies]` 与各 crate 的 `Cargo.toml` 是共享改动点；同一时段只由一个人改，改的人用 `git add <具体路径>` 精确暂存，避免把别人的在途改动带进提交。
 > 4. **对外承诺统一出口**。像「Linux TLS 后置」「OpenSSL 动态链接暂不做」这类结论，写进本文档即等于对用户做出承诺，一律由主理人出口；工程师与架构师在任务书与裁定记录中保持口径一致即可。
+> 5. **工具禁令：不得执行会丢弃工作区未提交改动的命令**（v1.3 追记 D 补充，2026-11-27，主理人定）。**禁止** `git checkout -- .`、`git restore .`、`git checkout -q <commit> -- .`、`git reset --hard` 这类**会丢弃工作区未提交改动**的命令。需要查看某个历史版本的内容时，用 `git show <commit>:<path>` 或 `git diff <commit> -- <path>`，**不要用 checkout 覆盖工作区**。确需回退时，先确认工作区干净，或先 `git stash`。
+> 6. **提交节奏：每完成一个可独立验收的模块，立即提交**（v1.3 追记 D 补充，2026-11-27，主理人定）。**每完成一个可独立验收的模块，立即用精确路径暂存并提交**，不要把多个模块的改动攒在一次提交里。理由：**改动在途时间越短，单次误操作的影响面越小**。暂存一律 `git add <具体路径>`，**禁止 `git add -A` / `git add .`**——第 3 条只说了「用精确路径」，没说清**为什么**，这里补上：`git add -A` 会把工作区里**别人尚未提交的在途改动**一并带进自己的提交，等于把别人的半成品和你的成果混成一个不可回退的提交。
+> 7. **成员分工的操作边界**（v1.3 追记 D 补充，2026-11-27，主理人定）。**文档提交与代码提交必须分离到不同的时间片**。① 同一时间片内，只允许**一个成员**在工作区产生改动；② 其他成员此时若要提交，只能 `git add <自己改动的具体路径>`，**绝不允许覆盖式操作**（checkout / restore / reset）；③ 成员要查看他人未提交的改动时，**用只读方式**（`git diff`、`git show`），**不要切换工作区状态**。
 >
 > 技术细节的澄清（某个 API 怎么用、某个报错怎么解读、文档某句话指什么）可以在工程师、架构师之间直接进行，**不必绕行**——只是**不要在澄清之外顺带改变任务范围**。
 
+> **事故案例（2026-11-27，执行提交 `50d9eeb` 时发生）**：
+>
+> 架构师在核对历史版本内容时，执行了 `git checkout -q 7f2cca5 -- .`。这条命令的**工作方式**就是「用该提交覆盖工作区的所有路径」——它不是 bug，**任何成员都可能误用**。结果是：工程师工作区里 **4 个源文件的在途改动**与 **2 个 QA 的测试文件**被一并冲掉。Git 层面**无法恢复**（这些改动从未进过对象库：无悬空 blob、无 stash、无编辑器备份）。已提交的成果未受影响；**2 个 QA 测试文件由 QA 补交，4 个源文件由工程师重做**。
+>
+> 根因有两层：**工具层**——`git checkout -q <commit> -- .` 会覆盖工作区所有路径，这是它的工作方式，不是缺陷；**流程层**（**更根本**）——改动在途存留过久、没及时提交，才让一次误操作造成实质损失。
+>
+> **因此写下第 5、6、7 条**。写案例比写抽象条款更能防住下一个人。
+
 | 编号 | 任务 | 涉及文件 | 要做的事 | 验收 | 依赖 | 批次 |
 | --- | --- | --- | --- | --- | --- | --- |
-| P01 | **平台层 trait 抽象与三层分层** | `zl-platform/src/lib.rs`、`src/traits.rs`、`src/win32.rs`、`src/stub.rs` | ① 新增 `PlatformError`、`WindowBackend`、`EventSink`、`EventSource`（§5.6.2 签名）；② `Window` 改为门面 + `Box<dyn WindowBackend>`，**七个公开方法与 `Window::open` 的返回类型 `Result<Window, String>` 一个不变**；③ `win32.rs` 改为 `WindowBackend` 的实现，`stub.rs` 改为「无窗口降级后端」；④ 后端选择集中在**一个** `#[cfg]` 函数里；⑤ 修订 `zl-platform/src/lib.rs` 的 crate 级文档措辞（「唯一含有 unsafe 的 crate」仍然成立，但「unsafe 全部封闭在私有的 win32 模块里」要改成「封闭在平台实现层文件内，白名单见 §9.6」）；⑥ `zhulong` 与 `zl-platform` 的现有调用点**零改动** | 现有 339 个测试全绿；`zhulong/tests/browser_shell.rs` 不改一行通过；新增单测：`Window::open` 在 stub 后端返回**含原因**的中文错误；`EventSource::poll_event` 与 `Window::poll_event` 行为一致 | — | **B** |
+| P01 | **平台层 trait 抽象与三层分层** | `zl-platform/src/lib.rs`、`src/traits.rs`、`src/win32.rs`、`src/stub.rs` | ① 新增 `PlatformError`、`WindowBackend`、`EventSink`、`EventSource`（§5.6.2 签名）；② `Window` 改为门面 + `Box<dyn WindowBackend>`，**七个公开方法与 `Window::open` 的返回类型 `Result<Window, String>` 一个不变**；③ `win32.rs` 改为 `WindowBackend` 的实现，`stub.rs` 改为「无窗口降级后端」；④ 后端选择集中在**一个** `#[cfg]` 函数里；⑤ 修订 `zl-platform/src/lib.rs` 的 crate 级文档措辞（「唯一含有 unsafe 的 crate」仍然成立，但「unsafe 全部封闭在私有的 win32 模块里」要改成「封闭在平台实现层文件内，白名单见 §9.6」）；⑥ `zhulong` 与 `zl-platform` 的现有调用点**零改动** | 现有测试全绿（**基线以批次 B 交付时为准：339 测试 / 0 失败 / 1 忽略**）；`zhulong/tests/browser_shell.rs` 不改一行通过；新增单测：`Window::open` 在 stub 后端返回**含原因**的中文错误；`EventSource::poll_event` 与 `Window::poll_event` 行为一致 | — | **B** |
 | P02 | **字体发现跨平台化** | `zl-text/src/font.rs`（新模块）、`zl-platform/src/font.rs`（新模块）、`zl-platform/Cargo.toml`、`zhulong/src/lib.rs`、`zhulong/tests/`（字体相关测试） | ① **`FontLoadError` 与 `load_font_detailed` 从 `zhulong` 移进 `zl-text/src/font.rs`**（新模块）：`Unsupported`/`Invalid` 两类是字体格式层面的事，与 `zl_text::FontError` 同源；`zl-platform` 只能向下依赖 `zl-text`，放在 `zhulong`（上层）或 `zl-platform`（平台层）都讲不通。`zhulong` 用 `pub use zl_text::{FontLoadError, load_font_detailed};` 再导出 → **旧调用点零改动**（`load_font(path) -> Result<SharedTextEngine, String>` 签名不变）。② `zl-platform` 新增**显式**依赖 `zl-text`（现在只经 `zl-paint` 间接依赖）；`zl-text` 不新增依赖。③ `FontLocator` trait + `SystemFontLocator`（签名见 §5.6.2，`locate`/`locate_by_family` 返回 `Result<_, FontLoadError>` 而不是 `Option`）。④ 按平台的目录表：Windows `%WINDIR%\Fonts`、`%LOCALAPPDATA%\Microsoft\Windows\Fonts`；Linux `/usr/share/fonts`（含 `truetype/`、`opentype/` 子目录）、`/usr/local/share/fonts`、`~/.local/share/fonts`、`~/.fonts`、`$XDG_DATA_HOME/fonts`。⑤ 候选表按平台分（**Windows 名单原样保留**；Linux 名单见 §5.6.2，批次 A 已逐条对齐）。⑥ 回退策略：文件名候选失败后，按**家族名**扫描目录（读 `name` 表）匹配「思源黑体/Source Han Sans/Noto Sans CJK/文泉驿/黑体」等。⑦ `zhulong::system_font_dirs()` 与 `FONT_CANDIDATES` **迁到 `zl-platform::font`**，本 crate 用 `pub use` 再导出（调用点与签名不变）。⑧ **迁移后 `zhulong/src/lib.rs` 不再出现 `#[cfg(target_os = …)]`**（§3.4.6 第 2 条要求平台分支只在平台层） | 单测：Windows 目录表含 `%WINDIR%\Fonts`；Linux 目录表含 `/usr/share/fonts` 与 `~/.fonts`；`~` 展开正确；候选表在两个平台各含已知字体名；`zhulong::system_font_dirs()` / `FONT_CANDIDATES` / `FontLoadError` / `load_font_detailed` 仍可从 `zhulong` 命名空间访问（编译期断言）；`locate` 失败时能区分「没找到」与「格式不支持」两种 `FontLoadError`；**`zhulong/src/lib.rs` 全文无 `cfg(target_os`**（用护栏规则 2 反查）；`Cargo.lock` 无第三方包 | P01 | **C** |
-| P03 | **CFF/OTTO 轮廓支持**（Linux 中文字体可用性的前提） | `zl-text/src/cff.rs`（新模块）、`zl-text/src/font.rs`、`zl-text/src/lib.rs`、`zl-text/tests/`、`crates/zhulong/src/lib.rs` | `zl-text` 现只支持 glyf 轮廓（`TrueTypeFont`）。Linux 上最常见的中文字体 **Noto Sans CJK / 思源黑体的 OTC/OTF 发行版是 CFF 轮廓**，当前加载会失败 → 中文全是方框。新增 `cff.rs`：CFF INDEX / charstrings / subrs 解析、二次贝塞尔展平（与 `glyf.rs` 的展平口径一致）；`Font` 门面按 sfnt 版本（`0x00010000`/`true` → glyf，`OTTO` → CFF）自动选解析器；**保留 `TrueTypeFont` 的公开 API 不变**（`from_bytes/from_shared/from_face/from_file/face_count`）。**夹具走 §9.9 的「零依赖程序化生成器」约定**：程序化产出一个最小 CFF 字体（`tests/support/cff_font.rs` → `tests/fixtures/cff_mini.otf`），**不得引入任何第三方字体文件**（许可风险，见 R25） | 单测：程序化生成的最小 CFF 夹具可加载并渲染出字形；`tests/fixture.rs` 断言**入库夹具与生成器输出逐字节一致**；`OTTO` 文件返回**可读错误**而非 panic；CFF 与 glyf 两条路径渲染同一字形的覆盖率差异在容差内；现有 339 个测试全绿 | P01 P02 | **C** |
+| P03 | **CFF/OTTO 轮廓支持**（Linux 中文字体可用性的前提） | `zl-text/src/cff.rs`（新模块）、`zl-text/src/font.rs`、`zl-text/src/lib.rs`、`zl-text/tests/`、`crates/zhulong/src/lib.rs` | `zl-text` 现只支持 glyf 轮廓（`TrueTypeFont`）。Linux 上最常见的中文字体 **Noto Sans CJK / 思源黑体的 OTC/OTF 发行版是 CFF 轮廓**，当前加载会失败 → 中文全是方框。新增 `cff.rs`：CFF INDEX / charstrings / subrs 解析、二次贝塞尔展平（与 `glyf.rs` 的展平口径一致）；`Font` 门面按 sfnt 版本（`0x00010000`/`true` → glyf，`OTTO` → CFF）自动选解析器；**保留 `TrueTypeFont` 的公开 API 不变**（`from_bytes/from_shared/from_face/from_file/face_count`）。**夹具走 §9.9 的「零依赖程序化生成器」约定**：程序化产出一个最小 CFF 字体（`tests/support/cff_font.rs` → `tests/fixtures/cff_mini.otf`），**不得引入任何第三方字体文件**（许可风险，见 R25） | 单测：程序化生成的最小 CFF 夹具可加载并渲染出字形；`tests/fixture.rs` 断言**入库夹具与生成器输出逐字节一致**；`OTTO` 文件返回**可读错误**而非 panic；CFF 与 glyf 两条路径渲染同一字形的覆盖率差异在容差内；现有测试全绿（**基线以批次 C 开工时的实际数字为准：825 测试 / 0 失败 / 2 忽略，截至 `7f2cca5`**） | P01 P02 | **C** |
 | P04 | **路径、URL 与数据目录跨平台** | `zl-platform/src/path.rs`、`zl-net/src/url.rs`（**只读参照，不改结构**）、`zhulong/src/lib.rs`、`zhulong/src/main.rs` | ① **`zl-net::Url` 保持批次 A 的三段结构**（`scheme` / `host` / `path` 三段分开保存，**不拼路径字符串**）；`zl-platform::path` 负责 `Url` ↔ `Path` 的**双向**转换，不在 `zl-net` 里做盘符判断；② 三种形态往返一致：`file:///C:/path/to.html` → `scheme="file"`, `host=""`, `path="/C:/path/to.html"`；`file:///home/x.html` → `path="/home/x.html"`；`file://server/share/a.html` → `host="server"`, `path="/share/a.html"`（UNC 主机落在 host 段）；③ 相对路径 `..`/`.` 归一与百分号解码；④ `zhulong::resolve_link` 改走跨平台解析（现实现只做 `parent().join(href)`，在 Linux 上对 `file://` 链接会拼出错误路径）；⑤ 数据目录：`%LOCALAPPDATA%\zhulong\`（Windows）/ `$XDG_DATA_HOME/zhulong`（Linux，缺省 `~/.local/share/zhulong`），`ZHULONG_DATA_DIR` 覆盖（§9.8）；⑥ 核对 HTML 文本节点里的 `\r\n` 是否产生双空格 | 单测：`file://` 三种形态往返一致；`..` 归一；`%20`/`%E4%B8%AD` 解码；**百分号编解码双向都做**（`percent_encode_path` + 解码，往返回到同一串；空格 → `%20`、中文 → UTF-8 百分号、`%` → `%25`——`%` 必须编码，否则「文件名里本来就有 `%`」与转义混淆、往返就不是同一个路径）；数据目录在两个平台的取值（含 `XDG_DATA_HOME` 未设置时的缺省）；`resolve_link` 对 `file://` 与相对链接给出预期路径；现有 `zhulong` 测试全绿；**`zl-net/src/url.rs` 的结构不被改动**（只被 `zl-platform::path` 引用） | P01 | **B** |
 | P05 | **GB18030 / GBK 字符集** | `zl-net/src/charset.rs`、`zl-net/tests/`（字符集测试）、`zl-net/src/`（GB 解码表数据文件）、`zl-platform/src/font.rs`（家族名匹配用） | **批次 A 已把 `Charset::Gb18030` 与 `Charset::Gbk` 预留进枚举**（`is_supported()` 为 `false`、`is_reserved()` 为 `true`、`parse_charset` 已把 `gb2312`/`cp936`/`ms936`/`x-gbk` 映射到 `Gbk`），**P05 只需实现解码表并把 `is_supported()` 翻成 `true`**：GBK 双字节 + GB18030 四字节扩展。**表的数据来源与许可口径必须写进模块文档**：GBK/GB18030 的映射表是**国家标准 GB 18030-2000 的字符映射**，本项目的做法是**用仓库内的程序化生成器**产出该表（沿用 §9.9 的「零依赖程序化生成器」约定，**不引入第三方 crate、不拷贝第三方数据文件**），生成脚本与表的**许可口径**（标准本身不限制实施，但生成脚本与产出的表文件随仓库以 MIT/Apache-2.0 许可发布）在 `zl-net/src/charset.rs` 的模块文档里写清楚；备选方案见 N18（`encoding_rs`，需用户批准） | 单测：**表可校验**——至少一条测试用**已知字节序列**断言解码结果（GBK 的「中文」= `D6 D0 CE C4` → 「中文」；GB18030 四字节序列 → 对应汉字）；`Content-Type: text/html; charset=gb2312` 的响应按 GB18030 解码且不乱码；非法字节按容错策略处理（替换字符，不 panic）；`Charset::Gb18030.is_supported()` 为 `true`；模块文档写明数据来源与许可口径 | P01 | **C** |
 | P06 | **TLS Provider 抽象 + Windows SChannel 后端** | `zl-net/src/tls.rs`、`zl-net/src/tls/schannel.rs`、`zl-net/src/http.rs`、`zl-net/Cargo.toml`、`zl-platform/src/schannel.rs`、`zl-platform/src/lib.rs`、`crates/zl-platform/tests/cross_platform.rs`（豁免名单） | ① `zl-net/src/tls.rs` 定义 `TlsProvider` / `TlsStream` / `TlsError` / `TlsErrorKind`（§5.6.2）——**纯逻辑，零 `unsafe`、零 `extern`、零平台分支**。② **SChannel FFI 放在 `crates/zl-platform/src/schannel.rs`，不进 `win32.rs`**（§9.6 白名单表：`win32.rs` = 窗口 + 配额，`schannel.rs` = TLS，职责分开）：`AcquireCredentialsHandle` / `InitializeSecurityContext` / `EncryptMessage` / `DecryptMessage` / `QueryContextAttributes`；`#![allow(unsafe_code)]`，**每个 `unsafe` 块前必须有 `// SAFETY:` 注释**（§9.5 约定）。③ `zl-net/src/tls/schannel.rs` 写适配器：**零 `unsafe`、零 `extern`**，只做类型转换与错误映射。④ `HttpClient` 增 `set_tls_provider(Box<dyn TlsProvider>)`，`HttpClient::new()` 行为不变。⑤ **Linux 后端本轮明确报错**：`TlsErrorKind::Unsupported` + 简体中文说明「当前平台暂不支持 TLS」；`https://` 在无 provider 时返回同样的 `Unsupported`（而不是 panic）。⑥ **把 `crates/zl-platform/src/schannel.rs` 加进 `cross_platform.rs` 的 `EXEMPT` 名单**（§9.6 白名单表；P08 的护栏会卡这条）。⑦ `zl-net` 新增对 `zl-platform` 的依赖（**向下依赖，方向正确**），在根 `Cargo.toml` 的 `[workspace.dependencies]` 里登记 `zl-platform.workspace = true`（§7.10 批次纪律第 3 条：依赖改动与工程师错开） | 单测：Linux/无 provider 路径返回 `Unsupported` 且消息含「暂不支持 TLS」；`HttpClient` 未装 provider 时 `https://` 请求返回该错误；`zl-net/src/tls/schannel.rs` 全文无 `unsafe`/无 `extern`（用护栏规则 5 反查）；Windows 上用本机自签证书起一个 TLS 测试服务器完成一次握手（**该测试标 `#[ignore]`**，需要证书）；`cross_platform.rs` 对 `schannel.rs` 不误报；现有测试全绿 | P01 C10 | **C** |
@@ -2046,8 +2081,8 @@ QA 对 M3 批次 A 做**独立验收**，用故意违规的样例实测了护栏
 
 | # | 事项 | 影响面 | 建议批次 |
 | --- | --- | --- | --- |
-| 1 | `Clock` 合并为一个（`zl-netctx` 持有，`zl-kernel` 转出，删 `ContextClock`） | `zl-kernel/src/kernel.rs`、`zl-netctx/src/context.rs` | **批次 C 之前**（越早越省事，改动只有两处） |
-| 2 | `Clock` 补 `monotonic_ns()` | 同上 | 批次 C 或 M5 前 |
+| 1 | `Clock` 合并为一个（`zl-netctx` 持有，`zl-kernel` 转出，删 `ContextClock`） | `zl-kernel/src/kernel.rs`、`zl-netctx/src/context.rs` | **已落地**（`5901521`，2026-11-27）：trait 留在 `zl-netctx/src/context.rs`，`zl-kernel` 用 `pub use` 原样转出，`ContextClock` 与重复实现已删。**一处待裁定**：`monotonic_ns()` 返回类型实现取 `u64`、规格写 `u128`（见 §9.3「落地状态」） |
+| 2 | `Clock` 补 `monotonic_ns()` | 同上 | **已落地**（`5901521`，2026-11-27，与 1 同批）。`SystemClock` 用 `OnceLock<Instant>` 存进程起点基线，`FixedClock` 的单调时刻跟着 `now_ms` 一起推进 |
 | 3 | 配置 `clippy::disallowed_methods` 并让 `EventQueue::wait_event` 改用 `Clock` | 根 `Cargo.toml`、`zl-platform/src/traits.rs`、`zl-netctx/src/context.rs`、`zl-kernel/src/kernel.rs` | M5 前（不阻塞 M3） |
 
 #### QA 复核对账与 v1.3 追记 D（2026-11-27，架构师）
@@ -2058,8 +2093,20 @@ QA 对 M3 批次 A/B 做独立验收：D-01～D-06 六条缺陷全部关闭（**
 | --- | --- | --- | --- | --- |
 | **Q1** | `NetError` 变体清单**漂移**：文档只列了 8 个变体，漏了代码里早已存在的 `BodyTooLarge`（`crates/zl-net/src/http.rs`「响应体超过上限」） | 属实 | **补进清单**。这是文档漏改，不是代码问题 | §5.2 的 `NetError` 定义块、§7.3 C04 行 |
 | **Q2** | D-02 的修复把「请求方法 / 请求目标 / 请求头名 / 请求头值不合法」报成了 `NetError::InvalidUrl`，`Display` 渲染成「**URL 非法**：请求头名不合法：X」——URL 本身是好的 | 属实（`http.rs` 里 4 处 `InvalidUrl` 调用点：方法、请求目标、请求头名、请求头值）。**更糟的是它会误导上层分流**：按「用户给的地址错了 → 提示换地址」处置，而正确处置是「调用方代码写错了 → 不重试」 | **采纳 QA 的建议，新增 `NetError::InvalidRequest(String)`**（Display：「请求非法：{message}」），把那 4 处从 `InvalidUrl` 里分出来。理由见 §9.2——**调用方错误要单独成类**。退一步的方案（复用 `Protocol`）**不采纳**：`Protocol` 的语义是「响应不符合 HTTP/1.1」，用在请求侧仍然不准 | §9.2 错误分类、§5.2 的 `NetError` 定义块、§7.3 C04 行 |
-| **Q3** | **中文路径 / 中文查询参数的 URL 现在发不出去**：`http://example.com/中文` → 「请求目标里不能出现非 ASCII 字符 U+4E2D」；`http://example.com/a b` → 「请求目标里不能出现空格」。方向是**安全的**（裸空格会把请求行劈成两半，是请求走私面），但和 URL 层「不做百分号编码」撞在一起就成了硬伤 | 属实。根因：`zl-net/src/url.rs` 的 `Url::path_and_query()` 直接返回原始 `path` / `query`；而 `zl_net::url::percent_encode(text, EncodeSet)` **早就存在**（公开 API）。`http.rs` 自己的注释也写明了「路径与查询里的非 ASCII 字符应当先做百分号编码，v1 的 URL 层不做这一步，所以在这里拒绝」 | **URL 层负责编码，HTTP 层只负责拒绝**——职责边界写进规格。落点：`Url::parse` 解析 `path` / `query` 时用**已有的** `percent_encode(text, EncodeSet::Path / Query)` 规范化（WHATWG 口径：URL 的 path/query 恒为 ASCII 的百分号编码形式），**零新增依赖、零新增编码器**；`percent_encode` 的 `%` 保留语义正好满足「已编码的不二次编码」。`http.rs` 的 `find_illegal_target_char` **保留**为纵深防御，但不再承担规范化职责。**为什么必须在解析时规范化而不是发请求时才编**：`CacheStore` 用 `url.to_string()` 作缓存键，`/中文` 与 `/%E4%B8%AD` 若不等价，同一个资源会占两条缓存条目 | §5.2 新增「URL 的百分号编码不变式」与「百分号编码的两个契约」、§7.3 C02 与 C04 行的验收 |
+| **Q3** | **中文路径 / 中文查询参数的 URL 现在发不出去**：`http://example.com/中文` → 「请求目标里不能出现非 ASCII 字符 U+4E2D」；`http://example.com/a b` → 「请求目标里不能出现空格」。方向是**安全的**（裸空格会把请求行劈成两半，是请求走私面），但和 URL 层「不做百分号编码」撞在一起就成了硬伤 | 属实。根因：`zl-net/src/url.rs` 的 `Url::path_and_query()` 直接返回原始 `path` / `query`；而 `zl_net::url::percent_encode(text, EncodeSet)` **早就存在**（公开 API）。`http.rs` 自己的注释也写明了「路径与查询里的非 ASCII 字符应当先做百分号编码，v1 的 URL 层不做这一步，所以在这里拒绝」 | **URL 层负责编码，HTTP 层只负责拒绝**——职责边界写进规格。落点：`Url::parse` 解析 `path` / `query` 时用**已有的** `percent_encode(text, EncodeSet::Path / Query)` 规范化（WHATWG 口径：URL 的 path/query 恒为 ASCII 的百分号编码形式），**零新增依赖、零新增编码器**；`percent_encode` 的 `%` 保留语义正好满足「已编码的不二次编码」。`http.rs` 的 `find_illegal_target_char` **保留**为纵深防御，但不再承担规范化职责。**为什么必须在解析时规范化而不是发请求时才编**：`CacheStore` 用 `url.to_string()` 作缓存键，`/中文` 与 `/%E4%B8%AD` 若不等价，同一个资源会占两条缓存条目。**主理人追加三条补充（编码顺序、fragment 一并规范化、缓存键等值性硬断言），见本节下方的「Q3 的三条补充」** | §5.2 新增「URL 的百分号编码不变式」与「百分号编码的两个契约」、§7.3 C02 与 C04 行的验收 |
 | **Q4** | `docs/00-overview.md` 末尾的提交链停在 M2 | 属实 | **更新** | `00-overview.md` 末尾 |
+
+**Q3 的三条补充（v1.3 追记 D 追加，2026-11-27，主理人裁定）**
+
+Q3 的裁定本身（**URL 层负责编码、HTTP 层只负责拒绝**）不变。主理人追加三条补充，把口径**补完整**——不是推翻，是补上「顺序」「范围」「怎么验」三处会被反复问到的细节。三条的**完整表述**在 §5.2「URL 的百分号编码不变式」，此处只留索引：
+
+| # | 补充 | 要点 | 落在哪 |
+| --- | --- | --- | --- |
+| **Q3-1** | **编码顺序** | **先 `normalize_path`（去点段、special scheme 的 `\`→`/`），再做 `percent_encode`**——顺序按 WHATWG，**点段处理在前、百分号编码在后**。反过来的话 `..` 会先被编成 `%2E%2E`，**绕开**点段消解。**`resolve_relative` 的连带要求**：`merge_paths(&base.path, &parts.path)` 拼接后要**再走一次「normalize_path → percent_encode」**；此时 `base.path` **已是编码后的形态**（`/` 在保留字符集里不会被编码，所以 `merge_paths` 找最后一个 `/` 仍成立） | §5.2「URL 的百分号编码不变式」、§7.3 C02 行 |
+| **Q3-2** | **fragment 一并规范化** | fragment 按 **`EncodeSet::Fragment`** 一并规范化。理由：`Url` 的 `Display` 是**对外的序列化口**，fragment 不编码则 `Display` 可能输出带**裸空格**的非法 URL。这不是扩大范围，是把「URL 层负责编码」的口径补完整。**连带**：`Url` 结构体的 `pub path` / `pub query` / `pub fragment` 三个字段的**文档注释**从「保持百分号编码的原样」改成「**已百分号编码**」——这是**对外可见的字段语义变更**，必须在源码里同步 | §5.2「URL 的百分号编码不变式」（含字段语义变更表）、§7.3 C02 行 |
+| **Q3-3** | **缓存键等值性（硬断言）** | **`parse("http://a/中文")` 与 `parse("http://a/%E4%B8%AD")` 必须得到相等的 `Url`**（`to_string()` 结果相同）。这是缓存键不分裂的**直接证明**，比「编码正确」更具体、更好验；同时是「`%` 不二次编码」的回归防线（若 `%` 被误编成 `%25`，这条断言立刻失败） | §5.2「URL 的百分号编码不变式」、§7.3 C02 行验收 |
+
+**Q3-3 为什么必须写成「等值」而不是「编码正确」**：Q3 的问题最初被描述成「中文 URL 发不出去」——那是一个**现象**；而缓存键分裂是一个**静默的损害**（同一个资源占两条缓存条目，用户看不出任何异常，只是命中率悄悄下降）。验收项若只写「编码正确」，工程师可能实现出「`/中文` 被编成 `%E4%B8%AD`」但 `/中文` 与 `/%E4%B8%AD` **走了两条不同的键路径**；写成等值断言，就把它钉死了。
 
 **追记 D 的一条「不要统一」说明**：仓库里现在有**两个**百分号编码器——`zl_net::url::percent_encode(text, EncodeSet)`（批次 A 就有）与 `zl_platform::path::percent_encode_path(raw_path)`（批次 B 新增）。二者的**保留字符集完全一致**（RFC 3986 `pchar` + `/` + `:` + `@`，其余百分号编码），**唯一差别是 `%` 的处理**，而那正是**契约差异，不是实现差异**：
 
@@ -2075,7 +2122,7 @@ QA 对 M3 批次 A/B 做独立验收：D-01～D-06 六条缺陷全部关闭（**
 | # | 事项 | 影响面 | 建议批次 |
 | --- | --- | --- | --- |
 | 1 | `NetError::InvalidRequest` 变体 + 把 4 处 `InvalidUrl` 改过去 + `Display` 文案 | `crates/zl-net/src/http.rs`（枚举、`Display`、4 处调用点） | **批次 C 之前**。QA 已同步工程师；M3 未发布，此刻改最便宜 |
-| 2 | `Url::parse` 规范化 path/query 的百分号编码（用**已有的** `percent_encode`，不新增编码器） | `crates/zl-net/src/url.rs`、`crates/zl-net/tests/` | **批次 C 之前**。零新增依赖；补中文路径的验收 |
+| 2 | `Url::parse` 规范化 **path / query / fragment** 的百分号编码（用**已有的** `percent_encode`，不新增编码器）；**顺序：先 `normalize_path` 再 `percent_encode`**（Q3-1）；`resolve_relative` 的 `merge_paths` 之后**再走一次这两步**；**`pub path` / `pub query` / `pub fragment` 三个字段的文档注释改成「已百分号编码」**（Q3-2，字段语义变更，源码必须同步）；补**缓存键等值性**硬断言（Q3-3） | `crates/zl-net/src/url.rs`、`crates/zl-net/tests/` | **批次 C 之前**。零新增依赖；补中文路径的验收与等值性断言 |
 | 3 | `docs/00-overview.md` 末尾提交链 | 文档 | 本轮已改 |
 
 ### 7.11 任务依赖图
@@ -2293,18 +2340,20 @@ flowchart LR
   // crates/zl-netctx/src/context.rs —— v1 的落位（见下方「归属说明」）
   pub trait Clock: std::fmt::Debug + Send + Sync {
       fn now_ms(&self) -> u64;          // 墙钟时刻（epoch 毫秒）
-      fn monotonic_ns(&self) -> u128;   // 单调时钟；M5 起必须
+      fn monotonic_ns(&self) -> u64;     // 单调时钟（纳秒）——**规格原写 `u128`，实现取 `u64`，差异待主理人裁定**（见下方「落地状态」）
   }
   ```
 
   - 两个实现：`SystemClock`（真实时钟）、`FixedClock`（测试与回放，可推进）。
   - `NetworkContext` 持有注入的时钟（`now_ms()` / `set_clock()`），`Kernel` 持有 `Arc<dyn Clock>`；**所有时间戳只能从它取**。
-  - **`monotonic_ns()` 不是可选项**：墙钟会被 NTP 校正**跳变**，M5 的时间预算（E13「墙钟时间」）与时间线事件的 `t_mono_ns` 都不能靠墙钟累加。**M3 批次 B 落地时只有 `now_ms()`，`monotonic_ns()` 尚未补齐**（见 §7.10「批次 B 落地对账与 v1.3 追记 C」）。
+  - **`monotonic_ns()` 不是可选项**：墙钟会被 NTP 校正**跳变**，M5 的时间预算（E13「墙钟时间」）与时间线事件的 `t_mono_ns` 都不能靠墙钟累加。**已于 `5901521` 补齐**（见下方「落地状态」与 §7.10「批次 B 落地对账与 v1.3 追记 C」）。
+- **落地状态（v1.3 追记 D 补充，2026-11-27，提交 `5901521`）**：Clock 合并与 `monotonic_ns()` **已落地**——trait 定义留在 `zl-netctx/src/context.rs`；`zl-kernel` 用 `pub use zl_netctx::{Clock, FixedClock, SystemClock};` **原样转出**（`zl_kernel::Clock` 这个路径仍然可用，**既有调用点零改动**）；`zl-kernel/src/kernel.rs` 里重复的 trait、`SystemClock`/`FixedClock` 两份实现，以及 `ContextClock` 适配层**全部删除**；`zl_netctx::Clock` **补上 `Sync`**；`NetworkContext::set_clock` 与 `Kernel::set_clock` 改收 **`Arc<dyn Clock>`**（内核与上下文持有**同一个时钟对象**，不再需要包一层）。**不动任何 `Cargo.toml`，依赖图不变。**
+  - **一处与规格原文的差异（待主理人裁定）**：`monotonic_ns()` 的返回类型——**规格写 `u128`，实现取 `u64`**。`u64` 纳秒 ≈ **584 年**才回绕，而 M5 的时间预算量级远小于此，**实际风险为零**。**但规格与实现必须一致**：接受则把 §9.3 的签名改成 `u64`；坚持 `u128` 则实现侧改一行（加法式，不破坏既有调用点）。**架构师不自行裁定**——这是跨 crate 的公开 trait 方法签名，归主理人。
 - **归属说明（v1.3 追记 C 裁定）**：`Clock` 的 trait 定义**住在 `zl-netctx`**（`zl-netctx/src/context.rs`），`zl-kernel` 用 `pub use` 原样转出——对外只有一个 `zl_kernel::Clock`。
   - **为什么不是 `zl-platform`**：时钟是**业务抽象**，不是平台能力。`zl-platform` 只提供 OS 接缝（窗口、字体、路径、TLS），把 trait 的家放在那里会让网络层反过来依赖窗口层。
   - **为什么不单开一个 crate**：为一个只有两个方法的 trait 单开一个 crate，对当前规模过重。M5 引入 `zl-sched` / `zl-task` 后若出现第三个使用方，再提取成独立的 `zl-time` crate 也不迟——那是一次**向下**迁移，成本低。
   - **硬约束**：`zl-netctx` 与 `zl-kernel` **不得各自定义** `Clock`；发现重复即刻合并（批次 B 曾一度各定义一个并用适配层桥接，是重复，不是设计）。
-  - **合并时的两个细节**：① `zl-netctx::Clock` 现在只约束到 `Send`，要补上 `Sync`——`Kernel` 持有 `Arc<dyn Clock>` 需要它（`zl-kernel::Clock` 本来就是 `Send + Sync`）；② 合并后 `SystemClock` / `FixedClock` 只有一份实现，两个 crate 共用。
+  - **合并时的两个细节**：① `zl-netctx::Clock` 原来只约束到 `Send`，**已补上 `Sync`**（`5901521`）——`Kernel` 持有 `Arc<dyn Clock>` 需要它（`zl-kernel::Clock` 本来就是 `Send + Sync`）；② 合并后 `SystemClock` / `FixedClock` 只有一份实现，两个 crate 共用（**已落地**，`5901521`）。
 - **禁止直接调用 `std::time`**（lint：`clippy::disallowed_methods` 配置 `std::time::Instant::now`、`SystemTime::now`，只放行 `Clock` 实现所在的模块）。
   - **现状（v1.3 追记 C，已知缺口）**：根 `Cargo.toml` 的 `[workspace.lints]` 目前只有 `cargo.unused_workspace_dependencies = "allow"`，**这条 lint 尚未配置**，`std::time` 仍被多处直接调用（`zl-netctx` 与 `zl-kernel` 的 `SystemClock`、`zl-platform/src/traits.rs` 的 `EventQueue::wait_event`）。补 lint 时注意 `EventQueue::wait_event` 也需要改用 `Clock`。
 - 时间线事件存 `t_mono_ns`（相对 Task 创建，**可复现**）与 `wall_ms: Option<u64>`（**不可复现**，冻结时钟下为 `None`）。
