@@ -2,9 +2,9 @@
 
 | 项目 | 内容 |
 | --- | --- |
-| 文档版本 | v1.2（2026-11-26）。v1.0 只做设计；v1.1 按 M1 已落地的代码回写 §3.1、§4、§7.1、§7.2、§9.6、§9.9、§10、§11（裁定记录见 §7.1 末尾）；v1.2 按 M2 已落地的代码回写 §2.8、§3.1、§4、§5.5、§7.2、§7.10、§9.9、§10、§11（裁定记录见 §7.2 末尾），并同步 `00-overview.md`，不改任何 `.rs` |
+| 文档版本 | v1.3（2026-11-26）。v1.0 只做设计；v1.1 按 M1 已落地的代码回写 §3.1、§4、§7.1、§7.2、§9.6、§9.9、§10、§11（裁定记录见 §7.1 末尾）；v1.2 按 M2 已落地的代码回写 §2.8、§3.1、§4、§5.5、§7.2、§7.11、§9.9、§10、§11（裁定记录见 §7.2 末尾）；**v1.3 补写跨平台与国产操作系统适配**：新增 §1.2 三层分层、§3.4 平台层分层与 trait 清单、§5.6 平台抽象层接口、§7.10 跨平台适配任务（P01–P11）、§7.11 依赖图补 P 段，并回写 §2.3、§3.1、§3.2、§4、§8、§9.6、§9.8、§9.9、§10、§11（N4 裁定为已决），同步 `00-overview.md`，不改任何 `.rs` |
 | 上游输入 | `docs/01-prd.md`（PRD v1.0） |
-| 代码基线 | M0「行走骨架」+ M1「文本」+ M2「布局」：10 个 crate，`Cargo.lock` 无第三方包，**339 个测试 / 0 失败 / 1 忽略**（工程师交付 `979b0e7` → QA 复核发现 10 条源码缺陷 → 工程师修复于 `5f55ebf` → QA 再攻出 2 条 → 修复于 `449602c` → QA 用例入库 `89d67f0`；QA 独立测试 107 例全绿）；rustc 1.100.0 / edition 2021；git 基线 `89d67f0`（M2 收尾） |
+| 代码基线 | M0「行走骨架」+ M1「文本」+ M2「布局」：10 个 crate，`Cargo.lock` 无第三方包，**339 个测试 / 0 失败 / 1 忽略**（工程师交付 `979b0e7` → QA 复核发现 10 条源码缺陷 → 工程师修复于 `5f55ebf` → QA 再攻出 2 条 → 修复于 `449602c` → QA 用例入库 `89d67f0`；QA 独立测试 107 例全绿）；rustc 1.100.0 / edition 2021；git 基线 `5a15814`（M2 收尾文档） |
 | 阅读对象 | 用户（拍板）、后续里程碑的工程师（开工） |
 | 本轮范围 | 只改 `docs/`。不写代码，不改 `docs/` 以外的文件 |
 
@@ -16,6 +16,7 @@
 
 - §0.2 列出了本文对 PRD §11 十三个待确认问题的**工作假设**。正文里凡依赖这些假设的地方都用「依赖 Q-x」标出，用户改主意时可以按标记定位影响面。
 - §2 逐一回答九个设计难点；§7 的任务列表细到文件级，工程师拿到即可开工。
+- **v1.3 新增**：§1.2 与 §3.4 给出平台层的**三层分层**（内核层 / 平台抽象层 / 平台实现层）与 trait 清单；§5.6 给出这些 trait 的接口与调用时序；§7.10 给出 **P01–P11 跨平台适配任务**（Linux 与国产 OS）；§7.11 依赖图补上 P 段。跨平台相关的既有条目已在正文标注「v1.3 追记」。
 - 所有引用的现有类型与函数名都与源码核对过：`zl_engine::Page`（`crates/zl-engine/src/lib.rs`）、`zl_layout::{layout, layout_viewport}`（`layout` 为 M1 兼容入口，视口高默认 600；`layout_viewport` 为 M2 新增，见 §5.5）、`zl_css::compute_styles(dom, author, viewport_w, viewport_h)`、`zl_text::TextEngine`、`zl_paint::{Canvas, paint_tree, crc32, adler32}`、`zl_platform::{Window, Event, Key}`、`zhulong::{load_file, run_window, BrowserShell, shell_canvas, default_home, TOOLBAR_HEIGHT}`（后四项 M2 新增，见 §5.5）。
 
 ### 0.2 对 PRD §11 的工作假设
@@ -83,13 +84,15 @@ flowchart TB
     end
 
     subgraph io[平台层]
-        PLAT[zl-platform<br/>窗口 · 配额计量 · 唯一 unsafe 所在]
+        PLAT[zl-platform 平台抽象层<br/>WindowBackend · EventSink · FontLocator · TlsProvider]
+        BACK[平台实现层<br/>win32.rs · schannel.rs · x11.rs（未来）· stub.rs]
+        PLAT --> BACK
     end
 
     subgraph third[第三方 · 每项需批准]
         BOA[boa_engine]
         WASM[wasmi]
-        TLS[rustls 或 SChannel]
+        TLS[TLS 跨平台方案（后置）<br/>rustls + ring]
     end
 
     HUMAN --> TC
@@ -115,6 +118,7 @@ flowchart TB
     SCRIPT --> BOA
     K --> WASM
     NET --> TLS
+    NET --> PLAT
     PAINT --> PLAT
     LAYOUT --> TEXT
     PAINT --> TEXT
@@ -146,6 +150,20 @@ zhulong（CLI/GUI 外壳）  zhulong-mcp  zhulong-script（脚本进程）  zhul
 ```
 
 规则：**上层依赖下层，下层对上层一无所知**（沿用 README）。`zl-kernel` 是唯一同时认识「任务模型」「渲染流水线」「进程通信」三者的 crate；它不含纯算法，只做编排。
+
+#### 平台层的三层分层（v1.3 追记）
+
+用户在 M3 开工时提出「要考虑 Linux 和国产操作系统适配」。原设计（v1.0–v1.2）隐含按 **Windows 单平台**书写：`zl-platform` 直接 `pub use win32::Window`，字体目录硬编码 `C:\Windows\Fonts`。v1.3 把平台层正式拆成三层，作为后续所有跨平台工作的共同地基（详见 §3.4）：
+
+| 层 | 位置 | 内容 | 硬性规则 |
+| --- | --- | --- | --- |
+| **L1 内核层** | `zl-html` `zl-dom` `zl-css` `zl-layout` `zl-paint` `zl-text` `zl-engine` `zl-geom` `zl-json` `zl-inflate` `zl-net`（纯协议部分）`zl-netctx` `zl-principal` `zl-task` `zl-sched` `zl-ipc` `zl-js` `zl-webapi` `zl-semantic` `zl-kb` `zl-api` `zl-mcp` `zl-wasm` `zl-node` `zl-taskcenter` `zl-kernel` | 纯 Rust 算法：解析、样式、布局、光栅化、文本、协议编解码 | **零平台分支**：不出现 `cfg(target_os)` / `cfg(windows)`，不直接读平台环境变量做平台判断；只用 `std` 的跨平台子集；`#![forbid(unsafe_code)]` |
+| **L2 平台抽象层** | `zl-platform`（`src/lib.rs` 与新增 `src/traits.rs` `src/font.rs` `src/tls.rs` `src/path.rs`） | 只放**安全**的类型与 trait：`WindowBackend` `EventSink` `EventSource` `FontLocator` `TlsProvider`，以及平台无关的目录候选表、路径/URL 归一、字符集名归一 | `#![deny(unsafe_code)]`；不含任何 `extern` 声明与裸指针；不含 `cfg(target_os)`（后端选择集中在一处） |
+| **L3 平台实现层** | `zl-platform/src/` 下的平台后端文件：`win32.rs`（已落地）`schannel.rs`（P06）`x11.rs`（P11 之后）`stub.rs`（降级） | 真正的系统调用：Win32 窗口与 SChannel，未来的 X11 与 Wayland | **`unsafe` 只允许出现在本层的文件里**；每个 `unsafe` 块前必须有 `// SAFETY:` 注释；由 §9.6 的静态检查护栏强制 |
+
+依赖方向不变且更严格：**L1 → L2 → L3**，L3 不认识 L1/L2 的业务语义（`win32.rs` 只认识 `Canvas`、`Event`、`Cursor`、`Key` 四个数据形状）。
+
+> **兼容性保证**：这次抽象**不改变** M2 已交付的 `zhulong` 浏览器外壳 API。`zl_platform::Window` 仍是 `Window::open(title, w, h) -> Result<Window, String>`，`client_size / poll_event / present / set_title / set_cursor / repaint / read_pixel` 七个方法的签名与语义全部不变；`Event` / `Key` / `Cursor` 三个枚举不变。变化只在 `Window` 的**内部实现**（从「按平台直接 re-export 具体类型」改为「门面 + `Box<dyn WindowBackend>`」）。详见 §5.6。
 
 ---
 
@@ -260,6 +278,14 @@ bindings! {
 ### 2.3 难点 3：配额计量必然涉及系统调用，`unsafe` 放哪，给调度器什么接口
 
 **结论：仍集中在 `crates/zl-platform/src/win32.rs`，不新增含 `unsafe` 的文件；安全接口放在 `zl-platform/src/quota.rs`。** `win32.rs` 现为 514 行，预计增加约 200 行（Job Object、`GetThreadTimes`、`GetProcessMemoryInfo`、`MsgWaitForMultipleObjectsEx`、进程熵）。若将来超过 1000 行，再向用户提议拆成 `win32/` 目录（列为 N1）。
+
+> **v1.3 追记——边界从「一个文件」放宽为「一个目录」，但仍在同一个 crate 内。** 引入 Linux 后端与 TLS 后端后，`unsafe` 会出现在不止一个文件：`win32.rs`（窗口 + 配额）、`schannel.rs`（P06 的 SChannel FFI）、未来的 `x11.rs`（P11 立项后）。因此把规则从「`unsafe` 只允许出现在 `crates/zl-platform/src/win32.rs`」修订为：
+>
+> **`unsafe` 只允许出现在 `crates/zl-platform/src/` 下的平台实现层文件内（白名单：`win32.rs`、`schannel.rs`、`x11.rs`（未来）；`stub.rs` 与 `quota.rs` 等安全模块不得出现）。**
+>
+> 修订的理由与不变量：① **crate 边界不变**——`unsafe` 仍然不进入任何业务 crate，`zl-text`/`zl-layout`/`zl-net` 等一律 `#![forbid(unsafe_code)]`；② **位置可枚举**——白名单是有限几个文件，审查范围从「一个文件」变成「一个目录下的若干文件」，可静态检查（§9.6）；③ **模块内自治**——每个后端文件自己 `#![allow(unsafe_code)]`（覆盖 crate 根的 `#![deny(unsafe_code)]`，现有 `win32.rs` 已是这个做法），并在文件头写明「本文件是平台实现层，unsafe 封闭于此」。
+>
+> 这条修订**不改变** §9.6 的 CI 检查，只是把检查规则从「只允许命中 `win32.rs`」改为「只允许命中白名单目录内的白名单文件」，规则文本见 §9.6（P08 落地）。
 
 **计量的层次与能保证什么**（诚实版）：
 
@@ -517,15 +543,15 @@ pub trait HostContext {
 | `zl-html` | M6：`scripts.rs`（`script_sources`） | M6 | 无 |
 | `zl-engine` | **M2（已完成）**：`Page::relayout/set_viewport` 改调 `layout_viewport`；新增 `clamp_scroll`、`paint(scroll)`、`hit_test/link_at`（裁剪感知）；布局与命中测试复用同一套视口。M5：`styled.rs`（拆出 `StyledDocument`，`Page` 内部组合）；`paint.rs`（三个自由函数）；M4：`relayout_dirty` | M2/M4/M5 | 无 |
 | `zl-paint` | **M1（已完成）**：`paint_fragment` 改为调用 `TextEngine::draw_styled`，字重取自 `Fragment.style.font_weight`（点阵字体的默认实现忽略它）。**M2（已完成）**：`paint_children/paint_fragment` 应用 `Fragment.clip`（与 `zl-layout::overflow::intersect` 同口径）、绘制滚动条占位、支持 `scroll` 平移与 `blit_canvas`（供 `shell_canvas`）。M4：`region.rs`（`paint_tree_region`） | M1/M2/M4 | 无 |
-| `zl-platform` | **M2（已完成）**：`Key` 新增 `Back/Forward/Reload/HomePage`；`win32.rs` 用 `GetKeyState(VK_MENU)` 翻译 Alt+←/→/Home、F5。新增 `unsafe` 仍只在 `win32.rs`。M5：`quota.rs`、`window_set.rs`；M6：`Window::wait_event(timeout)`；M8：`entropy()`；`stub.rs` 同步占位 | M2/M5/M6/M8 | 无 |
-| `zhulong` | **M1（已完成）**：`load_file`、`run_window` 增加 `text: &dyn TextEngine` 参数；`TextEngineChoice`、`resolve_text_engine`、`load_font`、`FONT_CANDIDATES`，CLI `--font`。**M2（已完成，B12）**：`BrowserShell`、`shell_canvas`、`default_home`、`TOOLBAR_HEIGHT`、`ToolbarButton`、`Key`/`ShellCommand` 翻译、`resolve_link`；`tests/browser_shell.rs`、`tests/render_regression.rs` + 快照；M3：`open` 支持 `http://`；M5：`task` 子命令、`taskcenter` 命令；M6：`--no-js`；M7：`kb` 子命令；M8：`api` 子命令 | M1/M2/M3–M8 | 无 |
+| `zl-platform` | **M2（已完成）**：`Key` 新增 `Back/Forward/Reload/HomePage`；`win32.rs` 用 `GetKeyState(VK_MENU)` 翻译 Alt+←/→/Home、F5。新增 `unsafe` 仍只在 `win32.rs`。**M3（v1.3 追记，P01/P02/P06）**：拆成三层（§3.4）——`src/lib.rs` 收拢 `Window` 门面与 `Event/Key/Cursor`；新增 `src/traits.rs`（`WindowBackend` `EventSink` `EventSource`）、`src/font.rs`（`FontLocator` + 跨平台字体目录与候选表）、`src/tls.rs`（`TlsProvider` 抽象）与 `src/schannel.rs`（Windows TLS 后端）、`src/path.rs`（`file://` ↔ 路径、数据目录）；`win32.rs` 改为 `WindowBackend` 的一个实现；`stub.rs` 扩为「无窗口平台的降级后端」。`Window` 的**公开方法签名一个不变**（§5.6）。M5：`quota.rs`、`window_set.rs`；M6：`Window::wait_event(timeout)`；M8：`entropy()` | M2/M3/M5/M6/M8 | 无 |
+| `zhulong` | **M1（已完成）**：`load_file`、`run_window` 增加 `text: &dyn TextEngine` 参数；`TextEngineChoice`、`resolve_text_engine`、`load_font`、`FONT_CANDIDATES`，CLI `--font`。**M2（已完成，B12）**：`BrowserShell`、`shell_canvas`、`default_home`、`TOOLBAR_HEIGHT`、`ToolbarButton`、`Key`/`ShellCommand` 翻译、`resolve_link`；`tests/browser_shell.rs`、`tests/render_regression.rs` + 快照；M3：`open` 支持 `http://`；M5：`task` 子命令、`taskcenter` 命令；M6：`--no-js`；M7：`kb` 子命令；M8：`api` 子命令。**M3（v1.3 追记，P02/P04/P07）**：`system_font_dirs()` 与 `FONT_CANDIDATES` 迁到 `zl-platform::font`，本 crate 用 `pub use` 再导出（**调用点与签名不变**）；`resolve_link` 改走 `zl-platform::path` 的跨平台解析（`file://`、盘符、UNC、`..` 归一）；无窗口平台自动降级到 headless 渲染 | M1/M2/M3–M8 | 无 |
 
 ### 3.2 新增 crate
 
 | crate | 职责 | 依赖的自家 crate | 第三方依赖 | 里程碑 |
 | --- | --- | --- | --- | --- |
 | `zl-inflate` | DEFLATE 解码（存储/固定/动态 Huffman）、gzip 头解析；`inflate(data, max_out)` | 无 | 无 | M3 |
-| `zl-net` | `url.rs`、`mime.rs`、`charset.rs`、`headers.rs`、`cookie.rs`（纯函数）、`http.rs`（HTTP/1.1，`std::net`）、`tls.rs`（可选） | `zl-inflate` | TLS 方案待批准（N4） | M3 |
+| `zl-net` | `url.rs`、`mime.rs`、`charset.rs`（**v1.3 追记 P05**：增 GB18030/GBK）、`headers.rs`、`cookie.rs`（纯函数）、`http.rs`（HTTP/1.1，`std::net`）、`tls.rs`（**v1.3 追记 P06**：TLS Provider 抽象 trait + 平台适配器）、`tls/schannel.rs`（Windows SChannel 适配器，零 `unsafe`） | `zl-inflate`、`zl-platform`（**v1.3 追记 P06**：仅为取用 SChannel 后端，见下方「依赖方向说明」） | TLS 跨平台方案后置（N4 已裁定） | M3 |
 | `zl-principal` | M3：`PrincipalId/Kind/Principal`；M5：`Capability/Grant/Decision/decide`、`ApprovalLog/verify_approval`；M8：`Token` | `zl-json`（M5 起） | 无 | M3 → M5 → M8 |
 | `zl-netctx` | `NetworkContext`、`CookieStore`、`CacheStore`、`HstsStore`、`ContextPolicy`、`NetEventLog`、`NetworkContextRegistry`、`check_bind` | `zl-net`、`zl-principal`、`zl-json`（M8 起） | 无 | M3 → M8 |
 | `zl-json` | `Value`、解析（深度上限）、确定性写出 | 无 | 无 | M5 |
@@ -549,6 +575,178 @@ pub trait HostContext {
 
 每个新 crate 的 `lib.rs` 第一行 `#![forbid(unsafe_code)]`、第二行 `#![warn(missing_docs)]`（与现有 crate 一致）；`Cargo.toml` 用 `version.workspace = true` 等三个 workspace 字段；workspace 成员仍为 `crates/*`，新增 crate 自动纳入。
 
+### 3.4 平台层的三层分层与 trait 清单（v1.3 新增）
+
+#### 3.4.1 为什么要改
+
+现状（已核对源码）：
+
+- `crates/zl-platform/src/lib.rs` 顶部写「这是整个内核里**唯一**含有 `unsafe` 的 crate，且 `unsafe` 全部封闭在私有的 `win32` 模块里」，并用 `#[cfg(windows)] pub use win32::Window;` / `#[cfg(not(windows))] pub use stub::Window;` 直接把**具体类型**当成平台抽象暴露出去——平台层没有 trait，「换后端」等于「换 crate 里的 re-export」。
+- `crates/zl-platform/src/stub.rs` 的 `Window` 是全空实现，`open` 返回中文错误「当前平台暂不支持窗口（M0 只实现了 Windows）」。
+- 全仓 `cfg(...)` **只出现在 `zl-platform/src/lib.rs` 的两处**；其余 9 个 crate 没有任何平台分支——这是好消息：内核层天然跨平台，不需要重写，只需要**把边界显式化并加上护栏**。
+- `crates/zhulong/src/lib.rs` 的 `system_font_dirs()` 硬编码 `C:\Windows\Fonts`（外加 `%WINDIR%`/`%LOCALAPPDATA%` 与 `~/.fonts`）；`FONT_CANDIDATES` 是一张 Windows 字体名列表。
+
+结论：**内核层不需要为跨平台重写，需要的是「把平台边界抽成 trait + 把字体/路径这类平台知识下沉到平台层 + 加静态检查护栏」**。本轮（M3 批次 A/B/C）只做这件「地基」，X11 窗口后端独立立项（P11）。
+
+#### 3.4.2 三层与它们的边界
+
+```
+┌──────────────────────────────────────────────────────────────┐
+│ L1 内核层（零平台分支、零 unsafe）                             │
+│ zl-html zl-dom zl-css zl-layout zl-paint zl-text zl-engine     │
+│ zl-geom zl-json zl-inflate zl-net(纯协议) zl-netctx zl-task …  │
+└───────────────────────────┬──────────────────────────────────┘
+                            │ 只依赖 L2 的 trait 与数据类型
+┌───────────────────────────▼──────────────────────────────────┐
+│ L2 平台抽象层 `zl-platform`（安全、零 extern、零裸指针）        │
+│ WindowBackend · EventSink · EventSource · FontLocator          │
+│ TlsProvider · 字体目录候选表 · file:// 归一 · 数据目录          │
+└───────────────────────────┬──────────────────────────────────┘
+                            │ 只被 L3 实现
+┌───────────────────────────▼──────────────────────────────────┐
+│ L3 平台实现层 `zl-platform/src/` 下的后端文件（唯一允许 unsafe）│
+│ win32.rs（已落地）· schannel.rs（P06）· x11.rs（P11 之后）      │
+│ stub.rs（无窗口降级）· quota.rs 等安全模块（禁止 unsafe）       │
+└──────────────────────────────────────────────────────────────┘
+```
+
+| 层 | 允许出现 | 禁止出现 |
+| --- | --- | --- |
+| L1 内核层 | `std` 的跨平台子集；`#[cfg(test)]` | `unsafe`；`cfg(target_os)` / `cfg(windows)` / `cfg(unix)`；直接读 `WINDIR`/`HOME`/`XDG_*` 等平台环境变量做平台判断；`extern "C"` |
+| L2 平台抽象层 | 安全 trait、纯函数、平台无关的候选表 | `unsafe`；`extern` 声明；裸指针；`cfg(target_os)`（后端选择集中在**一个**函数里，见 3.4.4） |
+| L3 平台实现层 | `unsafe`、`extern`、裸指针、系统调用 | 业务语义（不得引用 `zl-task`/`zl-netctx`/`zl-html` 等）；跨后端互相调用 |
+
+#### 3.4.3 trait 清单
+
+| trait | 所在 | 职责 | 为什么需要它 |
+| --- | --- | --- | --- |
+| `WindowBackend` | `zl-platform/src/traits.rs` | 窗口能力：打开、尺寸、上屏、标题、光标、重绘、读像素 | 让「窗口」成为可替换后端而不是 `cfg` re-export；X11 后端（P11）落地时**不改**上层任何一行 |
+| `EventSink` | `zl-platform/src/traits.rs` | 事件汇入点：`push(Event)` | 把「系统事件 → 内核事件」的翻译与「事件消费方」解耦；Win32/X11 后端各自入队，测试可注入合成事件 |
+| `EventSource` | `zl-platform/src/traits.rs` | 事件取出点：`poll_event()` / `wait_event(timeout)` | `Window` 门面实现它；M6 的 `Window::wait_event(timeout)`（内核事件循环）有地方落 |
+| `FontLocator` | `zl-platform/src/font.rs` | 系统字体发现：字体目录、候选文件名、按家族名扫描 | 把「Windows 字体名列表」变成「按平台选目录 + 候选 + 家族名回退」的跨平台策略（P02） |
+| `TlsProvider` | `zl-net/src/tls.rs`（trait 定义在业务侧，注入点） | TLS 握手：把 `TcpStream` 升级成加密流 | M3 的 `https://` 需要一个**可替换**的安全传输；Windows 用 SChannel（P06），Linux 本轮明确报错，未来可换 `rustls`（N4 已裁定后置） |
+| `TlsStream` | `zl-net/src/tls.rs` | 加密流：`Read + Write` + `alpn()` | 与 `TlsProvider` 配对；HTTP 层只认它，不认 SChannel |
+
+> **依赖方向说明（v1.3 裁定）**：`TlsProvider` **定义在 `zl-net`**（业务侧持有抽象、注入点在那里），SChannel 的 FFI **实现在 `zl-platform`**（唯一允许 `unsafe` 的 crate），两者之间的**适配器**（一层安全胶水，约 30 行、零 `unsafe`）放在 `zl-net/src/tls/schannel.rs`。代价是 `zl-net` 新增对 `zl-platform` 的依赖——这是**向下依赖**，方向正确；若反过来让 `zl-platform` 依赖 `zl-net`，会形成「平台层依赖业务层」的反向依赖，且 `zl-net` 将来若要用平台熵会成环。此代价仅是编译期的传递依赖（`zl-platform → zl-paint → zl-text`），无运行时开销、无第三方包；本轮接受。
+
+#### 3.4.4 后端选择点
+
+平台分支**只允许出现在一个地方**：`zl-platform/src/lib.rs` 里的后端选择函数（`#[cfg(windows)]` / `#[cfg(not(windows))]` 各一支），以及 L3 后端文件内部的 `#[cfg]`。其余任何 crate 出现 `cfg(target_os)` 视为违规，由 P08 的静态检查护栏拦截。
+
+| 平台 | 窗口后端 | 字体后端 | TLS 后端 |
+| --- | --- | --- | --- |
+| Windows | `win32.rs`（已落地） | `font.rs` 的 Windows 目录表 | `schannel.rs`（P06） |
+| Linux（X11 会话） | `x11.rs`（P11 立项后实现；本轮仍是 `stub`） | `font.rs` 的 Linux 目录表 | **无**：返回 `TlsError::Unsupported`（「当前平台暂不支持 TLS」） |
+| Linux（无桌面会话 / 容器 / CI） | `stub.rs`（无窗口）→ 触发 headless 降级（P07） | 同上 | 同上 |
+| 其他（国产 OS 的服务器版等，同为 Linux 内核） | 同 Linux | 同 Linux | 同 Linux |
+
+#### 3.4.5 不破坏 M2 外壳 API 的做法
+
+`zl-platform::Window` 从「按平台 re-export 的具体类型」改成「**门面 + `Box<dyn WindowBackend>`**」：
+
+- 门面保留**全部七个方法**与既有签名（§5.6 有完整签名）；`Window::open` 仍返回 `Result<Window, String>`（M2 的 `zhulong::run_window` 用 `?` 直接透传 `String`，改类型会波及 `run_window` 的返回类型，收益不抵成本；新增 API 一律用 `PlatformError`）。
+- 构造时按 3.4.4 的表选后端；选不到可用后端时返回**明确的简体中文错误**（不再是「M0 只实现了 Windows」这种过时措辞）。
+- `Event` / `Key` / `Cursor` 三个枚举**不加不加不改**——它们是内核语义，不是平台语义；平台后端负责把系统事件翻译成它们。
+
+#### 3.4.6 静态检查护栏（规则先定，P08 落地）
+
+| 检查 | 规则 | 违反示例 |
+| --- | --- | --- |
+| `unsafe` 边界 | 扫描 `crates/**/*.rs`：除白名单文件外，出现 `unsafe` 关键字即失败。白名单 = `crates/zl-platform/src/win32.rs`、`crates/zl-platform/src/schannel.rs`、`crates/zl-platform/src/x11.rs`（未来） | 在 `zl-text/src/lib.rs` 里写 `unsafe` |
+| 平台分支边界 | 扫描 `crates/**/*.rs`：除 `crates/zl-platform/src/` 下的文件外，出现 `cfg(target_os` / `cfg(windows)` / `cfg(unix)` / `cfg(target_family` 即失败 | 在 `zl-net/src/http.rs` 里写 `#[cfg(windows)]` |
+| 第三方依赖 | `cargo tree` 中只允许白名单包（本项目当前为空，见 §8） | 引入未批准的 crate |
+| 平台环境变量 | 扫描 `crates/**/*.rs`（`zl-platform/src/font.rs`、`zl-platform/src/path.rs` 除外）：出现 `"WINDIR"`、`"LOCALAPPDATA"`、`"XDG_DATA_HOME"` 等字面量即失败 | 在 `zhulong/src/lib.rs` 里读 `WINDIR` |
+
+护栏实现为仓库内脚本（`scripts/check_platform.sh`），零第三方依赖（`grep`/`find` 即可），由 CI 与本地 `cargo test` 前置钩子各跑一次；具体命令与退出码约定见 P08。
+
+### 3.5 Linux 与国产操作系统适配矩阵（v1.3 新增）
+
+#### 3.5.1 目标发行版与它们的共同点
+
+| 发行版 | 定位 | 内核 | 桌面 | 本轮适配结论 |
+| --- | --- | --- | --- | --- |
+| 统信 UOS（桌面版 / 服务器版） | 国产化替代主力 | Linux | 桌面版 X11 + Wayland 并存 | 桌面版：与通用 Linux 同等对待（P02/P03 决定中文能否显示）；服务器版：无桌面会话 → 走 headless 降级（P07） |
+| 银河麒麟 Kylin（桌面版 / 服务器版） | 政企常见 | Linux | 桌面版 X11 为主，新版有 Wayland | 同上；Kylin 桌面版自带字体多以 CFF 发行 → **P03 是硬前提** |
+| openEuler（社区版 / Embedded） | 生态底座 | Linux | 通常无桌面（服务器/容器） | headless 优先（P07）；Embedded 的资源受限 → `x86_64-unknown-linux-musl` 静态目标（P09） |
+| Anolis OS（龙蜥） | 阿里系 | Linux | 服务器为主 | 同 openEuler；额外注意 glibc 版本与 `x86_64`/`aarch64` 双架构 |
+| OpenCloudOS | 腾讯系 | Linux | 服务器 / 桌面 | 同上 |
+| Deepin（深度） | 桌面友好 | Linux | 桌面版 X11 + Wayland | 桌面版字体较全（含思源），CFF 需求同样存在 |
+
+**共同点（三条，构成本项目在国产环境里的机会）**：
+
+1. **都以 Linux 内核为基**。只要内核层保持零平台分支（§1.2 L1 规则），**一份源码即可覆盖全部目标发行版**——这是与「每个 OS 一套代码」路线最本质的区别。
+2. **服务器端多为 headless**。这与内核的 Headless 模式（E14/M7）**天然契合**：国产 OS 的服务器版、容器、CI 里没有 X11/Wayland，但内核本来就能在没有窗口的情况下渲染、导出、抽取语义。**「无窗口」在这里不是缺陷，是交付形态的切换**（详见 R22）。
+3. **架构多样**（x86_64 / aarch64 / loongarch64 /  riscv64）。本项目**零第三方依赖**，交叉编译只需要 `rustup target add` + 一个 C 链接器，**不需要 vendoring 依赖、不需要联网拉包**——这是国产化离线部署环境的显著优势（详见 §3.6）。
+
+**桌面环境的现实**：国产 OS 的桌面版多为 **X11 与 Wayland 并存**，新版本（如统信 UOS 20+、Kylin V10 SP3、Deepin 23+）**有明显的 Wayland 倾向**。这决定了 X11 后端的形态选择：走 **XWayland 兼容层**可以在 Wayland 会话里跑 X11 客户端（假设兼容层存在且完整，见 R24），但这不是产品可以控制的假设。因此 P11 的立项文档必须同时给出「X11 only」「X11 + XWayland 优先」「Wayland 原生」三条路线（见 N20）。
+
+#### 3.5.2 逐项适配情况
+
+| 维度 | Windows 现状 | Linux / 国产 OS 的差异 | 本轮设计 | 落地任务 | 风险 |
+| --- | --- | --- | --- | --- | --- |
+| **窗口** | `win32.rs` 直接实现 | 无 X11/Wayland 后端；服务器版无桌面会话 | `WindowBackend` trait；`stub.rs` 降级；headless 出 PNG；X11 独立立项 | P01 P07 P11 | R22 R24 |
+| **字体发现** | `%WINDIR%\Fonts` + 候选文件名 | 目录约定不同（`/usr/share/fonts` + `truetype/`、`opentype/` 子目录）、字体文件分散、命名不统一（`NotoSansCJK-Regular.ttc` / `NotoSansCJKsc-Regular.otf` / `SourceHanSansSC-Regular.otf` / `wqy-microhei.ttc` / `ukai.ttc` / `uming.ttc`）、**用户级目录是 `~/.local/share/fonts` 与 `~/.fonts`** | `FontLocator` trait：按平台的目录表 + 候选表 + **家族名扫描回退** | P02 | R25 R28 |
+| **字体轮廓格式** | `simhei.ttf`/`msyh.ttc`/`simsun.ttc` 都是 glyf | **Noto Sans CJK / 思源黑体的 OTC/OTF 是 CFF 轮廓** → 当前 `zl-text` 加载失败 → 中文全是方框 | 新增 `zl-text/src/cff.rs`；`Font` 门面按 sfnt 版本自动选解析器；过渡期把文泉驿（TrueType）排候选首位 | **P03** | **R28** |
+| **路径 / `file://`** | 盘符 `C:\` | 无盘符、根路径 `/`、大小写敏感、`~` 展开 | `zl-platform/src/path.rs`：`file://` ↔ 路径双向、`..`/`.` 归一、百分号解码、UNC | P04 | — |
+| **数据目录** | `%LOCALAPPDATA%\zhulong\` | `$XDG_DATA_HOME`（缺省 `~/.local/share/zhulong/`） | 同上，集中在一个函数里 | P04 | — |
+| **字符集** | windows-1252 / UTF-8 | **GB2312/GBK/GB18030 仍是国内站点与本地 HTML 的常见编码** | `zl-net/src/charset.rs` 增 GB 系解码（自研表或 `encoding_rs`，见 N18） | P05 | **R23** |
+| **区域与编码环境变量** | `WINDIR`/`LOCALAPPDATA` | `LANG`/`LC_ALL`/`LC_CTYPE`（影响默认编码与 `std::env` 的行为）、`HOME`、`XDG_*` | 统一在 `zl-platform` 读取；**其他 crate 不得直接读**（§3.4.6 第 4 条） | P01 P04 P08 | — |
+| **TLS** | SChannel（用户已批） | 本轮无后端 | `TlsProvider` trait；Linux 返回 `Unsupported` + 清晰中文说明 | P06 | R27 |
+| **终端 / headless 运行** | 有桌面会话 | 服务器版、容器、CI 无 `DISPLAY`/`WAYLAND_DISPLAY` | `Window::open` 的错误说明「为什么」；`zhulong --headless` 出 PNG | P07 | R22 |
+| **换行符** | 仓库内是 LF，Windows 工具链默认也产出 LF（`.gitattributes` 未强制） | 同样是 LF；用户自备的 HTML 可能是 CRLF | P04 顺带核对文本节点里的 `\r\n` 是否产生双空格 | P04 | — |
+| **构建目标** | `x86_64-pc-windows-msvc` | `x86_64/aarch64/loongarch64` + musl | 见 §3.6 | P09 | R29 |
+
+#### 3.5.3 国产 OS 里最可能出问题的三处（与对策）
+
+| # | 问题 | 为什么最容易出问题 | 现象 | 对策 |
+| --- | --- | --- | --- | --- |
+| **1** | **中文字体「找得到但读不懂」**（CFF 轮廓） | Noto Sans CJK 与思源黑体是 Linux 桌面版的事实标准字体，但它们的 OTC/OTF 发行版用 **CFF 轮廓**；`zl-text` 只支持 glyf。**文件存在 ≠ 能加载**，而现有 `resolve_text_engine` 的错误提示是「候选字体都无法加载」，用户只会看到「回退到点阵字体：中文将显示为方框」——**问题被掩盖成了提示** | 中文全是方框；命令行只给一行 `note`，容易被忽略 | **P03**（CFF/OTTO 支持）是硬前提；**P02** 的错误提示必须把「文件找到了但格式不支持（OTTO/CFF）」单独列出来（区分「没找到」与「不支持」，§7.10 P02 验收）；过渡期候选表把文泉驿（TrueType）排最前 |
+| **2** | **GB18030 / GBK 缺失导致中文站点乱码** | 国内站点与政务/教育/金融站点至今仍有大量 GB2312/GBK 页面；`charset.rs` 现在只有 UTF-8/UTF-16/windows-1252。乱码**不会报错**，只会显示错字，排障成本高 | 页面中文变成「锟斤拷」或乱码方块 | **P05**；`Content-Type` 里的 `charset=gb2312/gbk` 要映射到 GB18030 解码；无法识别时**在状态栏显式提示「按 X 编码解码」**，而不是静默容错（§7.10 P05 验收） |
+| **3** | **没有图形会话（服务器版国产 OS / 容器 / CI）** | 国产 OS 的服务器版（openEuler、Anolis、UOS 服务器版、Kylin 服务器版）与容器环境都没有 X11/Wayland；`Window::open` 会失败 | `zhulong open` 直接报错退出，自动化流程中断 | **P07** headless 降级：`open` 失败不退出，改为离屏渲染出 PNG 并打印路径；这条路径与 M7 的 Semantic 模式同源（同一个 `Canvas`），**是能力切换而不是功能缺失**（R22） |
+
+> 补充观察（不列入前三但需记账）：**Wayland 会话下的 XWayland 假设**（R24）——X11 后端在纯 Wayland 会话里能否工作，取决于发行版是否提供并默认启用 XWayland；这不是本项目能控制的假设，只能通过 P11 的立项文档把「Wayland 原生」列为独立选项并让用户拍板（N20）。
+
+### 3.6 构建目标矩阵与 CI 展望（v1.3 新增）
+
+#### 3.6.1 目标三元组
+
+| 目标 | 对应硬件 / 场景 | 工具链前置 | 可行性 | 状态 |
+| --- | --- | --- | --- | --- |
+| `x86_64-unknown-linux-gnu` | 通用 x86_64 服务器与桌面（绝大多数国产 OS 的默认架构） | `rustup target add`（host 同架构，**无需额外工具链**）+ 系统 `cc` | **直接支持** | P09 落地并进 CI |
+| `aarch64-unknown-linux-gnu` | 鲲鹏、飞腾；Anolis OS / UOS 的 ARM 版 | `rustup target add` + `gcc-aarch64-linux-gnu`；设 `CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc` | 支持（需交叉工具链） | P09：CI 只交叉编译不运行 |
+| `x86_64-unknown-linux-musl` | **静态链接**部署：容器镜像、离线环境、国产化一体机 | `rustup target add` + `musl-tools`（`musl-gcc`）；设 `CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc` | 支持 | P09：CI 用容器构建；**国产环境离线部署的主推目标** |
+| `loongarch64-unknown-linux-gnu` | **龙芯**（自主 CPU 路线） | `rustup target add`（Rust 1.74+ 官方 tier-2）+ `loongarch64-linux-gnu-gcc`；工具链可得性弱于前三者 | 支持但**工具链链可得性待核实**（R29） | P09：CI 交叉编译；列为「尽力而为」 |
+| （可选）`riscv64gc-unknown-linux-gnu` | 平头哥等 RISC-V | 同上，交叉工具链 | 待评估 | 不排期 |
+| （可选）`aarch64-unknown-linux-musl` | ARM + 静态链接 | `musl-cross` | 待评估 | 不排期 |
+| `x86_64-pc-windows-msvc` | 现状 | Visual Studio Build Tools | 已支持 | 现有 CI |
+
+#### 3.6.2 为什么本项目的交叉编译特别可行
+
+这是「零第三方依赖」原则在本轮的一个**额外兑现**，值得写进设计：
+
+1. **无 vendoring 负担**：常见的交叉编译痛点是「目标平台的依赖也要拉一份」。本项目 `Cargo.lock` 里**没有任何第三方包**，因此 `cargo build --target …` 只需要目标 `std` 与一个链接器，**不联网、不拉包、不编译 C 依赖**。
+2. **不与原生代码冲突**：本项目唯一的原生交互面是 Win32 FFI（在 `win32.rs` 里手写声明，链接到系统 `user32`/`gdi32`/`kernel32`）与未来的 X11 FFI（链接系统 `libX11`）。这些**都是目标平台本来就有的系统库**，交叉编译时只需目标平台的 `.so` 存根（`libX11-dev` 的头文件 + 库），不需要额外第三方 crate。
+3. **对国产环境的直接价值**：
+   - **离线部署**：`x86_64-unknown-linux-musl` 产出的静态二进制不依赖目标机的 glibc 版本（国产 OS 常见 glibc 2.17–2.28 跨度），「拷过去就能跑」，省掉现场编译。
+   - **自主 CPU**：龙芯/鲲鹏上零第三方依赖意味着没有「某个 crate 不支持这个架构」的阻塞。
+   - **可审计**：全部源码可审，符合信创场景的供应链要求。
+4. **限制**：Windows-only 的 SChannel 后端在 Linux 目标上编译为 stub（P06）；反过来，**SChannel 的 `unsafe` 代码不进入 Linux 产物**——这正是三层分层的收益。
+
+#### 3.6.3 CI 展望
+
+| CI 作业 | 内容 | 依赖 |
+| --- | --- | --- |
+| `build-windows` | `cargo test --workspace` + `cargo build --release`（现有） | — |
+| `build-linux` | Ubuntu runner 上 `cargo test --workspace` + `cargo build --release` | P08（先过护栏） |
+| `build-musl` | 容器内 `cargo build --target x86_64-unknown-linux-musl --release` | P08 |
+| `cross-aarch64` | 交叉编译（**只编不跑**），产物归档 | P08 |
+| `cross-loongarch64` | 交叉编译（**只编不跑**，工具链不可用时**跳过而非失败**） | P08 |
+| `check-platform` | `scripts/check_platform.sh`：`unsafe` 边界、平台分支边界、`cargo tree` 白名单、平台环境变量 | P08 |
+| `render-baseline` | Linux 上跑 B10 的 10 张 PNG 基线（夹具字体，跨机一致） | P10 |
+| `docs-check` | 链接与编号一致性（本轮手工核对，暂不自动化） | — |
+
+**渲染基线跨机一致的注意点**：B10 的基线用仓库内程序化夹具字体（`zl-text/tests/fixtures/tiny.ttf`），与系统字体无关，因此**理论上跨机逐字节一致**；但仍有两处可能的差异源：**浮点运算差异**（不同平台的 `f32` 运算在边界值上可能有 ULP 级差异，§9.3 已记录跨平台浮点一致性是 R12）和 **PNG 编码器输出差异**。P10 的验收就是区分这两者：编码器差异 → 改口径为「解码后逐像素比较」；布局差异 → **一律算回归**，必须定位到具体几何原因。
+
 ---
 
 ## 4. 文件列表（新增文件）
@@ -557,16 +755,16 @@ pub trait HostContext {
 
 | crate | 文件 | 里程碑 |
 | --- | --- | --- |
-| `zl-text` | `src/sfnt.rs` `src/glyf.rs` `src/cmap.rs` `src/raster.rs` `src/shape.rs` `src/truetype.rs`；测试 `tests/fixture.rs` `tests/paint_blend.rs` `tests/system_fonts.rs` `tests/support/tiny_font.rs`（夹具生成器）`tests/fixtures/tiny.ttf` `examples/gen_tiny_fixture.rs` | M1（已落地） |
+| `zl-text` | `src/sfnt.rs` `src/glyf.rs` `src/cmap.rs` `src/raster.rs` `src/shape.rs` `src/truetype.rs`；测试 `tests/fixture.rs` `tests/paint_blend.rs` `tests/system_fonts.rs` `tests/support/tiny_font.rs`（夹具生成器）`tests/fixtures/tiny.ttf` `examples/gen_tiny_fixture.rs`；**v1.3（P03）**：`src/cff.rs` `src/font.rs`（`Font` 门面，按 sfnt 版本选 glyf/CFF 解析器）、`tests/support/cff_font.rs`（CFF 夹具生成器）`tests/fixtures/cff_mini.otf` `examples/gen_cff_fixture.rs` | M1（已落地）/ M3（P03） |
 | `zl-css` | `src/position.rs` `src/flex.rs`（**M2 已落地**）；`tests/selector_parse.rs`（M7） | M2/M7 |
 | `zl-layout` | `src/margin.rs` `src/float.rs` `src/positioned.rs` `src/flex.rs` `src/overflow.rs`（**M2 已落地**）；`src/table.rs`（**B09 延后，本轮未创建**）；`src/incremental.rs`（M4） | M2/M4 |
 | `zl-dom` | `src/dirty.rs` `src/path.rs` | M4/M7 |
 | `zl-html` | `src/scripts.rs` | M6 |
 | `zl-engine` | `src/styled.rs` `src/paint.rs`（M5；M2 直接在 `src/lib.rs` 改 `Page` 的视口/滚动/命中，未新建文件） | M5 |
 | `zl-paint` | `src/region.rs`（M4；M2 裁剪/滚动条占位/平移直接落在 `src/lib.rs`） | M4 |
-| `zl-platform` | `src/quota.rs` `src/window_set.rs`（M5/M6/M8）；M2 在 `src/lib.rs`、`src/win32.rs`、`src/stub.rs` 修改（`Key` 四个新枚举与翻译），无新增文件 | M2/M5/M6/M8 |
+| `zl-platform` | `src/quota.rs` `src/window_set.rs`（M5/M6/M8）；M2 在 `src/lib.rs`、`src/win32.rs`、`src/stub.rs` 修改（`Key` 四个新枚举与翻译），无新增文件；**v1.3（P01/P02/P04/P06）**：`src/traits.rs`（`WindowBackend` `EventSink` `EventSource`）`src/font.rs`（`FontLocator` + 跨平台目录/候选表）`src/tls.rs`（TLS 抽象侧的类型）`src/schannel.rs`（Windows TLS 后端，**`unsafe` 白名单文件**）`src/path.rs`（`file://` ↔ 路径、`..` 归一、数据目录）`tests/font_dirs.rs` `tests/path.rs`（P02/P04） | M2/M3/M5/M6/M8 |
 | `zl-inflate` | `src/lib.rs` `src/huffman.rs` `src/gzip.rs` `tests/vectors.rs` | M3 |
-| `zl-net` | `src/lib.rs` `src/url.rs` `src/mime.rs` `src/charset.rs` `src/headers.rs` `src/cookie.rs` `src/http.rs` `src/tls.rs`（可选）`tests/http_server.rs` | M3 |
+| `zl-net` | `src/lib.rs` `src/url.rs` `src/mime.rs` `src/charset.rs` `src/headers.rs` `src/cookie.rs` `src/http.rs` `src/tls.rs`（可选）`tests/http_server.rs`；**v1.3（P05/P06）**：`src/tls/schannel.rs`（SChannel 适配器，零 `unsafe`）、`tests/charset_gb.rs`（GB18030/GBK 测试）`tests/tls_unsupported.rs`（无 provider 时的 `Unsupported` 路径） | M3 |
 | `zl-principal` | `src/lib.rs` `src/policy.rs` `src/approval.rs` `src/token.rs` | M3/M5/M8 |
 | `zl-netctx` | `src/lib.rs` `src/store.rs` `src/context.rs` `src/registry.rs` `src/log.rs` `tests/isolation.rs` | M3 |
 | `zl-json` | `src/lib.rs` `src/value.rs` `src/parse.rs` `src/write.rs` `tests/conformance.rs` | M5 |
@@ -586,8 +784,9 @@ pub trait HostContext {
 | `zl-wasm` | `src/lib.rs` `src/host.rs` `src/component.rs` `src/meter.rs` | M8 |
 | `zl-node` | `src/lib.rs` `src/registry.rs` `src/migrate.rs` | M9 |
 | `zhulong-node` | `src/main.rs` | M9 |
-| `zhulong` | `tests/render_regression.rs`、`tests/snapshots/*.png`（**B10 已落地，10 页基线**）、`tests/browser_shell.rs`（**B12 已落地**）（M2；`src/lib.rs`、`src/main.rs` 直接修改）；`src/task_cmd.rs` `src/kb_cmd.rs` `src/api_cmd.rs` `src/taskcenter_app.rs` `tests/cli_compat.rs` `tests/headless_parity.rs`（M3–M8） | M2/M3–M8 |
+| `zhulong` | `tests/render_regression.rs`、`tests/snapshots/*.png`（**B10 已落地，10 页基线**）、`tests/browser_shell.rs`（**B12 已落地**）（M2；`src/lib.rs`、`src/main.rs` 直接修改）；`src/task_cmd.rs` `src/kb_cmd.rs` `src/api_cmd.rs` `src/taskcenter_app.rs` `tests/cli_compat.rs` `tests/headless_parity.rs`（M3–M8）；**v1.3（P07）**：`tests/headless_fallback.rs`（无窗口平台的离屏渲染降级） | M2/M3–M8 |
 | `examples/`（仓库根） | `index.html`（中文首页）、`m2-margin.html`、`m2-position.html`、`m2-float.html`、`m2-flex.html`、`m2-overflow.html`、`m2-inline.html`（**B10/B12 已落地，6 个 M2 展示页 + 首页**） | M2 |
+| 仓库根（v1.3 新增） | `scripts/check_platform.sh`（跨平台静态检查护栏，P08）、`scripts/testdata/`（故意违规的样例，供护栏自测）、`rust-toolchain.toml`（目标工具链，P09）；`docs/12-build-targets.md`（构建目标与 CI 现状，P09）、`docs/13-x11-backend-design.md`（X11 后端立项设计，P11） | M3（P08/P09）/ 立项（P11） |
 
 ---
 
@@ -1015,6 +1214,325 @@ pub fn shell_canvas(page: &Page, path: &Path, scroll: (f32, f32), width: u32, he
 - **链接**：`resolve_link` 把 `http/https///javascript:/#` 归为 `Resolved::Remote`（当前只提示「暂不支持网络」，留待 M3），其余按当前页父目录解析为本地路径。
 - **边界**：此外壳是「最小可看」外壳，不是 PRD 的任务中心；任务中心仍在 M5（E17），两者区别见 §2.8 的 v1.2 澄清。
 
+### 5.6 平台抽象层接口（v1.3 新增）
+
+#### 5.6.1 类图
+
+```mermaid
+classDiagram
+    direction TB
+
+    class WindowBackend {
+        <<trait>>
+        +open(title, width, height) Result
+        +client_size() Size
+        +present(canvas) void
+        +set_title(title) void
+        +set_cursor(cursor) void
+        +repaint() void
+        +read_pixel(x, y) Option
+    }
+    class EventSink {
+        <<trait>>
+        +push(event) void
+    }
+    class EventSource {
+        <<trait>>
+        +poll_event() Option
+        +wait_event(timeout) Option
+    }
+    class FontLocator {
+        <<trait>>
+        +font_dirs() Vec
+        +locate(candidates) Option
+    }
+    class TlsProvider {
+        <<trait>>
+        +connect(host, port) Result
+        +name() str
+    }
+    class TlsStream {
+        <<trait>>
+        +alpn() Option
+    }
+
+    class Window {
+        +open(title, width, height) Result
+        +client_size() Size
+        +present(canvas) void
+        +set_title(title) void
+        +set_cursor(cursor) void
+        +repaint() void
+        +read_pixel(x, y) Option
+        +poll_event() Option
+    }
+    class Event {
+        <<enumeration>>
+        Resize
+        MouseMove
+        MouseDown
+        MouseWheel
+        Key
+    }
+    class Key {
+        <<enumeration>>
+        Up
+        Down
+        PageUp
+        PageDown
+        Home
+        End
+        Escape
+        Back
+        Forward
+        Reload
+        HomePage
+    }
+    class Cursor {
+        <<enumeration>>
+        Arrow
+        Hand
+    }
+    class PlatformError {
+        <<enumeration>>
+        Unsupported
+        PermissionDenied
+        Io
+        Other
+    }
+    class Win32Backend
+    class StubBackend
+    class X11Backend
+    class SchannelProvider
+
+    Window *-- WindowBackend : inner
+    Window ..|> EventSource : 门面实现
+    WindowBackend ..> Event
+    WindowBackend ..> Cursor
+    EventSink ..> Event
+    Win32Backend ..|> WindowBackend
+    StubBackend ..|> WindowBackend
+    X11Backend ..|> WindowBackend
+    Win32Backend ..|> EventSink
+    X11Backend ..|> EventSink
+    TlsProvider ..> TlsStream
+    TlsProvider ..> PlatformError
+    SchannelProvider ..|> TlsProvider
+```
+
+> 同源文件：`docs/class-diagram.mermaid`（本节类图）。
+
+#### 5.6.2 Rust 签名
+
+```rust
+// crates/zl-platform/src/traits.rs —— L2 平台抽象层，零 unsafe
+use std::time::Duration;
+use zl_paint::Canvas;
+
+/// 平台错误：所有面向用户的文案是简体中文。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlatformError {
+    /// 当前平台/当前构建不支持该能力（例如 Linux 上的 TLS、无桌面会话的窗口）。
+    Unsupported(String),
+    /// 系统拒绝（无权限、无桌面会话、显示服务不可达）。
+    PermissionDenied(String),
+    /// 系统调用失败。
+    Io(String),
+    /// 其他。
+    Other(String),
+}
+impl std::fmt::Display for PlatformError { /* … */ }
+impl std::error::Error for PlatformError {}
+
+/// 窗口后端：把画布放上屏幕，并把系统输入翻译成内核事件。
+///
+/// 线程模型：只能在创建它的线程上使用（Win32 与 X11 的要求均是）。
+pub trait WindowBackend {
+    /// 创建并显示窗口；`width` / `height` 是客户区尺寸（物理像素）。
+    fn open(title: &str, width: u32, height: u32) -> Result<Self, PlatformError>
+    where
+        Self: Sized;
+
+    /// 客户区尺寸（物理像素）。
+    fn client_size(&self) -> (u32, u32);
+
+    /// 把一帧贴到窗口上。
+    fn present(&mut self, canvas: &Canvas);
+
+    /// 设置窗口标题。
+    fn set_title(&mut self, title: &str);
+
+    /// 切换鼠标指针形状。
+    fn set_cursor(&mut self, cursor: Cursor);
+
+    /// 请求系统立即重绘（走系统的重绘路径，用保留的最近一帧上屏）。
+    fn repaint(&mut self);
+
+    /// 读回客户区一个像素的 RGB（物理像素坐标）；越界或被遮挡时返回 `None`。
+    fn read_pixel(&self, x: u32, y: u32) -> Option<[u8; 3]>;
+}
+
+/// 事件汇入点：后端把系统事件翻译后从这里压入。
+pub trait EventSink {
+    /// 压入一个内核事件。
+    fn push(&mut self, event: Event);
+}
+
+/// 事件取出点：窗口后端或测试替身实现。
+pub trait EventSource {
+    /// 取下一个事件；没有就返回 `None`（窗口已关闭时永远 `None`）。
+    fn poll_event(&mut self) -> Option<Event>;
+
+    /// 等待下一个事件，最多等 `timeout`；超时返回 `None`（M6 的内核事件循环用）。
+    fn wait_event(&mut self, timeout: Duration) -> Option<Event>;
+}
+```
+
+```rust
+// crates/zl-platform/src/lib.rs —— 门面：M2 的公开 API 一个不变
+pub struct Window {
+    inner: Box<dyn WindowBackend>,
+}
+
+impl Window {
+    /// 创建并显示窗口。`width` / `height` 是客户区尺寸（物理像素）。
+    ///
+    /// 错误文案是简体中文；无窗口能力时说明**为什么**（缺桌面会话 / 该平台未实现）。
+    pub fn open(title: &str, width: u32, height: u32) -> Result<Window, String> {
+        Ok(Window { inner: open_platform_window(title, width, height).map_err(|e| e.to_string())? })
+    }
+    pub fn client_size(&self) -> (u32, u32) { self.inner.client_size() }
+    pub fn present(&mut self, canvas: &Canvas) { self.inner.present(canvas) }
+    pub fn set_title(&mut self, title: &str) { self.inner.set_title(title) }
+    pub fn set_cursor(&mut self, cursor: Cursor) { self.inner.set_cursor(cursor) }
+    pub fn repaint(&mut self) { self.inner.repaint() }
+    pub fn read_pixel(&self, x: u32, y: u32) -> Option<[u8; 3]> { self.inner.read_pixel(x, y) }
+}
+
+impl EventSource for Window {
+    fn poll_event(&mut self) -> Option<Event> { self.inner.poll_event() }
+    fn wait_event(&mut self, timeout: Duration) -> Option<Event> { self.inner.wait_event(timeout) }
+}
+```
+
+> `Window::poll_event` 目前是 `Window` 的固有方法（M2 已有，`zhulong::run_window` 直接调用）。P01 落地时**保留固有方法**并让它转发到 `EventSource`，这样 `run_window` 的调用点一行都不用改；`EventSource` 是为 M6 的 `wait_event` 与测试替身准备的扩展点。
+
+```rust
+// crates/zl-platform/src/font.rs —— 字体发现（P02）
+use std::path::PathBuf;
+
+/// 字体定位器：按平台给出系统字体目录与候选策略。
+pub trait FontLocator {
+    /// 系统字体目录，按优先级排列。
+    fn font_dirs(&self) -> Vec<PathBuf>;
+
+    /// 在 `font_dirs()` 里按候选文件名找第一个可用字体。
+    fn locate(&self, candidates: &[&str]) -> Option<PathBuf>;
+
+    /// 回退策略：按家族名扫描目录里的字体文件（Linux 上比文件名候选更可靠）。
+    fn locate_by_family(&self, families: &[&str]) -> Option<PathBuf>;
+}
+
+/// 默认实现：目录表 + 文件名候选 + 家族名回退，按平台选表。
+pub struct SystemFontLocator;
+
+/// 按平台选的字体目录候选（含 Linux 的 fontconfig 约定目录）。
+pub const FONT_DIRS_LINUX: &[&str] = &[
+    "/usr/share/fonts", "/usr/local/share/fonts", "/usr/share/fonts/truetype",
+    "/usr/share/fonts/opentype", "~/.local/share/fonts", "~/.fonts",
+];
+pub const FONT_CANDIDATES_LINUX: &[&str] = &[
+    "wqy-microhei.ttc", "wqy-zenhei.ttc", "NotoSansCJK-Regular.ttc",
+    "SourceHanSansSC-Regular.otf", "DroidSansFallbackFull.ttf",
+    "DejaVuSans.ttf", "LiberationSans-Regular.ttf",
+];
+```
+
+```rust
+// crates/zl-net/src/tls.rs —— TLS 抽象（P06）：纯逻辑，零 unsafe、零平台分支
+use std::io::{Read, Write};
+
+/// 加密流：HTTP 层只认它，不认任何具体 TLS 实现。
+pub trait TlsStream: Read + Write {
+    /// 协商出的 ALPN 协议；没有则 `None`。
+    fn alpn(&self) -> Option<&str>;
+}
+
+/// TLS 握手错误。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TlsErrorKind {
+    /// 当前平台/当前构建没有可用的 TLS 后端。
+    Unsupported,
+    /// 握手失败（协议、证书、主机名不匹配等）。
+    Handshake,
+    /// 底层 IO 失败。
+    Io,
+    /// 证书不被接受。
+    Certificate,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TlsError {
+    pub kind: TlsErrorKind,
+    /// 简体中文说明。
+    pub message: String,
+}
+
+/// TLS 提供者：注入点。Windows 用 SChannel；Linux 本轮没有实现（返回 `Unsupported`）。
+pub trait TlsProvider: Send + Sync {
+    /// 与 `host:port` 建立 TLS 连接。
+    fn connect(&self, host: &str, port: u16) -> Result<Box<dyn TlsStream>, TlsError>;
+    /// 后端名字（用于日志与错误提示，如「SChannel」「不支持」）。
+    fn name(&self) -> &'static str;
+}
+```
+
+#### 5.6.3 调用时序
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant S as BrowserShell (zhulong)
+    participant L as FontLocator (zl-platform)
+    participant W as Window 门面
+    participant B as WindowBackend
+    participant N as zl_net::HttpClient
+    participant T as TlsProvider
+
+    U->>S: zhulong open page.html
+    S->>L: locate(平台候选表)
+    L-->>S: Some(/usr/share/fonts/.../wqy-microhei.ttc)
+    S->>W: Window::open(title, 1024, 720)
+    W->>W: 选择后端（win32 / x11 / stub）
+    W->>B: WindowBackend::open
+    B-->>W: Ok(后端实例)
+
+    loop 事件循环
+        W->>B: poll_event()
+        B-->>W: Some(Event::MouseDown)
+        W-->>S: Event::MouseDown
+        S->>S: shell.mouse_down → 需要导航
+        S->>N: request("https://…")
+        N->>T: connect(host, 443)
+        alt Windows 且已装 SChannel 后端
+            T-->>N: Ok(Box<dyn TlsStream>)
+            N->>N: 加密收发
+        else Linux（本轮）
+            T-->>N: Err(TlsError{ Unsupported, "当前平台暂不支持 TLS" })
+        end
+        N-->>S: 响应 / NetError
+        S->>S: shell.render(text) → Canvas
+        S->>W: present(&canvas)
+        W->>B: present(canvas)
+        B-->>U: 上屏
+    end
+```
+
+> 同源文件：`docs/sequence-diagram.mermaid`（本节时序图）。
+
+**降级路径（无窗口平台，P07）**：`Window::open` 返回 `Err` → `zhulong` 的 `open` 命令捕获后**不退出**，改为把 `BrowserShell::render` 的画布写成 PNG 并打印路径，提示「当前环境没有图形会话，已改为离屏渲染」。这条路径与 M7 的 Semantic 模式同源（同一个 `Canvas`），因此不是「功能缺失」，而是**换一种交付形态**（详见 R22）。
+
 ---
 
 ## 6. 调用流程
@@ -1200,7 +1718,7 @@ sequenceDiagram
 
 | # | 偏差 / 报告点 | 裁定 | 理由与后续约束 |
 | --- | --- | --- | --- |
-| 1 | B09 表格按指令延后，README 已说明，`table.rs` 未创建 | **接受，本轮范围外** | B09 原优先级即 P2「可延后」，且不阻塞 M2 其余任务：依赖图里 B09 无下游任务，G05 的表格语义提取走 DOM 启发式、不依赖布局表格。README「限制」段与 §4、§7.10 已标注。排期建议见 N16；在补齐前 `table/tr/td` 按普通块级显示、`rowspan/colspan` 不生效属预期 |
+| 1 | B09 表格按指令延后，README 已说明，`table.rs` 未创建 | **接受，本轮范围外** | B09 原优先级即 P2「可延后」，且不阻塞 M2 其余任务：依赖图里 B09 无下游任务，G05 的表格语义提取走 DOM 启发式、不依赖布局表格。README「限制」段与 §4、§7.11 已标注。排期建议见 N16；在补齐前 `table/tr/td` 按普通块级显示、`rowspan/colspan` 不生效属预期 |
 | 2 | 保留 `layout(dom, styles, width, text)`（视口高默认 600），新增 `layout_viewport(...)` | **接受，写入接口约定** | 已核对 `zl-layout/src/lib.rs:1058–1063`：旧签名是 `layout_viewport(..., 600.0, ...)` 的薄封装，M1 调用方零改动；`Page::relayout` 用真实视口高调新签名，固定定位/vh 才正确。约定写入 §5.5(1)：新代码一律用 `layout_viewport`，薄封装只为兼容 |
 | 3 | `overflow:auto/scroll` 只画滚动条占位与裁剪，不提供拖动/容器内独立滚动；页面级滚动由窗口负责 | **满足 B07 原验收，不计偏差；限制记为风险 R14** | B07 原验收只要求「裁剪（`Fragment.clip`）+ `Page::hit_test` 跳过被裁剪区域 + 滚动条先画占位矩形」，**未要求拖动或容器内独立滚动**；三项均已核对落地（`zl-layout/src/overflow.rs`、`zl-paint/src/lib.rs`、`zl-engine/src/lib.rs::hit`）。页面级滚动由 `BrowserShell::wheel/key` 经 `Page::clamp_scroll` 承担，符合设计。用户预期落差（误以为能拖容器内滚动条）写入 R14；是否补真正滚动容器见 N16 |
 | 4 | flex 的 `row-reverse/column-reverse/wrap-reverse` 已解析但布局按正向；`align-self` 未实现 | **接受为已知限制，满足 B06 原验收；记为风险 R15** | B06 原验收只有 row/column、nowrap/wrap、grow、`align-items`、gap，未列 reverse 与 align-self，故按验收为完成。已核对 `zl-css/src/flex.rs` 解析三个 reverse 值、`zl-layout/src/flex.rs` 按 `is_row()` 正向排布且交叉轴只读 `style.align_items`。建议：与 B09 同批在「M2 补齐窗口」处理（reverse 只需反转行内顺序/交叉轴起点，align-self 在交叉轴分支按 item 覆盖，量级小），不新增任务编号、作为 B06 尾部工作；不阻塞 M3，排期见 N16 |
@@ -1223,7 +1741,7 @@ sequenceDiagram
 | C08 | `NetworkContext` | `zl-netctx/src/context.rs`、`src/log.rs` | `request()` 组合 jar → cache → `zl_net::http` → 回写；`ClientIdentity`、`ContextPolicy`、`epoch`、`clear()`；`NetEventLog` | 集成测试：经上下文请求本地服务器两次，第二次带 Cookie；`clear()` 后不带（N-A5） | C04 C07 C06 |
 | C09 | 注册表与绑定策略 | `zl-netctx/src/registry.rs`、`tests/isolation.rs` | 创建/销毁（清存储 + tombstone）/克隆；`check_bind`：同主体 OK、AI 绑定人的 → `NeedsApproval`、程序默认 `Deny`；AI 创建 Task 时默认分配全新上下文（依赖 Q10） | N-A1/N-A2 测试；销毁后 `get` 返回 `None`；跨主体绑定被拒 | C08 |
 | C10 | 内核雏形与文档加载器 | `zl-kernel/src/lib.rs`、`src/kernel.rs`、`src/loader.rs`；`zhulong/src/lib.rs`、`src/main.rs` | `Kernel` 骨架（时钟、主体表、上下文表）；`DocumentLoader::load(ctx, url) -> LoadedDocument{bytes, final_url, content_type}` 支持 `file://` 与 `http://`；`open` 接受 URL | `zhulong open http://127.0.0.1:PORT/` 对本地测试服务器可渲染；点击 `http` 链接可导航；现有命令输出不变 | C09 C03 |
-| C11 | TLS（需批准，N4） | `zl-net/src/tls.rs`、`Cargo.toml` | 方案 A：`rustls` + `ring` 作为可选特性；方案 B：SChannel 经 `win32.rs`。**用户批准前不启动** | `https://` 站点可打开 | C10 + 用户批准 |
+| C11 | TLS（v1.3：已由 **P06** 承接，本行保留为历史追溯、不再单独执行） | `zl-net/src/tls.rs`、`Cargo.toml` | **原设计**：方案 A `rustls`+`ring` 作为可选特性；方案 B SChannel 经 `win32.rs`。**v1.3 裁定**（N4）：抽象先行 + Windows SChannel，Linux 后端后置；实现细节见 §7.10 的 P06 | `https://` 站点可打开（**仅 Windows**；Linux 给出「当前平台暂不支持 TLS」） | C10 + 用户批准 |
 
 ### 7.4 M4 增量
 
@@ -1325,7 +1843,33 @@ sequenceDiagram
 | I04 | 断线处理 | `zl-kernel/src/node_server.rs`、`zl-sched/src/runner.rs` | 断线 → Task `Paused`；恢复后继续 | S-A7：模拟断连后状态可恢复 | I03 |
 | I05 | 多节点选择（P2） | `zl-sched/src/placement.rs` | 按约束选择节点：数据本地性、上下文所在节点、负载 | S-A8：约束满足的测试 | I03 |
 
-### 7.10 任务依赖图
+### 7.10 跨平台适配任务（P 段，v1.3 新增）
+
+**定位**：P 段是**跨平台与国产操作系统适配**的独立任务线，字母 `P` 取自 Platform。它不属于 M1–M9 任一里程碑，而是**横切**的：P01–P07 是 M3 批次 B/C 里的「地基」，P08–P10 是随之而来的护栏与验证，P11 是独立立项。
+
+**批次归属（给工程师）**：P01、P04 与批次 B 同批；P02、P05、P06 与批次 C 同批（或紧随）；P07 与批次 C 同批；P08、P09、P10 在 M3 收尾前完成；P11 只出设计文档。
+
+| 编号 | 任务 | 涉及文件 | 要做的事 | 验收 | 依赖 | 批次 |
+| --- | --- | --- | --- | --- | --- | --- |
+| P01 | **平台层 trait 抽象与三层分层** | `zl-platform/src/lib.rs`、`src/traits.rs`、`src/win32.rs`、`src/stub.rs` | ① 新增 `PlatformError`、`WindowBackend`、`EventSink`、`EventSource`（§5.6.2 签名）；② `Window` 改为门面 + `Box<dyn WindowBackend>`，**七个公开方法与 `Window::open` 的返回类型 `Result<Window, String>` 一个不变**；③ `win32.rs` 改为 `WindowBackend` 的实现，`stub.rs` 改为「无窗口降级后端」；④ 后端选择集中在**一个** `#[cfg]` 函数里；⑤ 修订 `zl-platform/src/lib.rs` 的 crate 级文档措辞（「唯一含有 unsafe 的 crate」仍然成立，但「unsafe 全部封闭在私有的 win32 模块里」要改成「封闭在平台实现层文件内，白名单见 §9.6」）；⑥ `zhulong` 与 `zl-platform` 的现有调用点**零改动** | 现有 339 个测试全绿；`zhulong/tests/browser_shell.rs` 不改一行通过；新增单测：`Window::open` 在 stub 后端返回**含原因**的中文错误；`EventSource::poll_event` 与 `Window::poll_event` 行为一致 | — | **B** |
+| P02 | **字体发现跨平台化** | `zl-platform/src/font.rs`、`zhulong/src/lib.rs`、`zhulong/tests/`（字体相关测试） | ① `FontLocator` trait + `SystemFontLocator`；② 按平台的目录表：Windows `%WINDIR%\Fonts`、`%LOCALAPPDATA%\Microsoft\Windows\Fonts`；Linux `/usr/share/fonts`（含 `truetype/`、`opentype/` 子目录）、`/usr/local/share/fonts`、`~/.local/share/fonts`、`~/.fonts`、`$XDG_DATA_HOME/fonts`；③ 候选表按平台分（Windows 名单原样保留；Linux 名单见 §5.6.2）；④ 回退策略：文件名候选失败后，按**家族名**扫描目录（读 `name` 表）匹配「思源黑体/Source Han Sans/Noto Sans CJK/文泉驿/黑体」等；⑤ `zhulong::system_font_dirs()` 与 `FONT_CANDIDATES` **迁到 `zl-platform`**，本 crate 用 `pub use` 再导出（调用点与签名不变） | 单测：Windows 目录表含 `%WINDIR%\Fonts`；Linux 目录表含 `/usr/share/fonts` 与 `~/.fonts`；`~` 展开正确；候选表在两个平台各含已知字体名；`zhulong::system_font_dirs()` 与 `FONT_CANDIDATES` 仍可从 `zhulong` 命名空间访问（编译期断言） | P01 | **C** |
+| P03 | **CFF/OTTO 轮廓支持**（Linux 中文字体可用性的前提） | `zl-text/src/cff.rs`、`zl-text/src/lib.rs`、`zl-text/tests/`、`crates/zhulong/src/lib.rs` | `zl-text` 现只支持 glyf 轮廓（`TrueTypeFont`）。Linux 上最常见的中文字体 **Noto Sans CJK / 思源黑体的 OTC/OTF 发行版是 CFF 轮廓**，当前加载会失败 → 中文全是方框。新增 `cff.rs`：CFF INDEX / charstrings / subrs 解析、二次贝塞尔展平；`Font` 门面按 sfnt 版本（`0x00010000`/`true` → glyf，`OTTO` → CFF）自动选解析器；**保留 `TrueTypeFont` 的公开 API 不变**（`from_bytes/from_shared/from_face/from_file/face_count`） | 单测：合成的最小 CFF 字体可加载并渲染出字形（夹具生成器，遵循 §9.9 的「零依赖程序化夹具」约定）；`OTTO` 文件返回**可读错误**而非 panic；现有 339 个测试全绿 | P01 | **C** |
+| P04 | **路径、URL 与数据目录跨平台** | `zl-platform/src/path.rs`、`zl-net/src/url.rs`、`zhulong/src/lib.rs`、`zhulong/src/main.rs` | ① `file://` ↔ 路径双向转换：`file:///C:/x`（Windows 盘符）、`file:///home/u/x`（Linux）、`file://server/share`（UNC）；② 相对路径 `..`/`.` 归一与百分号解码；③ `resolve_link` 改走跨平台解析（现实现只做 `parent().join(href)`，在 Linux 上对 `file://` 链接会拼出错误路径）；④ 数据目录：`%LOCALAPPDATA%\zhulong\`（Windows）/ `$XDG_DATA_HOME/zhulong`（Linux，缺省 `~/.local/share/zhulong`），`ZHULONG_DATA_DIR` 覆盖（§9.8）；⑤ 核对 HTML 文本节点里的 `\r\n` 是否产生双空格 | 单测：`file://` 三种形态往返一致；`..` 归一；`%20`/`%E4%B8%AD` 解码；数据目录在两个平台的取值（含 `XDG_DATA_HOME` 未设置时的缺省）；`resolve_link` 对 `file://` 与相对链接给出预期路径；现有 `zhulong` 测试全绿 | P01 | **B** |
+| P05 | **GB18030 / GBK 字符集** | `zl-net/src/charset.rs`、`zl-net/tests/`（字符集测试）、`zl-platform/src/font.rs`（家族名匹配用） | `charset.rs` 现只有 UTF-8（容错）/UTF-16 BOM/windows-1252。国内站点与国产 OS 的本地 HTML 仍大量使用 GB2312/GBK/GB18030。实现 GBK 双字节 + GB18030 四字节扩展的解码（表用仓库内程序化生成器产出，遵循 §9.9 约定；备选方案见 N18） | 单测：GBK 常用字（中文/标点/全角）解码正确；GB18030 四字节序列解码正确；`Content-Type: text/html; charset=gb2312` 的响应按 GB18030 解码且不乱码；非法字节按容错策略处理（替换字符，不 panic） | P01 | **C** |
+| P06 | **TLS Provider 抽象 + Windows SChannel 后端** | `zl-net/src/tls.rs`、`zl-net/src/tls/schannel.rs`、`zl-net/src/http.rs`、`zl-net/Cargo.toml`、`zl-platform/src/schannel.rs`、`zl-platform/src/lib.rs` | ① `zl-net/src/tls.rs` 定义 `TlsProvider` / `TlsStream` / `TlsError` / `TlsErrorKind`（§5.6.2）；② `zl-platform/src/schannel.rs` 实现 SChannel FFI（`#![allow(unsafe_code)]`，`AcquireCredentialsHandle` / `InitializeSecurityContext` / `EncryptMessage` / `DecryptMessage` / `QueryContextAttributes`），**`unsafe` 只在这个文件**；③ `zl-net/src/tls/schannel.rs` 写适配器（零 `unsafe`）；④ `HttpClient` 增 `set_tls_provider(Box<dyn TlsProvider>)`，`HttpClient::new()` 行为不变；⑤ **Linux 后端本轮明确报错**：`TlsErrorKind::Unsupported` + 简体中文说明「当前平台暂不支持 TLS」；⑥ `https://` 在无 provider 时返回同样的 `Unsupported`（而不是 panic） | 单测：Linux/无 provider 路径返回 `Unsupported` 且消息含「暂不支持 TLS」；`HttpClient` 未装 provider 时 `https://` 请求返回该错误；Windows 上用本机自签证书起一个 TLS 测试服务器完成一次握手（可用 `schannel` 做客户端、服务端用自签证书；**该测试标 `#[ignore]`**，需要证书）；现有测试全绿 | P01 C10 | **C** |
+| P07 | **无窗口平台的 headless 降级路径** | `zhulong/src/main.rs`、`zhulong/src/lib.rs`、`zl-platform/src/stub.rs` | 服务器版国产 OS、容器、CI 里没有 X11/Wayland 桌面会话。`Window::open` 失败时，`zhulong open` **不退出**，改为把 `BrowserShell::render` 的画布写成 PNG 并打印路径 + 说明；CLI 增加 `--headless` 显式开关 | 测试：无窗口后端时 `open` 命令产出 PNG 且退出码为 0；错误提示是简体中文且说明「当前环境没有图形会话，已改为离屏渲染」；有桌面会话时行为与 M2 完全一致（现有 `browser_shell` 测试不变） | P01 P04 | **C** |
+| P08 | **跨平台静态检查护栏** | `scripts/check_platform.sh`、`Cargo.toml`（`[workspace.metadata]` 或 Makefile）、CI 配置 | 落地 §3.4.6 的四条规则：`unsafe` 边界白名单、平台分支边界（`cfg(target_os`/`cfg(windows)`/`cfg(unix)`/`cfg(target_family`）、`cargo tree` 白名单、平台环境变量字面量。零第三方依赖（`grep`/`find`）；退出码 0 = 通过，1 = 违规并打印**文件:行号:内容** | 脚本对**故意违规的样例**（放在 `scripts/testdata/`，不进 crate 编译）返回 1；对当前仓库返回 0；`cargo test` 前置钩子与 CI 各跑一次 | P01 | **M3 收尾** |
+| P09 | **Linux / 国产 OS 构建目标与 CI 矩阵** | `rust-toolchain.toml`、CI 配置、`docs/12-build-targets.md` | ① 目标三元组：`x86_64-unknown-linux-gnu`（直接支持）、`aarch64-unknown-linux-gnu`（鲲鹏/飞腾，需 `aarch64-linux-gnu-gcc`）、`x86_64-unknown-linux-musl`（静态链接，利于国产环境离线部署，需 `musl-tools`）、`loongarch64-unknown-linux-gnu`（龙芯，需 `loongarch64-linux-gnu-gcc`，Rust 1.74+ 官方 tier-2）；② 说明「零第三方依赖」带来的交叉编译优势：只需 `rustup target add` + 一个 C 链接器，**无需 vendoring 依赖、无需联网拉包**；③ CI 矩阵：`windows-latest` / `ubuntu-latest` / musl 容器 / `aarch64` 交叉编译（只编不跑）；④ 记录每个目标的工具链依赖与验证状态 | `cargo build --target x86_64-unknown-linux-gnu` 与 `--target x86_64-unknown-linux-musl` 成功；`aarch64` 与 `loongarch64` 交叉编译成功（CI）；`docs/12-build-targets.md` 列出每个目标的工具链前置与状态；**本项目当前不含任何第三方 crate，因此 `Cargo.lock` 在所有目标上不变** | P08 | **M3 收尾** |
+| P10 | **渲染基线跨机一致性复核** | `zhulong/tests/render_regression.rs`、`zhulong/tests/snapshots/*.png`、`docs/12-build-targets.md` | B10 的 10 张 PNG 基线固定用仓库内夹具字体 `zl-text/tests/fixtures/tiny.ttf`（程序化生成，中文是方框），**与系统字体无关** → 理论上跨机逐字节一致。在 Linux CI 上跑同一套基线，验证：(a) 浮点/字形度量是否真的跨平台一致；(b) PNG 编码是否逐字节一致；(c) 若不一致，是布局差异还是编码器差异 | Linux CI 上 `render_regression` 通过（或产出一份**明确的差异清单**：哪些页、哪些像素、差异原因）；若 PNG 编码不一致，改用「解码后逐像素比较」口径并记录到 §9.9 | P09 | **M3 收尾** |
+| P11 | **X11 后端立项（只出设计，不在本轮实现）** | `docs/13-x11-backend-design.md` | ① 目标形态：X11 only，还是 XWayland 兼容层优先（见 N20、R24）；② 依赖：`libX11`（`x11` crate 需批准，或手写 FFI 约 800–1200 行 `unsafe`，与 §2.3 同一模式）；③ 与 `WindowBackend` trait 的逐方法映射表（`open` → `XOpenDisplay`+`XCreateWindow`、`present` → `XPutImage`、`poll_event` → `XNextEvent`、`read_pixel` → `XGetImage`）；④ Wayland 原生后端的取舍（wlroots/wayland-client，需批准）；⑤ 与现有 `win32.rs` 的差异清单（DPI/缩放、字体、光标主题、键盘布局 XKB）；⑥ 独立里程碑的任务拆分与工时估算 | 产出一份设计文档 `docs/13-x11-backend-design.md`，含 trait 映射表、依赖选项（自研 FFI vs 第三方 crate，需用户批准）、工时估算与里程碑建议；**本轮不写任何 X11 代码** | P01 | **立项（独立里程碑）** |
+
+#### P 段的三点说明
+
+1. **为什么 P03（CFF）优先级这么高**：它是「Linux 上中文能不能显示」的**唯一决定因素**。Noto Sans CJK 与思源黑体的官方 OTC/OTF 发行版都是 CFF 轮廓，当前 `zl-text` 只支持 glyf → 即使字体文件在 `/usr/share/fonts` 里，也会加载失败并回退到 5×7 点阵字体 → 中文全是方框。Debian/Ubuntu 的 `fonts-wqy-microhei`、`fonts-wqy-zenhei`（文泉驿）是 TrueType 轮廓，可作为过渡期兜底，因此 `FONT_CANDIDATES_LINUX` 把它们排在最前。
+2. **P02 与 P03 的关系**：P02 让内核**找到**字体，P03 让内核**读得懂**字体。两者缺一不可；只做 P02 会在 Linux 上得到「找到了但加载失败」的假象。
+3. **P08 是所有 P 任务的护栏**：它把「平台分支只允许出现在 `zl-platform/src/` 下」和「`unsafe` 只允许出现在平台实现层文件内」从口头约定变成 CI 里的**可执行断言**。P08 之前，P01 的三层分层只是文档；P08 之后才是**可回归的约束**。
+
+### 7.11 任务依赖图
 
 ```mermaid
 flowchart LR
@@ -1452,9 +1996,26 @@ flowchart LR
         I02 --> I03 --> I04
         I03 --> I05
     end
+    subgraph P[P 跨平台适配 · v1.3 新增]
+        P01 --> P02
+        P01 --> P03
+        P01 --> P04
+        P01 --> P06
+        P01 --> P07
+        P01 --> P11
+        P04 --> P07
+        P01 --> P08 --> P09 --> P10
+        C10 --> P06
+        C02 --> P04
+        C03 --> P05
+        P01 --> P05
+        A05 --> P10
+    end
 ```
 
-> **v1.2 图注（已落地部分）**：M2 子图中 `B09` 用虚线连 `B01`，表示「前置仍在、本轮不实现、排期见 N16」，不阻塞 M3 及任何下游；`table.rs` 未创建。`B12`（最小浏览器外壳）为 v1.2 追记，依赖 flex/溢出/小属性/回归基线（B06 B07 B08 B10），本轮已完成；它是演示外壳而非任务中心，与 M5 的 E17 边界见 §2.8。A01–B12 中除 B09 外均已落地；C 系列起为未来任务。
+> **v1.3 图注**：M2 子图中 `B09` 用虚线连 `B01`，表示「前置仍在、本轮不实现、排期见 N16」，不阻塞 M3 及任何下游；`table.rs` 未创建。`B12`（最小浏览器外壳）为 v1.2 追记，依赖 flex/溢出/小属性/回归基线（B06 B07 B08 B10），已完成；它是演示外壳而非任务中心，与 M5 的 E17 边界见 §2.8。A01–B12 中除 B09 外均已落地；C 系列起为未来任务。
+>
+> **P 段（跨平台）**：P01 是所有 P 任务的根（平台层 trait 抽象）。P06 依赖 C10（`NetworkContext` 需要能装 TLS provider），P04 依赖 C02（URL 解析提供 `file://` 的解析基础），P05 挂在 C03（字符集）旁但实际由 P01 起步——P05 与 C03 是**同一条线上的两半**（C03 做 ASCII 系字符集，P05 做 GB 系）。P08 是护栏，挂在 P01 之后；P09（构建目标）依赖 P08（CI 里要跑护栏）；P10（基线复核）依赖 P09（要在 Linux CI 上跑）。P11 只依赖 P01，是**独立立项**的实现型里程碑。
 
 ---
 
@@ -1465,7 +2026,8 @@ flowchart LR
 | 用途 | 推荐候选 | 引入的任务 | 含原生代码 | 替代方案 | 备注 |
 | --- | --- | --- | --- | --- | --- |
 | JS 引擎 | `boa_engine` 0.22（纯 Rust） | F06 | 预计无（**需 `cargo tree` 核实**；ICU 数据为可选特性，关闭） | QuickJS（C，需 FFI → 第二个 `unsafe` 文件）/ V8（C++）/ 自研（不推荐） | MSRV：crates.io 标注 1.91.0（Boa 仓库 workspace 自身要求 ≥ 1.95 / edition 2024），本机 1.100 满足；`Context` 非 `Send`、无跨线程中断（§2.9）；0.x 有破坏性变更，用 `zl-js` trait 隔离并钉版本 |
-| TLS | A）`rustls` + `ring`（或 `aws-lc-rs`） | C11 | **有**（`ring` 含 C/汇编） | B）Windows SChannel 经 `win32.rs`（零依赖、约 400 行 `unsafe`、仅 Windows）；C）RustCrypto 纯 Rust 组合（性能与维护状态未核实） | 推荐 A：成熟、跨平台；`unsafe` 全在依赖内部，不违反 Q8 |
+| TLS | A）`rustls` + `ring`（或 `aws-lc-rs`） | P06（后置） | **有**（`ring` 含 C/汇编） | B）Windows SChannel 经 `zl-platform/src/schannel.rs`（零依赖、约 400 行 `unsafe`、仅 Windows） | **v1.3 裁定（N4）**：本轮走 B（用户已批「抽象先行 + Windows SChannel」），A 后置到跨平台 TLS 方案单独批准时再做。Linux 本轮返回「当前平台暂不支持 TLS」（有意识的取舍，不是遗漏） |
+| GB18030 字符集（可选） | `encoding_rs`（纯 Rust，含 GBK/GB18030/GB2312） | P05（备选） | 无 | 自研解码表（仓库内程序化生成器产出，遵循 §9.9 约定） | 备选见 N18：`encoding_rs` 是纯 Rust、不含原生代码，与零依赖原则的冲突比 `ring` 小得多，但会引入第一个第三方 crate；本轮倾向自研 |
 | Wasm 运行时 | `wasmi`（纯 Rust 解释执行） | H05 | 无 | `wasmtime`（含 JIT，体积大）/ 自研解释器（不推荐） | 先正确与隔离，后速度 |
 | 图片解码（P2，未排期） | `image` + 纯 Rust 解码器（`zune-jpeg` 等） | 未排期 | 可选纯 Rust | 自研 PNG（有 `zl-inflate` 后约 300 行） | 只影响 `<img>` 与 R-L2-b |
 | DNS（可选） | `hickory-dns` | 未排期 | 无 | `std::net::ToSocketAddrs`（v1 采用） | 仅在需要 DoH/自定义解析时申请 |
@@ -1530,10 +2092,16 @@ flowchart LR
 
 ### 9.6 `unsafe` 与依赖的边界
 
-- 自家 crate 一律 `#![forbid(unsafe_code)]`；唯一例外 `crates/zl-platform/src/win32.rs`（`#![allow(unsafe_code)]`）。新增系统调用只加在这个文件里（§2.3），通过 `quota.rs` 等安全模块暴露。
+- 自家 crate 一律 `#![forbid(unsafe_code)]`；**唯一例外是 `crates/zl-platform/src/` 下的平台实现层文件**。当前白名单：`win32.rs`（窗口 + 配额）、`schannel.rs`（P06 的 SChannel FFI）；`x11.rs` 为 P11 立项后新增，届时才进白名单。`stub.rs`、`quota.rs`、`font.rs`、`traits.rs`、`tls.rs`（抽象层）、`path.rs` 等**安全模块不得出现 `unsafe`**，它们只写安全代码并通过 trait 暴露能力（§3.4.2、§5.6.2）。每个后端文件自己写 `#![allow(unsafe_code)]`（覆盖 crate 根的 `#![deny(unsafe_code)]`，现有 `win32.rs` 已是这个做法），文件头注明「平台实现层，unsafe 封闭于此」。
 - 第三方依赖内部不受本规则约束（Q8），但优先选纯 Rust、无原生代码的候选；每一项记录在 `docs/dependencies.md`（M3 起建立）。
-- CI 检查：`cargo tree` 中只允许白名单包；`grep -r "unsafe" crates/` 只允许命中 `win32.rs`。
+- **CI 检查（v1.3 修订）**：由 P08 落地为 `scripts/check_platform.sh`，四条规则（详见 §3.4.6）：
+  1. **`unsafe` 边界**：扫描 `crates/**/*.rs`，除白名单文件外出现 `unsafe` 关键字即失败；白名单 = `crates/zl-platform/src/{win32,schannel,x11}.rs`。
+  2. **平台分支边界**：除 `crates/zl-platform/src/` 下的文件外，出现 `cfg(target_os` / `cfg(windows)` / `cfg(unix)` / `cfg(target_family` 即失败。
+  3. **第三方依赖**：`cargo tree` 中只允许白名单包（当前为空）。
+  4. **平台环境变量**：除 `zl-platform/src/font.rs` 与 `zl-platform/src/path.rs` 外，出现 `"WINDIR"` / `"LOCALAPPDATA"` / `"XDG_DATA_HOME"` / `"HOME"` 等字面量即失败。
+  违规时打印**文件:行号:内容**，退出码 1。CI 与本地 `cargo test` 前置各跑一次。
 - **开发期循环依赖**：集成测试可以在 `[dev-dependencies]` 里依赖下游的自家 crate（例：`zl-text` 的测试用 `zl-paint::Canvas` 验证合成颜色，而 `zl-paint` 依赖 `zl-text`），前提是该依赖**只**出现在 `dev-dependencies`，不进 `[dependencies]`。dev-dependency 不参与传递、不影响发布依赖图与 `Cargo.lock`；依赖方向的检查以 `cargo tree -e normal`（不含 dev）为准。现状只有 `zl-text → zl-paint` 一处（A03 验收），新增需在任务表里写明理由。
+- **v1.3 新增的依赖方向说明**：`zl-net` 因 P06 新增对 `zl-platform` 的依赖（向下依赖，方向正确），代价是传递引入 `zl-paint`/`zl-text`（**仅编译期**，无运行时开销、无第三方包）。本轮接受；若将来编译时间成为问题，可在 `zl-platform` 引入一个平台本地的 `Frame { width, height, pixels }` 类型，把 `zl-paint` 依赖从平台抽象里摘掉（清理项，不在本轮范围）。
 
 ### 9.7 线程模型
 
@@ -1544,7 +2112,7 @@ flowchart LR
 
 ### 9.8 数据目录
 
-- 根目录：`%LOCALAPPDATA%\zhulong\`（Windows；其他平台 `~/.local/share/zhulong/`），可用 `ZHULONG_DATA_DIR` 覆盖（测试必设）。
+- 根目录：`%LOCALAPPDATA%\zhulong\`（Windows）；`$XDG_DATA_HOME/zhulong/`，`XDG_DATA_HOME` 未设置时取 `~/.local/share/zhulong/`（Linux 与国产 OS）；可用 `ZHULONG_DATA_DIR` 覆盖（测试必设）。**取值逻辑集中在 `zl-platform/src/path.rs` 的一个函数里**，其他 crate 不直接读平台环境变量（§3.4.6 第 4 条规则）。
 - 布局：`netctx/<id>.json`（网络上下文导出与计数器）、`kb/<principal>/<ns>.jsonl`、`exports/<task_id>/`（CLI 导出默认位置）。见 N6。
 
 ### 9.9 测试约定
@@ -1560,6 +2128,11 @@ flowchart LR
 - **人工展示与截图的字体口径（v1.2）**：`output/browser.png`、`output/*.png` 及人工渲染允许用系统 simhei 等 TrueType 字体让中文正常显示（CLI `--font` 或候选表自动选；见 `resolve_text_engine`）；这与回归基线的夹具字体是两条互不混用的口径——**不要把人工截图覆盖进 `tests/snapshots/`**，也不要用系统字体跑 `render_regression`。
 - **浏览器外壳测试（B12，v1.2 追加）**：`crates/zhulong/tests/browser_shell.rs` 用 `BitmapFont`（确定性）验证工具栏像素、内容视口高 = 窗口高 − `TOOLBAR_HEIGHT`、历史导航、快捷键、按钮命中与 `shell_canvas` 复用；`WRITE_BROWSER_SHOT=1` 时改用系统字体把首页外壳写到 `output/browser.png` 供人工查看（该图不入快照比对）。需要桌面会话的窗口上屏测试仍标 `#[ignore]`。
 - **QA 复核与修正后的基线（v1.2 追加）**：QA 独立测试 67 例（`crates/zl-layout/tests/qa_m2.rs` 47 例 + `crates/zhulong/tests/qa_m2_shell.rs` 20 例）；工程师在 `5f55ebf` 修复 10 条源码缺陷后全仓 281 测试 / 0 失败 / 1 忽略。被修正的断言以新基线为准：`zl-layout/src/lib.rs` 的 `whitespace_between_blocks_takes_no_space` 期望文档高度由错误的 **96** 改为 **80**（两个 `<p>` 的 UA 外边距合并 + 父首尾合并后的真实高度）；受影响的 3 张 B10 快照为 `index.html.png`、`m2-flex.html.png`、`m2-position.html.png`，已随修复提交更新。**约定**：旧断言 96 是错误基线，不要因测试失败把它改回去；任何布局改动若触碰这 3 张快照，用 `UPDATE_SNAPSHOTS=1` 显式更新并说明几何原因。
+- **跨平台测试约定（v1.3 追加，P08/P10）**：
+  - **平台相关测试一律可跳过**：找不到系统字体、没有桌面会话、没有目标平台工具链时，测试**自行跳过并打印原因**，不算失败（延续上面「依赖机器环境的测试」的口径）。反例：因 `unsafe` 边界护栏失败 → **算失败**，必须修。
+  - **渲染基线跨机一致**：B10 的 PNG 基线固定用仓库内程序化夹具字体 `zl-text/tests/fixtures/tiny.ttf`，与系统字体、平台、字体配置无关，因此**理论上跨机逐字节一致**。P10 在 Linux CI 上复核这一点：若 PNG **编码器**输出不一致（例如 zlib 版本差异），把比较口径改为「解码后逐像素比较」，并把这条口径写进本节；**布局差异则一律算回归**，必须定位到具体几何原因。
+  - **平台分支的测试位置**：凡涉及 `cfg` 的测试代码必须放在 `zl-platform` 自己的 `#[cfg(test)]` 模块或 `crates/zl-platform/tests/` 里；其他 crate 的测试不得出现平台分支（否则在另一个平台上编译不过）。
+  - **跨平台基线夹具**：字体夹具（`tiny.ttf`）与未来的 CFF 夹具（P03）都用仓库内程序化生成器产出，不含任何第三方或有许可问题的文件（沿用 A03 的约定）。
 
 ### 9.10 布局几何与绘制层级约定（v1.2 追加，`5f55ebf` 修复后）
 
@@ -1600,19 +2173,29 @@ QA 复核暴露的 10 条缺陷多数源于「同一份几何被多处按不同�
 | R19 | **浮动撑高父容器用 clearfix 式默认，而非 CSS 2.1 非 BFC 的 0 高度**（M2，裁定 11；QA 复核后固化） | 与 CSS 2.1 规范有出入：期望父容器塌陷为 0 的页面会看到更高父盒；但避免了对本地页常见的「浮动内含块」塌陷与重叠 | M2 及其后引入 BFC 概念之前按此默认（`qa_float_expands_parent_height_by_m2_clearfix_default` 断言父高 = 浮动高）；若将来贴近规范，须先定义哪些父盒建立 BFC，并同步更新 B10 快照与该 QA 断言。与 R18（绕排宽度近似）是两个独立维度，分别跟踪 |
 | R20 | **多层外边距合并采用逐对合并，正负混合时与 CSS 的「整组合并」可能相差数像素**（M2，QA 定向验证发现，属既存近似） | 例如 collapse(20, −5, 10)：CSS 整组合并得 15，M2 逐对合并得 20，差 5px | M2 接受该近似；负边距在多层嵌套里较罕见，影响面小。若将来出现实际偏差案例，再改为按整组边距一次性合并（需重跑 B10 基线） |
 | R21 | **flex 的 stretch 覆盖 item 的显式交叉轴尺寸**（M2，QA 定向验证发现，属既存行为） | 交叉轴写死宽度的 item（如 `width:10px`）在默认 `align-items:stretch` 下会被拉到容器宽，列向 `flex-wrap` 因此出现列重叠 | M2 接受：需要固定交叉轴尺寸时显式写 `align-items:flex-start`；后续若支持 `align-self`，此项应一并处理 |
+| R22 | **Linux 无窗口后端时的降级路径**（P07） | 国产 OS 服务器版、容器、CI 里没有 X11/Wayland 桌面会话，`zhulong open` 无法开窗口；若直接报错退出，自动化流程会中断 | **按「能力切换」而非「功能缺失」设计**：`Window::open` 的错误必须说明**为什么**（无图形会话）；`zhulong` 捕获后降级为离屏渲染，产出 PNG 并打印路径，退出码 0。这条路径与 M7 的 Semantic 模式同源（同一个 `Canvas`），是内核「Headless 优先」架构的直接兑现——服务器端国产 OS 恰好是 Headless 的主战场，这是**卖点**。真正的缺口是 X11 后端（P11 独立立项） |
+| R23 | **GB18030 / GBK 缺失导致部分中文站点乱码**（P05） | 国内站点与政务/教育/金融页面仍有大量 GB2312/GBK；乱码**不报错**、只显示错字，排障成本高，且容易被误判为「内核渲染有问题」 | P05 补 GB 系解码；`charset=gb2312/gbk` 映射到 GB18030；无法识别时在状态栏**显式提示所用编码**而不是静默容错。范围与实现路线见 N18 |
+| R24 | **Wayland 会话下 XWayland 可用性的假设** | 国产 OS 桌面版有明确 Wayland 倾向；若发行版不提供或默认不启用 XWayland，X11 后端在纯 Wayland 会话里**根本起不来**，而这**不是本项目能控制的假设** | P11 的立项文档必须同时给出「X11 only」「X11 + XWayland 优先」「Wayland 原生（wlroots/wayland-client，需批准）」三条路线并说明各自代价（见 N20）；本轮 P01–P10 **不依赖**任何 Wayland 假设（headless 路径与 X11 无关） |
+| R25 | **国产 OS 的字体授权与体积** | 思源黑体/Noto 是 SIL OFL（可商用、体积大：完整 OTC 约 20 MB+）；文泉驿微米黑/正黑是 GPL+字体例外（可商用但有传染性条款的争议）；麒麟/统信自带字体另有授权条款。**把字体打进产物**会引入许可与体积问题 | **本项目不打包任何字体**：字体一律从系统字体目录发现（§3.5.2），产物只带程序化夹具字体（`tiny.ttf`，自制无许可问题）。若将来要做「自带字体」的离线版，必须先做许可审查并把字体放在独立的、可替换的资源目录里 |
+| R26 | **Linux 下 `unsafe` 边界扩大的审查成本** | X11 后端约 800–1200 行手写 FFI（§7.10 P11），全部是 `unsafe`；审查成本比 514 行的 `win32.rs` 高一个量级，且 X11 的指针生命周期比 Win32 更容易出错（`XImage` 的数据需 `XDestroyImage`，事件缓冲区需释放） | 三层分层把风险**限制在平台实现层目录内**（§3.4.2），P08 的静态检查护栏保证它不会外溢；P11 立项时必须包含「X11 后端的 `unsafe` 专项审查」条目；若改用 `x11` crate（需批准），`unsafe` 就转移到依赖内部（Q8 允许），但会引入第一个第三方 crate——**这是一次「零依赖 vs 审查成本」的权衡，需要用户拍板**（并入 N20） |
+| R27 | **TLS 仅 Windows 可用的阶段性限制**（P06） | M3 的 `https://` 只在 Windows 上可用；Linux 上是清晰的「当前平台暂不支持 TLS」错误。国产 OS 上的联网场景（政务网站几乎全 HTTPS）因此受限 | **有意识的取舍，不是遗漏**（N4 已裁定）：抽象先行保证将来换实现不改调用点。若国产环境需要 HTTPS，触发条件是「用户批准跨平台 TLS 方案（`rustls`+`ring` 或其他）」，届时 `TlsProvider` 的实现替换即可，`zl-net` 的协议层零改动。Linux 上仍可用 `http://` 与本地 `file://` |
+| R28 | **Linux 中文字体多为 CFF 轮廓，当前引擎读不懂**（P03） | Noto Sans CJK / 思源黑体的 OTC/OTF 是 CFF 轮廓，`zl-text` 只支持 glyf → 即使字体文件在 `/usr/share/fonts` 里也会加载失败 → **中文全是方框**。这是「国产 OS 里最可能出问题的三处」之首 | P03（CFF/OTTO 支持）是硬前提，不是可选项；P02 的错误提示必须区分「没找到」与「找到了但格式不支持」；过渡期候选表把文泉驿（TrueType 轮廓）排最前，保证「有字体就能显示中文」 |
+| R29 | **交叉编译与国产 CPU 工具链的可得性**（P09） | `loongarch64` 的 GCC 工具链与 Rust tier-2 支持在 CI 环境里不一定可用；`aarch64` 需要交叉 sysroot；musl 目标在部分发行版上缺 `musl-gcc` | CI 里交叉编译作业**只编不跑**；工具链不可用时**跳过而非失败**（`continue-on-error` + 明确的跳过原因）；`docs/12-build-targets.md` 记录每个目标的工具链前置与验证状态；国产化现场部署的主推目标是 `x86_64-unknown-linux-musl`（静态、自带 glibc 不敏感） |
 
-**主要取舍总结**：① 简单优先——单线程内核、阻塞 IPC、每 Task 一个脚本进程；② 隔离优先——`JsEngine`/`LanguageModel`/`ResourceMeter`/`Transport` 四个 trait 把所有可替换件挡在零依赖 crate 之后；③ 诚实标注——配额、内存、性能凡做不到硬保证的地方都在验收里写明。
+**主要取舍总结**：① 简单优先——单线程内核、阻塞 IPC、每 Task 一个脚本进程；② 隔离优先——`JsEngine`/`LanguageModel`/`ResourceMeter`/`Transport` 四个 trait 把所有可替换件挡在零依赖 crate 之后；③ 诚实标注——配额、内存、性能凡做不到硬保证的地方都在验收里写明；④ **v1.3 新增：跨平台优先——平台能力一律走 trait（`WindowBackend`/`EventSink`/`EventSource`/`FontLocator`/`TlsProvider`），内核层零平台分支、零 `unsafe`；凡本轮做不到的（Linux 窗口、Linux TLS、CFF 轮廓、GB18030）都在风险表里写明「为什么现在不做、什么时候做、由谁拍板」，不留「以后再说」的糊涂账**。
 
 ---
 
 ## 11. 待明确事项（PRD §11 之外，设计中新发现）
+
+**v1.3 说明**：N4 已由用户拍板，改为「已裁定」（TLS 抽象先行 + Windows SChannel，Linux 后端后置），不再是待明确项。R22–R29 与 N18–N21 是本轮跨平台工作带出的新增条目。
 
 | # | 问题 | 为什么现在要定 | 我的建议 |
 | --- | --- | --- | --- |
 | N1 | 是否允许第二个含 `unsafe` 的文件（如 `zl-platform/src/win32_quota.rs`） | `win32.rs` 预计增至约 700 行；若用户选择 QuickJS 则 FFI 必须有新文件 | 暂不拆，仍只在 `win32.rs`；超过 1000 行再议；QuickJS 的 FFI 若采用，单独批准一个文件 |
 | N2 | Task 是否从 M5 起就运行在独立工作进程（硬配额）而不是线程 | 决定 S-A2 能否对内存硬保证，以及 IPC 是否要提前到 M5 | M5 用线程 + 阶段边界检查；M6 脚本进 Job Object；M9 整体进程化。若用户要求 M5 就硬保证，则把 F01–F04（IPC 基础）提前到 M5，M5 工作量约 +30% |
 | N3 | Semantic 模式的**标称视口**默认值 | 影响 `vw/vh`、`innerWidth`、升级后的布局结果 | 1280×800（常见笔记本可视区）；写在 `KernelConfig`，可按 Task 覆盖 |
-| N4 | TLS 路线：`rustls`+`ring`（含原生代码）还是 SChannel（零依赖、仅 Windows、多约 400 行 `unsafe`） | 决定能否开 HTTPS 站点、M7 远端模型 | `rustls`+`ring`：跨平台、成熟、`unsafe` 不进自家代码；SChannel 作为 Windows-only 备选 |
+| N4 | TLS 路线：`rustls`+`ring`（含原生代码）还是 SChannel（零依赖、仅 Windows、多约 400 行 `unsafe`） | 决定能否开 HTTPS 站点、M7 远端模型 | **【v1.3 已裁定】抽象先行 + Windows SChannel，Linux 后端后置。** 用户本轮的原话选项：「TLS 走『抽象先行』：定义 TLS Provider 抽象层（trait），Windows 后端用 SChannel，**Linux 后端本轮留明确报错**，等跨平台 TLS 方案（`rustls`+`ring` 或其他）单独批准后再实现」。**含义**：M3 的 `https://` 只在 Windows 上可用，Linux 上给出清晰的「当前平台暂不支持 TLS」错误——这是**有意识的取舍，不是遗漏**。**边界**：SChannel 的 FFI 放在 `zl-platform`（唯一允许 `unsafe` 的 crate），`zl-net` 只持有 trait 与纯逻辑，「unsafe 不进业务 crate」的边界不变。**后续触发条件**：需要国产环境/ Linux 上的 HTTPS，或用户批准跨平台 TLS 方案时，启动 P06 的后置部分（换 `TlsProvider` 实现，`zl-net` 协议层零改动）。**详见 §3.4.3、§7.10 P06、R27** |
 | N5 | 令牌所需的随机数来源 | 第三方依赖 vs 平台层 `unsafe` | `zl_platform::entropy`（`win32.rs`，约 20 行）；备选 `getrandom`（需批准） |
 | N6 | 数据目录位置与知识库文件布局 | 持久化的网络上下文、知识库、导出都要落盘 | `%LOCALAPPDATA%\zhulong\`，`ZHULONG_DATA_DIR` 可覆盖；布局见 §9.8 |
 | N7 | 脚本访问 DOM 的方式：每次 IPC 往返 vs 内核给脚本进程只读镜像 | 性能与一致性 | v1 用往返（正确、简单），F08 后做基准；超过阈值再做镜像 |
@@ -1626,3 +2209,7 @@ QA 复核暴露的 10 条缺陷多数源于「同一份几何被多处按不同�
 | N15 | 文本引擎何时让 `advance / metrics / shape` 感知 `TextStyle`（真实粗体 / 斜体 face、字距） | 决定 R13 何时消除，以及 M2 布局调用 `advance(text, size)` 的签名要不要现在就留口子 | M2–M4 不动：布局继续调 `advance(text, size)`，`TextStyle` 只到绘制这一步；到需要加载真实粗体 face 时（最早 M5 任务中心，更可能 M8 之后）再加 `shape(text, size, style)` 与对应的 `advance_styled`，`TextStyle` 仍是唯一载体。现在预留只会多一层没人用的参数 |
 | N16 | **M2 补齐窗口的排期**：B09 表格、flex reverse/`align-self`（R15）、真滚动容器（R14）、浮动绕排迭代（R18）何时做 | M2 其余部分已交付，B09 按指令延后；这几项都不阻塞 M3 开工，但越晚做，B10 快照基线更新面越大 | 建议：① B09 与 R15 作为「M2 补齐窗口」排在 **M3 网络之后、M4 增量之前**（M3 不依赖布局表格，且 M4 改布局前先把结构补齐，基线只更新一次）；② R14 真滚动容器工作量较大，单列评估、倾向 M4 之后按需做；③ R18 仅在展示页出现明显不符时再迭代。是否保留补齐窗口由用户拍板，不保留则各项顺延到首次需要时再做 |
 | N17 | **UA `<button>` 居中何时恢复**（R16：先修 `intrinsic_width` 为 `TextAlign::Start` 口径再恢复 `text-align:center`） | 决定 shrink-to-fit 的固有宽口径与按钮默认样式何时对齐 CSS/主流浏览器 | 建议随 R15 的 flex 补齐一并处理（都属于布局测量精度）：把 `intrinsic_width` 按未对齐的文本宽度测量，再给 UA button 规则加回 `text-align:center`，并更新受影响的 B10 快照。M2 维持现状（去掉 center），因 `width:auto` 按钮视觉无差异 |
+| N18 | **GB18030/GBK 的实现路线：自研解码表还是引入 `encoding_rs`**（P05） | 决定是保持「零第三方依赖」还是开第一个白名单；也决定 P05 的工时（自研约 1–1.5 天 + 生成器，第三方约 2 小时） | **倾向自研**：表由仓库内程序化生成器产出（沿用 `gen_tiny_fixture` 的约定，不含第三方数据），保持 `Cargo.lock` 为空；`encoding_rs` 是纯 Rust、不含原生代码，作为「若工期紧张」的备选——它会成为**第一个**第三方 crate，需要按 Q7 单独批准 |
+| N19 | **CFF/OTTO 轮廓支持是否纳入 M3**（P03） | 这是「Linux 上中文能不能显示」的**唯一决定因素**（R28）：不做 P03，Linux 端就只能是方框；而 P03 落在 `zl-text`（M1 已完成的 crate）里，改动面比想象的大（CFF 是一套完整的轮廓格式） | **建议纳入 M3**（P03 与 P02 同批），理由：① 国产 OS 的中文字体几乎全是 CFF 发行版，晚做等于国产化目标延期；② `zl-text` 的接口不变（`TrueTypeFont` 保留，新增 `Font` 门面自动选解析器），对 M2 的布局与 B10 基线零冲击；③ 越晚做，越可能与后续的字体相关需求（斜体、字重）纠缠在一起。**若用户认为 M3 应聚焦网络**，则 P03 顺延到 M4 之前，但需明确接受「Linux 端中文显示为方框」这一已知限制并写进 README |
+| N20 | **Linux 窗口后端的目标形态**：X11 only、X11 + XWayland 优先，还是 Wayland 原生（`wlroots`/`wayland-client`） | 决定 P11 的方向与投入量级（X11 手写 FFI 约 800–1200 行；Wayland 原生更复杂且需第三方 crate）；也决定 R24（XWayland 假设）与 R26（`unsafe` 审查成本） | **建议先只做 X11**（P11 立项文档里对比三条路线），理由：① 国产 OS 桌面版目前仍大量保留 X11 会话与 XWayland 兼容层；② X11 的手写 FFI 与现有 `win32.rs` 同构，可复用审查与测试套路；③ Wayland 原生需要第三方 crate，违背零依赖原则，且wlroots 生态变动快。**Wayland 原生列为独立选项**，待有明确的国产环境验收机器后再排期 |
+| N21 | **国产 OS 的验收环境**：需要在哪几台机器 / 镜像上做实测 | 决定 P02/P03/P07/P09 的验收是否有真实目标；也决定是否需要用户方提供测试机或容器镜像 | 需要用户方明确：① 至少一台国产 OS 桌面机（用于字体与窗口实测）；② 至少一台服务器版或容器环境（用于 headless 实测）；③ 可接受的发行版与版本（例如「统信 UOS 20 / 银河麒麟 V10 / openEuler 22.03」）。在此之前，P 段任务一律以**可跳过的平台相关测试 + 仓库内夹具**方式推进，不阻塞 M3 收尾 |

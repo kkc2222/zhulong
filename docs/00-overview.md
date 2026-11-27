@@ -3,15 +3,16 @@
 | 项目 | 内容 |
 | --- | --- |
 | 日期 | 2026-11-26 |
-| 阶段 | 开发中。M1 文本、M2 布局均已完成，代码基线 **339 测试 / 0 失败 / 1 忽略**（QA 独立 107 例全绿；10 条缺陷修复于 `5f55ebf`，2 条修复于 `449602c`）；M3 网络待开工。M2 的 B09 表格按指令延后，最小浏览器外壳（B12）已落地，偏差裁定共 11 项见 `02-architecture.md` §7.2 |
-| 文档 | `01-prd.md` 产品需求（许清楚）· `02-architecture.md` 架构与任务分解（高见远，v1.2）· 本页 汇总与待决清单（齐活林） |
+| 阶段 | 开发中。M1 文本、M2 布局均已完成，代码基线 **339 测试 / 0 失败 / 1 忽略**（QA 独立 107 例全绿；10 条缺陷修复于 `5f55ebf`，2 条修复于 `449602c`）；M3 网络开工中（批次 A：C01–C07；批次 B：C08–C10 + 跨平台地基；批次 C：C11→P06 TLS）。M2 的 B09 表格按指令延后，最小浏览器外壳（B12）已落地，偏差裁定共 11 项见 `02-architecture.md` §7.2 |
+| 文档 | `01-prd.md` 产品需求（许清楚）· `02-architecture.md` 架构与任务分解（高见远，v1.3）· `class-diagram.mermaid` / `sequence-diagram.mermaid` 平台层图 · 本页 汇总与待决清单（齐活林） |
 
 ## 这轮做了什么
 
 用户把产品从"渲染网页的内核"重新定义为"以 Task 为核心、人和 AI 与程序共用的浏览器"，共九个转向。团队据此产出：
 
 - **PRD**（648 行）：新旧浏览器逐项对比、竞品走到哪一步、Task 生命周期与状态机、执行主体权限矩阵、GUI / Headless / Semantic 三种模式及 Semantic 的升级规则、各子系统需求与验收标准、需求池与里程碑、GUI 线框。
-- **架构设计**（v1.2）：新增 20 个 crate、现有 9 个的改造清单、9 张图、93 项任务（A01–I05，另含 M1 追记 A06、M2 追记 B12；细到文件级）、依赖包清单、跨文件约定、19 条风险（R1–R19）、17 项待明确（N1–N17）。v1.1/v1.2 分别按 M1/M2 已落地代码回写了状态与偏差裁定；v1.2 另补 QA 复核后的布局几何/层级/裁剪约定（§9.10）与第 11 项裁定。
+- **架构设计**（v1.3）：新增 20 个 crate、现有 9 个的改造清单、9 张图、**104 项任务**（A01–I05 共 93 项，另含 M1 追记 A06、M2 追记 B12；**v1.3 新增 P 段 P01–P11 跨平台适配**；细到文件级）、依赖包清单、跨文件约定、**29 条风险**（R1–R29）、**21 项待明确**（N1–N21，其中 N4 已裁定）。v1.1/v1.2 分别按 M1/M2 已落地代码回写了状态与偏差裁定；v1.2 另补 QA 复核后的布局几何/层级/裁剪约定（§9.10）与第 11 项裁定。
+- **跨平台与国产 OS 适配（v1.3 新增）**：把平台层正式拆成**内核层（零平台分支）/ 平台抽象层（trait）/ 平台实现层（唯一允许 `unsafe`）** 三层；新增 `WindowBackend`/`EventSink`/`EventSource`/`FontLocator`/`TlsProvider` 五个 trait；新增 **Linux / 国产 OS 适配矩阵**（统信 UOS、银河麒麟、openEuler、Anolis OS、OpenCloudOS、Deepin）与**构建目标矩阵**（x86_64-gnu / aarch64 / musl 静态 / loongarch64 龙芯）；新任务 P01–P11；新风险 R22–R29；新待明确 N18–N21。
 
 ## 设计主线（一句话）
 
@@ -23,7 +24,7 @@
 | --- | --- | --- | --- |
 | M1 文本 | TrueType 解析与光栅化，中文可显示 —— **已完成**（A01–A05 + A06 追记） | 5（+A06 追记） | 无 |
 | M2 布局 | 外边距合并、定位、浮动、单轴 flex、溢出裁剪、断行机会修正、10 页回归基线、最小浏览器外壳 —— **已完成**（`979b0e7` 交付 → `5f55ebf` 修 QA 的 10 条缺陷 → `449602c` 修 2 条 → `89d67f0` 入库 QA 107 例，339 测试 / 0 失败 / 1 忽略；B09 表格按指令延后；11 项偏差裁定见架构文档 §7.2） | 11 + B12 追记（B09 本轮范围外） | 无 |
-| M3 网络 | HTTP/1.1、URL、网络上下文 v1 —— **下一步开工** | 11 | TLS（待批准，C11） |
+| M3 网络 | HTTP/1.1、URL、网络上下文 v1 —— **开工中**（批次 A：C01–C07；批次 B：C08–C10 + 跨平台地基 P01/P04；批次 C：P02/P03/P05/P06/P07）。**含跨平台地基**：平台层 trait 抽象、字体发现跨平台、路径与 `file://` 跨平台、GB18030、TLS Provider 抽象 + Windows SChannel、无窗口 headless 降级 | 11（C01–C11，C11 由 P06 承接）+ **11（P01–P11）** | 无（TLS 用 Windows SChannel，零第三方；跨平台 TLS 后置） |
 | M4 增量 | 脏集与增量样式/布局/绘制 | 4 | 无 |
 | M5 任务内核 | Task 模型、权限与审批、调度与配额、Headless、任务中心 | 18 | 无 |
 | M6 脚本 | 独立进程 + 自研 IPC + 自研 Web API 绑定 | 15 | JS 引擎（待批准） |
@@ -31,19 +32,34 @@
 | M8 扩展 | 本地 API、MCP、Wasm 组件 | 7 | Wasm 运行时（待批准） |
 | M9 云端 | 节点注册、任务迁移、分布式调度 | 5 | 无 |
 
+## 跨平台与国产操作系统适配（v1.3 新增）
+
+| 项 | 内容 |
+| --- | --- |
+| **分层** | **内核层**（zl-html/dom/css/layout/paint/text/engine 等）零平台分支、零 `unsafe` → **平台抽象层**（`zl-platform`：`WindowBackend`/`EventSink`/`EventSource`/`FontLocator`/`TlsProvider` 五个 trait，零 `extern`）→ **平台实现层**（`zl-platform/src/` 下的 `win32.rs` / `schannel.rs` / 未来的 `x11.rs` / `stub.rs`，**唯一允许 `unsafe`**） |
+| **对 M2 外壳的影响** | **零**：`zl_platform::Window` 的七个方法与 `Window::open` 返回类型 `Result<Window, String>` 一个不变；`Event`/`Key`/`Cursor` 不变；`zhulong::system_font_dirs()` 与 `FONT_CANDIDATES` 迁到 `zl-platform` 后由 `zhulong` 再导出，调用点不变 |
+| **目标发行版** | 统信 UOS（桌面/服务器）、银河麒麟 Kylin（桌面/服务器）、openEuler（含 Embedded）、Anolis OS、OpenCloudOS、Deepin —— 共同点：以 Linux 内核为基（一份源码覆盖全部）、服务器端多为 headless（**与内核 Headless 模式天然契合，是卖点**）、架构多样（x86_64/aarch64/loongarch64） |
+| **最可能出问题的三处** | ① **中文字体「找得到但读不懂」**：Noto Sans CJK / 思源黑体的 OTC/OTF 是 **CFF 轮廓**，当前 `zl-text` 只支持 glyf → 中文全是方框（对策 **P03**）；② **GB18030/GBK 缺失** → 国内站点乱码（对策 **P05**）；③ **无图形会话**（服务器版国产 OS / 容器 / CI）→ 窗口不可用（对策 **P07**：降级为离屏渲染出 PNG，退出码 0，与 M7 Semantic 同源） |
+| **构建目标** | `x86_64-unknown-linux-gnu`（直接支持）、`aarch64-unknown-linux-gnu`（鲲鹏/飞腾）、`x86_64-unknown-linux-musl`（**静态链接，国产环境离线部署主推**）、`loongarch64-unknown-linux-gnu`（龙芯）。**零第三方依赖 → 交叉编译只需 `rustup target add` + 一个 C 链接器，不联网、不拉包、不 vendoring**，这是国产化部署的显著优势 |
+| **CI 展望** | 矩阵构建（windows / linux / musl 容器 / aarch64 交叉 / loongarch64 交叉）、静态检查护栏（`unsafe` 边界、平台分支边界、`cargo tree` 白名单、平台环境变量）、渲染基线跨机复核（夹具字体，跨机一致） |
+| **本轮边界** | 本轮只做**地基**（trait 抽象 + 字体/路径跨平台化 + 静态护栏）；**X11 后端独立立项**（P11，约 800–1200 行手写 FFI），不在 M3 内；**TLS 抽象先行**，Windows 用 SChannel，**Linux 本轮明确报错**（有意识的取舍） |
+
 ## 需要你决定的事
 
 ### 一、影响近期开工，请先定
 
 | # | 问题 | 团队推荐 | 不定的后果 |
 | --- | --- | --- | --- |
-| 1 | 下一个做哪个里程碑 | **M3 网络**：M1/M2 已完成（339 测试 / 0 失败 / 1 忽略）；C01–C10 不依赖第三方，可先开工，只有 C11 的 TLS 需要单独批准 | 无法派工 |
+| 1 | 下一个做哪个里程碑 | **M3 网络**：M1/M2 已完成（339 测试 / 0 失败 / 1 忽略）；C01–C10 不依赖第三方，已开工（批次 A/B/C）；TLS 已定（N4：Windows SChannel） | 无法派工 |
 | 2 | JS 引擎怎么来（Q1） | 集成 Boa 0.22（纯 Rust），用 `JsEngine` trait 隔离；不自研 | M6 无法启动。注意第三方基准称它比 V8 慢约两个数量级（未复测），重框架页面可能不可用，备选 QuickJS |
 | 3 | M5 的任务是否要硬配额（N2） | 先用线程 + 阶段边界检查；脚本从 M6 起能硬杀；M9 整体进程化 | 若要 M5 就硬保证，需把 IPC 提前，M5 多约三成工作量 |
-| 4 | 零依赖的例外清单（Q7、Q8、N4） | 逐项批准：`boa_engine`、`rustls` + `ring`（含 C/汇编）、`wasmi`。**M3 开工前请至少先定 TLS（C11）**：倾向 `rustls`+`ring`，未批则先只做 HTTP | 批准前不能开 HTTPS、不能跑 JS、不能跑 Wasm |
+| 4 | 零依赖的例外清单（Q7、Q8） | 逐项批准：`boa_engine`、`wasmi`；**TLS 已定（N4）**：本轮 Windows 用 SChannel（零第三方），跨平台 TLS（`rustls`+`ring`）后置 | 批准前不能跑 JS、不能跑 Wasm；国产环境要用 HTTPS 则需补批跨平台 TLS |
 | 5 | 里程碑顺序（Q6） | 任务内核（M5）排在脚本之前，语义（M7）排在脚本之后 | 顺序一变，任务依赖图要重排 |
 | 6 | M2 补齐窗口要不要排（N16） | B09 表格 + flex reverse/`align-self` 建议排在 M3 之后、M4 之前；真滚动容器（R14）、浮动迭代（R18）按需 | 不排则顺延到首次需要时再做，届时 B10 快照更新面更大；**不阻塞 M3 开工** |
 | 7 | `<button>` 居中何时恢复（N17） | 先修 `intrinsic_width` 为未对齐口径再恢复 `text-align:center`，随 flex 补齐一并做 | M2 维持去掉 center（`width:auto` 按钮视觉无差异），不阻塞 M3 |
+| 8 | **CFF/OTTO 轮廓支持是否纳入 M3**（N19） | **建议纳入（P03）**：它是「Linux/国产 OS 上中文能不能显示」的**唯一决定因素**（Noto Sans CJK / 思源黑体都是 CFF 轮廓）；`zl-text` 公开接口不变，对 M2 零冲击 | 若不做，Linux 端中文永远是方框，国产化目标实质延期；需你拍板 |
+| 9 | **Linux 窗口后端的目标形态**（N20） | **建议先只做 X11**（P11 立项文档对比 X11 / X11+XWayland / Wayland 原生三条路线）；Wayland 原生需第三方 crate | 形态不定则 P11 无法开工；国产桌面版有 Wayland 倾向，这个假设本项目控制不了 |
+| 10 | **国产 OS 验收环境**（N21） | 需要你方提供：≥1 台国产 OS 桌面机（字体/窗口实测）+ ≥1 台服务器版或容器环境（headless 实测）+ 可接受的发行版与版本清单 | 没有验收机，P02/P03/P07/P09 只能靠仓库内夹具与可跳过测试推进，无法确认“真机上能用” |
 
 ### 二、可按推荐先走，有异议再改
 
@@ -60,7 +76,7 @@
 
 ### 三、细节，架构师已定，知会即可
 
-Q13 名称仍为工作名；N1 `unsafe` 仍只在 `win32.rs`；N3 Semantic 标称视口 1280×800；N5 随机数走平台层；N6 数据目录 `%LOCALAPPDATA%\zhulong\`；N7 脚本访问 DOM 先用每次 IPC 往返；N8 每 Task 一个脚本进程；N9 "逐像素一致"按画布字节比；N10 给 HTML 解析器补全 `<html>/<head>/<body>`；N11 隐藏元素保留在快照里并标注；N12 `localStorage` 先给内存实现；N13 时间线产物上限 64 MiB；N14 Boa 钉 `=0.22.0`；M2 新增 11 项偏差裁定与 R14–R19、N16–N17 见架构文档 §7.2、§10、§11。
+Q13 名称仍为工作名；N1 `unsafe` 仍只在 `zl-platform` 的平台实现层文件内（v1.3 修订：白名单 = `win32.rs` / `schannel.rs` / 未来的 `x11.rs`）；N3 Semantic 标称视口 1280×800；N5 随机数走平台层；N6 数据目录 `%LOCALAPPDATA%\zhulong\`（Linux 改用 `$XDG_DATA_HOME/zhulong`）；N7 脚本访问 DOM 先用每次 IPC 往返；N8 每 Task 一个脚本进程；N9 "逐像素一致"按画布字节比；N10 给 HTML 解析器补全 `<html>/<head>/<body>`；N11 隐藏元素保留在快照里并标注；N12 `localStorage` 先给内存实现；N13 时间线产物上限 64 MiB；N14 Boa 钉 `=0.22.0`；**N4 TLS 已裁定为「抽象先行 + Windows SChannel，Linux 后置」**；M2 新增 11 项偏差裁定与 R14–R19、N16–N17 见架构文档 §7.2、§10、§11；**v1.3 新增 R22–R29 与 N18–N21，见架构文档 §3.4–§3.6、§5.6、§7.10、§10、§11**。
 
 ## 核实情况
 
@@ -69,8 +85,10 @@ Q13 名称仍为工作名；N1 `unsafe` 仍只在 `win32.rs`；N3 Semantic 标�
 - **M2 修复复核（v1.2，2026-11-26）**：QA 独立测试 67 例报出 10 条源码缺陷，工程师修复于 `5f55ebf`；QA 再攻出 2 条（列向 flex 主轴尺寸、多层外边距合并文档高），修复于 `449602c`，定向验证 ROUTE NoOne。架构师核对源码——`Fragment.flow_rect`（流几何/视觉几何分离，兄弟合并与 cursor 用 `flow_rect`）、`zl_paint::paint_z()`（绘制升序、命中降序）、clip 统一文档坐标且 fixed 偏移归零、clearfix 式浮动撑高默认、断言 96→80 与 3 张受影响快照均已确认；追加第 11 项裁定与 §9.10 跨文件约定，风险增至 21 条，全仓 339 测试 / 0 失败 / 1 忽略，QA 独立用例 107 例已入库 `89d67f0`。
 - Boa 0.22.0 的版本、发布日期、Test262 95.60% 已核实；其 `Context` 不是 `Send`、无跨线程中断两点来自第三方资料，已据此改了设计（去掉 `Send`、终止靠 Job Object），F06 时再确认。
 - PRD 竞品部分的若干事实来自百科与媒体报道（如 Atlas 关停），文档内已逐条标注"已核实"或"判断"。
-- 设计阶段只新增了 `docs/` 下三个文件，没有改动任何代码；M0/M1/M2 实现阶段由工程师改代码，架构师本轮（v1.2）同样只改 `docs/`。
+- **跨平台（v1.3，2026-11-26）**：架构师先核对源码现状——`zl-platform/src/lib.rs` 的 `#[cfg(windows)] pub use win32::Window` / `#[cfg(not(windows))] pub use stub::Window` 两处分支、`stub.rs` 的全空实现与旧错误文案「当前平台暂不支持窗口（M0 只实现了 Windows）」、`win32.rs` 是全仓唯一含 `unsafe` 的文件（`#![allow(unsafe_code)]` + 每个 `unsafe` 块前有 `// SAFETY:`）、全仓 `cfg(...)` 仅出现在 `zl-platform/src/lib.rs` 的两处（其余 9 个 crate 零平台分支）、`zhulong/src/lib.rs` 的 `system_font_dirs()` 硬编码 `C:\Windows\Fonts` 与 `FONT_CANDIDATES` 的 Windows 名单、`zl-text/src/truetype.rs` 只支持 glyf 轮廓（CFF `OTTO`/WOFF 报 `Unsupported`）——均与转述一致。设计产出：三层分层与 5 个 trait（§3.4）、Linux/国产 OS 适配矩阵与「最可能出问题的三处」（§3.5）、构建目标矩阵与 CI 展望（§3.6）、平台抽象层接口与两张图（§5.6）、P01–P11 任务（§7.10）、R22–R29 与 N18–N21、以及 N4 的正式裁定。
+- 核对中发现的**一处重要事实**（已写入 R28 与 P03）：Linux 桌面版最常见的中文字体 Noto Sans CJK 与思源黑体的 OTC/OTF 发行版是 **CFF 轮廓**，而 `zl-text` 只支持 glyf → 即使字体文件在 `/usr/share/fonts` 里也会加载失败并回退到点阵字体 → 中文全是方框。过渡期可用文泉驿微米黑/正黑（TrueType 轮廓）。
+- 设计阶段只新增了 `docs/` 下三个文件，没有改动任何代码；M0/M1/M2 实现阶段由工程师改代码，架构师本轮（v1.3）同样只改 `docs/`（新增 `class-diagram.mermaid` / `sequence-diagram.mermaid` 两张图）。
 
 ## 另外提醒
 
-`zhulong/` 已是 git 仓库：`2e09421`（M0+M1）→ `979b0e7`（M2 布局与最小浏览器外壳）→ `5f55ebf`（M2 布局缺陷修复）→ `449602c`（列向 flex 与多层边距修复）→ `89d67f0`（QA 验收用例入库），可安全回退。QA 复核 M2 已完成（107 例全绿，12 条缺陷已修复）。
+`zhulong/` 已是 git 仓库：`2e09421`（M0+M1）→ `979b0e7`（M2 布局与最小浏览器外壳）→ `5f55ebf`（M2 布局缺陷修复）→ `449602c`（列向 flex 与多层边距修复）→ `89d67f0`（QA 验收用例入库）→ `5a15814`（M2 定向修复文档），可安全回退。QA 复核 M2 已完成（107 例全绿，12 条缺陷已修复）。

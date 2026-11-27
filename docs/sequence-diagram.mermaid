@@ -1,0 +1,48 @@
+%% Zhulong（烛龙）平台抽象层调用时序 —— 对应 docs/02-architecture.md §5.6.3（v1.3 新增）
+%% 覆盖：字体发现 → 窗口打开 → 事件循环 → 导航到 https → 上屏；
+%% 以及无图形会话时的降级路径（P07）。
+
+sequenceDiagram
+    autonumber
+    participant U as 用户
+    participant S as BrowserShell (zhulong)
+    participant L as FontLocator (zl-platform)
+    participant W as Window 门面
+    participant B as WindowBackend
+    participant N as zl_net::HttpClient
+    participant T as TlsProvider
+
+    U->>S: zhulong open page.html
+    S->>L: locate(平台候选表)
+    L-->>S: Some(/usr/share/fonts/.../wqy-microhei.ttc)
+    S->>W: Window::open(title, 1024, 720)
+    W->>W: 选择后端（win32 / x11 / stub）
+    W->>B: WindowBackend::open
+    B-->>W: Ok(后端实例)
+
+    loop 事件循环
+        W->>B: poll_event()
+        B-->>W: Some(Event::MouseDown)
+        W-->>S: Event::MouseDown
+        S->>S: shell.mouse_down → 需要导航
+        S->>N: request("https://…")
+        N->>T: connect(host, 443)
+        alt Windows 且已装 SChannel 后端
+            T-->>N: Ok(Box dyn TlsStream)
+            N->>N: 加密收发
+        else Linux（本轮）
+            T-->>N: Err(TlsError Unsupported「当前平台暂不支持 TLS」)
+        end
+        N-->>S: 响应 / NetError
+        S->>S: shell.render(text) → Canvas
+        S->>W: present(&canvas)
+        W->>B: present(canvas)
+        B-->>U: 上屏
+    end
+
+    Note over U,B: 降级路径（P07）：无图形会话时 Window::open 返回 Err
+    U->>S: zhulong open page.html（无 DISPLAY）
+    S->>W: Window::open(title, 1024, 720)
+    W-->>S: Err(Unsupported「当前环境没有图形会话」)
+    S->>S: shell.render(text) → Canvas
+    S-->>U: 写出 PNG + 打印路径（退出码 0）

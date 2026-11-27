@@ -1,0 +1,103 @@
+%% Zhulong（烛龙）平台抽象层类图 —— 对应 docs/02-architecture.md §5.6.1（v1.3 新增）
+%% 图例：<<trait>> = 平台抽象层（L2）的安全 trait；实线菱形 = 组合；虚线三角 = 依赖/实现。
+%% 平台实现层（L3）的 unsafe 全部封闭在 win32.rs / schannel.rs / x11.rs 三个文件内。
+
+classDiagram
+    direction TB
+
+    class WindowBackend {
+        <<trait>>
+        +open(title, width, height) Result
+        +client_size() Size
+        +present(canvas) void
+        +set_title(title) void
+        +set_cursor(cursor) void
+        +repaint() void
+        +read_pixel(x, y) Option
+    }
+    class EventSink {
+        <<trait>>
+        +push(event) void
+    }
+    class EventSource {
+        <<trait>>
+        +poll_event() Option
+        +wait_event(timeout) Option
+    }
+    class FontLocator {
+        <<trait>>
+        +font_dirs() Vec
+        +locate(candidates) Option
+    }
+    class TlsProvider {
+        <<trait>>
+        +connect(host, port) Result
+        +name() str
+    }
+    class TlsStream {
+        <<trait>>
+        +alpn() Option
+    }
+
+    class Window {
+        +open(title, width, height) Result
+        +client_size() Size
+        +present(canvas) void
+        +set_title(title) void
+        +set_cursor(cursor) void
+        +repaint() void
+        +read_pixel(x, y) Option
+        +poll_event() Option
+    }
+    class Event {
+        <<enumeration>>
+        Resize
+        MouseMove
+        MouseDown
+        MouseWheel
+        Key
+    }
+    class Key {
+        <<enumeration>>
+        Up
+        Down
+        PageUp
+        PageDown
+        Home
+        End
+        Escape
+        Back
+        Forward
+        Reload
+        HomePage
+    }
+    class Cursor {
+        <<enumeration>>
+        Arrow
+        Hand
+    }
+    class PlatformError {
+        <<enumeration>>
+        Unsupported
+        PermissionDenied
+        Io
+        Other
+    }
+    class Win32Backend
+    class StubBackend
+    class X11Backend
+    class SchannelProvider
+
+    Window *-- WindowBackend : inner
+    Window ..|> EventSource : 门面实现
+    WindowBackend ..> Event
+    WindowBackend ..> Cursor
+    EventSink ..> Event
+    Win32Backend ..|> WindowBackend
+    StubBackend ..|> WindowBackend
+    X11Backend ..|> WindowBackend
+    Win32Backend ..|> EventSink
+    X11Backend ..|> EventSink
+    TlsProvider ..> TlsStream
+    TlsProvider ..> PlatformError
+    SchannelProvider ..|> TlsProvider
