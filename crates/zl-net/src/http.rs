@@ -17,6 +17,14 @@
 //!
 //! **v1 不支持**：TLS（`https` 会返回 [`NetError::Unsupported`]）、keep-alive、
 //! 自动跟随重定向、代理。
+//!
+//! # 建立连接这一步是可替换的
+//!
+//! HTTP 的其余逻辑（写请求、读状态行与头部、按三种口径读体、解压）只关心
+//! 「一条可读可写的字节流」，与底下是明文 TCP 还是 TLS 无关。
+//! 因此建连被单独抽成 [`HttpClient::open_connection`] 这一个私有入口：
+//! **此处预留给 P06 的 TLS 注入**——接入 `TlsProvider` 之后，
+//! `https` / `wss` 会改由 provider 建立加密连接，本模块的其余代码不用改。
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -85,6 +93,14 @@ impl NetError {
     pub fn is_recoverable(&self) -> bool {
         matches!(self, NetError::Timeout { .. })
     }
+
+    /// 这个错误是不是「内核还没做这个能力」，而不是「尝试了但失败了」。
+    ///
+    /// 两种错误的处置方式完全不同：前者要换实现或等后续批次，
+    /// 后者可以重试或者换个地址。因此这里给出一个明确的判别口径。
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, NetError::Unsupported { .. })
+    }
 }
 
 impl std::fmt::Display for NetError {
@@ -92,11 +108,11 @@ impl std::fmt::Display for NetError {
         match self {
             Self::InvalidUrl(message) => write!(f, "URL 非法：{message}"),
             Self::Dns { host, message } => write!(f, "无法解析主机 {host}：{message}"),
-            Self::Connect { address, message } => write!(f, "无法连接 {address}：{message}"),
+            Self::Connect { address, message } => write!(f, "连接失败 {address}：{message}"),
             Self::Timeout { message } => write!(f, "网络操作超时：{message}"),
             Self::Protocol { message } => write!(f, "HTTP 响应不合法：{message}"),
             Self::Io { message } => write!(f, "网络 I/O 失败：{message}"),
-            Self::Unsupported { message } => write!(f, "暂不支持：{message}"),
+            Self::Unsupported { message } => write!(f, "内核暂不支持这个能力：{message}"),
             Self::BodyTooLarge { limit } => write!(f, "响应体超过上限 {limit} 字节"),
         }
     }
@@ -178,6 +194,15 @@ impl Response {
     }
 }
 
+/// 一条已经建立好的连接：可读、可写。
+///
+/// 抽成 trait 而不是直接用 `TcpStream`，是因为 TLS（P06）要在建连这一步
+/// 接管「握手 + 流」：TLS 连接同样满足「可读可写」，HTTP 的其余逻辑
+/// 因此完全不需要感知底层的差别。
+trait Connection: Read + Write {}
+
+impl<T: Read + Write + ?Sized> Connection for T {}
+
 /// HTTP 客户端。
 #[derive(Debug, Clone)]
 pub struct HttpClient {
@@ -222,30 +247,7 @@ impl HttpClient {
 
     /// 发送一个请求并读回响应。
     pub fn send(&self, request: &Request) -> Result<Response, NetError> {
-        if request.url.scheme == "https" || request.url.scheme == "wss" {
-            return Err(NetError::Unsupported {
-                message: "https 需要 TLS，M3 批次 C 才会实现".to_string(),
-            });
-        }
-        if request.url.scheme != "http" {
-            return Err(NetError::Unsupported {
-                message: format!("不支持的协议：{}", request.url.scheme),
-            });
-        }
-        let host = request.url.host.clone();
-        if host.is_empty() {
-            return Err(NetError::InvalidUrl("缺少主机名".to_string()));
-        }
-        let port = request.url.effective_port().unwrap_or(80);
-
-        let addresses = resolve(&host, port)?;
-        let mut stream = connect(&addresses, self.timeout)?;
-        stream
-            .set_read_timeout(Some(self.timeout))
-            .map_err(|e| io_error("设置读超时", e))?;
-        stream
-            .set_write_timeout(Some(self.timeout))
-            .map_err(|e| io_error("设置写超时", e))?;
+        let mut stream = self.open_connection(&request.url)?;
 
         let head = build_request_head(request, &self.user_agent, self.accept_encoding);
         stream
@@ -263,6 +265,46 @@ impl HttpClient {
         let body = decode_body(&headers, raw_body, self.max_body)?;
 
         Ok(Response { status, reason, headers, body, url: request.url.clone() })
+    }
+
+    /// 建立连接的唯一入口。
+    ///
+    /// **此处预留给 P06 的 TLS 注入**：接入 `TlsProvider` 之后，
+    /// `https` / `wss` 会改由 provider 建立加密连接（并且把「连接被拒绝」
+    /// 与「内核没有 TLS 实现」这两类错误分开），`http` 仍然走明文 TCP。
+    /// 因为 HTTP 的其余逻辑只依赖 [`Connection`]，替换这一步不会影响
+    /// 请求格式、响应解析与解压。
+    fn open_connection(&self, url: &Url) -> Result<Box<dyn Connection>, NetError> {
+        if url.scheme == "https" || url.scheme == "wss" {
+            // 此处预留给 P06 的 TLS 注入：现在内核没有可用的 TLS 实现，
+            // 所以明确报「暂不支持」，而不是伪装成连接失败。
+            return Err(NetError::Unsupported {
+                message: format!(
+                    "{} 需要 TLS 加密通道，当前内核尚未提供 TLS 实现（计划在 M3 批次 C 的 P06 接入）",
+                    url.scheme
+                ),
+            });
+        }
+        if url.scheme != "http" {
+            return Err(NetError::Unsupported {
+                message: format!("不支持的协议：{}", url.scheme),
+            });
+        }
+        let host = url.host.clone();
+        if host.is_empty() {
+            return Err(NetError::InvalidUrl("缺少主机名".to_string()));
+        }
+        let port = url.effective_port().unwrap_or(80);
+
+        let addresses = resolve(&host, port)?;
+        let stream = connect(&addresses, self.timeout)?;
+        stream
+            .set_read_timeout(Some(self.timeout))
+            .map_err(|e| io_error("设置读超时", e))?;
+        stream
+            .set_write_timeout(Some(self.timeout))
+            .map_err(|e| io_error("设置写超时", e))?;
+        Ok(Box::new(stream))
     }
 }
 
@@ -346,7 +388,7 @@ fn is_managed_header(name: &str) -> bool {
 }
 
 /// 读状态行与头部。
-fn read_response_head(reader: &mut BufReader<TcpStream>) -> Result<(u16, String, Headers), NetError> {
+fn read_response_head<R: Read>(reader: &mut BufReader<R>) -> Result<(u16, String, Headers), NetError> {
     let mut status_line = String::new();
     let read = reader.read_line(&mut status_line).map_err(|e| io_error("读取状态行", e))?;
     if read == 0 {
@@ -384,7 +426,7 @@ fn read_response_head(reader: &mut BufReader<TcpStream>) -> Result<(u16, String,
 }
 
 /// 按三种口径之一读出响应体。
-fn read_body(reader: &mut BufReader<TcpStream>, headers: &Headers, max_body: usize) -> Result<Vec<u8>, NetError> {
+fn read_body<R: Read>(reader: &mut BufReader<R>, headers: &Headers, max_body: usize) -> Result<Vec<u8>, NetError> {
     let chunked = headers
         .get_all("Transfer-Encoding")
         .iter()
@@ -418,7 +460,7 @@ fn read_body(reader: &mut BufReader<TcpStream>, headers: &Headers, max_body: usi
 }
 
 /// 读 `chunked` 编码的响应体。
-fn read_chunked(reader: &mut BufReader<TcpStream>, max_body: usize) -> Result<Vec<u8>, NetError> {
+fn read_chunked<R: Read>(reader: &mut BufReader<R>, max_body: usize) -> Result<Vec<u8>, NetError> {
     let mut body = Vec::new();
     loop {
         let mut line = String::new();
@@ -530,6 +572,18 @@ mod tests {
         let error = HttpClient::new().send(&request).unwrap_err();
         assert!(matches!(error, NetError::Unsupported { .. }));
         assert!(error.to_string().contains("TLS"));
+        // 「暂不支持」与「连接失败」是两种不同的错误。
+        assert!(error.is_unsupported());
+        assert!(!error.is_recoverable());
+    }
+
+    #[test]
+    fn unsupported_protocol_is_reported_as_unsupported() {
+        let request = Request::get("ftp://example.com/").expect("URL 应当能解析");
+        let error = HttpClient::new().send(&request).unwrap_err();
+        assert!(matches!(error, NetError::Unsupported { .. }), "实际是：{error}");
+        assert!(error.is_unsupported());
+        assert!(error.to_string().contains("ftp"), "{error}");
     }
 
     #[test]

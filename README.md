@@ -124,8 +124,22 @@ zhulong：命令行与最小浏览器窗口
 | 平台 | 状态 | 说明 |
 | --- | --- | --- |
 | **Windows（Win32）** | 已完成 | 窗口上屏、输入事件、系统字体发现都是 Win32 实现，是当前的开发与验收平台。 |
-| **Linux / 国产 OS** | 内核层与网络层跨平台可用，窗口后端待立项 | 统信 UOS、麒麟 Kylin、openEuler、Anolis、Deepin 等都是 Linux 内核。渲染流水线（HTML/CSS/布局/绘制/文字）与网络层（URL/HTTP/Cookie/缓存）**只依赖 `std`**，代码里没有任何 Windows 专属 API；系统字体目录按 Linux 口径查找（Noto CJK、文泉驿等）。但 `zl-platform` 在非 Windows 平台只有占位实现，`zhulong open` 还起不了窗口，只能用 `render` / `dom` / `layout` 这些不需要窗口的命令。 |
+| **Linux / 国产 OS** | 内核层与网络层跨平台可用；**中文字体不可用** | 统信 UOS、麒麟 Kylin、openEuler、Anolis、Deepin 等都是 Linux 内核。渲染流水线（HTML/CSS/布局/绘制/文字）与网络层（URL/HTTP/Cookie/缓存）**只依赖 `std`**，代码里没有任何 Windows 专属 API；系统字体目录按 Linux 口径查找。但 `zl-platform` 在非 Windows 平台只有占位实现，`zhulong open` 还起不了窗口，只能用 `render` / `dom` / `layout` 这些不需要窗口的命令；而且**中文会显示为方框**（见下面的 CFF 说明）。 |
 | **macOS** | 未验证 | 代码里没有 macOS 专属分支，也没有在 macOS 上跑过测试。字体目录按 macOS 口径写了（`/System/Library/Fonts`、`/Library/Fonts`），仅此而已。 |
+
+**中文字体与 CFF 轮廓（必须如实说明的现实约束）**：
+
+- **Linux 与国产 OS 上的中文字体主力是 CFF 轮廓**（Noto Sans/Serif CJK、思源黑体等，
+  文件头是 `OTTO`）。当前内核的文字引擎**只支持 glyf 轮廓的 TrueType**，
+  遇到 `OTTO` 会返回「字体格式暂不支持」并跳过该文件。
+- 因此在 Linux 上会出现「字体文件明明在 `/usr/share/fonts` 里，中文却全是方框」的现象：
+  字体被找到、被跳过，随后回退到内置的 5×7 点阵字体（只有 ASCII）。
+  这不是配置问题，是内核能力边界。
+- **CFF 支持属于 M3 的 P03，尚未落地。** 在它落地之前，Linux 上的中文渲染
+  只能依赖 TrueType 轮廓的中文字体（文泉驿 `wqy-zenhei.ttc` / `wqy-microhei.ttc`
+  是其中最常见的一种），因此字体候选表把文泉驿排在 Noto 与思源之前。
+- Windows 不受影响：黑体 `simhei.ttf` 是 glyf 轮廓，排在候选表第一位，
+  中文渲染正常，渲染基线不变。
 
 **跨平台护栏**：`crates/zl-platform/tests/cross_platform.rs` 会扫描 `crates/` 下所有 Rust 源码，
 断言除 `crates/zl-platform/src/win32.rs`（内核里唯一允许出现 `unsafe` 与 Win32 API 的地方）之外，
@@ -141,6 +155,9 @@ zhulong：命令行与最小浏览器窗口
   只用一个字体文件，缺字直接画 `.notdef`，没有按字符范围切换字体的回退链
   （例如 simhei 里半角 `¥`（U+00A5）不可用，全角 `￥`（U+FFE5）可用）。
   仓库不附带字体，机器上没有可用的系统字体时回退到内置的 5×7 点阵字体（仅 ASCII）。
+  **Linux 上的中文字体多为 CFF 轮廓，当前内核加载不了，中文会显示为方框**；
+  CFF 支持（M3 的 P03）落地之前，Linux 需要改用 TrueType 轮廓的中文字体
+  （例如文泉驿），或用 `--font` 显式指定一个 `.ttf` 文件。
 - 解析器是片段模式：不会像浏览器那样自动补全 `<html>/<head>/<body>`。
 - 布局不支持：`grid`、**表格**（`table/tr/td` 只按普通块级盒子排列，`rowspan/colspan` 不生效）、
   多层 flex 的交叉轴覆盖（`align-self`）、真正的滚动条拖拽与横向滚动交互。

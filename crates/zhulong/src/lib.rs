@@ -22,26 +22,34 @@ pub const DEFAULT_HEIGHT: u32 = 720;
 
 /// 没有指定 `--font` 时，按这个顺序在系统字体目录里找第一个能加载的文件。
 ///
-/// 前五个是 Windows 自带的（`simhei` 是黑体，中文页面在 Windows 上首选它）；
-/// 后面是 Linux / 国产 OS 与 macOS 上常见的开源字体，Linux 上优先 Noto 与文泉驿。
-/// 都是 TrueType 轮廓（CFF 轮廓的 `.otf` 加载不了，会被自动跳过），
-/// 带 CJK 或至少覆盖 Latin，所以中文页面在多数机器上不再是方框。
+/// 顺序是按「能不能真的渲染中文」排的，不是按名气排的：
+///
+/// - **Windows 自带字体排在最前**：`simhei.ttf`（黑体）是首选，中文页面在
+///   Windows 上一直用它，渲染基线不能变；后面是 `Deng.ttf`、`msyh.ttc`、
+///   `simsun.ttc` 与两个拉丁字体。
+/// - **Linux / 国产 OS 优先文泉驿**：`wqy-zenhei.ttc` 与 `wqy-microhei.ttc`
+///   都是 TrueType（glyf）轮廓，内核能直接用。
+/// - **Noto CJK 与思源黑体排在文泉驿之后**：它们多数是 CFF 轮廓（`OTTO`），
+///   当前内核只支持 glyf 轮廓，会被跳过并记进提示里；等 CFF 支持（M3 的 P03）
+///   落地之后，这一组才应该排到前面。
+/// - 最后是两个拉丁字体兜底（没有中文字形）。
 ///
 /// 注意：字体文件只在运行时读取，仓库里没有任何系统字体的拷贝。
 pub const FONT_CANDIDATES: &[&str] = &[
-    // Windows 自带。
+    // Windows 自带：simhei 是黑体，中文页面的首选，渲染基线依赖它。
     "simhei.ttf",
     "Deng.ttf",
     "msyh.ttc",
     "simsun.ttc",
     "arial.ttf",
     "Arial Unicode.ttf",
-    // Linux / 国产 OS 常见：Noto、思源黑体、文泉驿。
+    // Linux / 国产 OS：文泉驿是 TrueType 轮廓，能直接用，排在最前。
+    "wqy-zenhei.ttc",
+    "wqy-microhei.ttc",
+    // Noto 与思源黑体：多为 CFF 轮廓，当前内核加载不了（等 M3 的 P03）。
     "NotoSansCJK-Regular.ttc",
     "NotoSerifCJK-Regular.ttc",
     "SourceHanSansSC-Regular.otf",
-    "wqy-microhei.ttc",
-    "wqy-zenhei.ttc",
     // 其余的拉丁字体兜底。
     "DejaVuSans.ttf",
     "LiberationSans-Regular.ttf",
@@ -112,52 +120,148 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-/// 加载一个字体文件（TTF 或 TTC 的任意 face）。失败时返回带路径与原因的中文说明。
-pub fn load_font(path: &Path) -> Result<SharedTextEngine, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("无法读取字体文件 {}：{e}", path.display()))?;
-    let context = || format!("无法加载字体 {}：", path.display());
-    let faces = TrueTypeFont::face_count(&bytes).map_err(|e| format!("{}{e}", context()))?;
+/// 字体加载失败的原因。
+///
+/// 分成三类是因为处置方式完全不同：
+///
+/// - [`FontLoadError::NotFound`]：文件都读不到——路径写错了、权限不对；
+/// - [`FontLoadError::Unsupported`]：文件读到了，但内核不认识这种格式
+///   （最典型的是 CFF 轮廓的 `OTTO` 字体）；
+/// - [`FontLoadError::Invalid`]：文件是字体，但数据损坏或被截断。
+///
+/// 「没找到」与「格式不支持」必须能分开：前者是部署问题，后者是内核能力
+/// 边界——在 Linux 上，前者说明机器上没装中文字体，后者说明装的是
+/// Noto CJK、思源黑体这类 CFF 轮廓字体，而内核当前只支持 TrueType 轮廓。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontLoadError {
+    /// 读不到字体文件。
+    NotFound {
+        /// 字体路径。
+        path: PathBuf,
+        /// 底层原因。
+        message: String,
+    },
+    /// 认识这种格式，但内核还不支持。
+    Unsupported {
+        /// 字体路径。
+        path: PathBuf,
+        /// 底层原因。
+        message: String,
+    },
+    /// 文件是字体，但数据损坏或被截断。
+    Invalid {
+        /// 字体路径。
+        path: PathBuf,
+        /// 底层原因。
+        message: String,
+    },
+}
+
+impl std::fmt::Display for FontLoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound { path, message } => write!(f, "无法读取字体文件 {}：{message}", path.display()),
+            Self::Unsupported { path, message } => write!(f, "无法加载字体 {}：{message}", path.display()),
+            Self::Invalid { path, message } => write!(f, "无法加载字体 {}：{message}", path.display()),
+        }
+    }
+}
+
+impl std::error::Error for FontLoadError {}
+
+impl FontLoadError {
+    /// 这个错误是不是「内核还不支持这种格式」。
+    pub fn is_unsupported(&self) -> bool {
+        matches!(self, FontLoadError::Unsupported { .. })
+    }
+}
+
+/// 把 `zl-text` 的字体错误翻译成 [`FontLoadError`]。
+fn classify_font_error(path: &Path, error: zl_text::FontError) -> FontLoadError {
+    let message = error.to_string();
+    match error {
+        zl_text::FontError::Unsupported(_) => FontLoadError::Unsupported { path: path.to_path_buf(), message },
+        zl_text::FontError::Invalid(_) => FontLoadError::Invalid { path: path.to_path_buf(), message },
+    }
+}
+
+/// 加载一个字体文件（TTF 或 TTC 的任意 face），返回带原因的错误。
+///
+/// 错误分三类（见 [`FontLoadError`]），调用方可以据此区分
+/// 「没找到字体」与「找到了但内核不支持这种轮廓」。
+pub fn load_font_detailed(path: &Path) -> Result<SharedTextEngine, FontLoadError> {
+    let bytes = std::fs::read(path).map_err(|e| FontLoadError::NotFound {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })?;
+    let faces = TrueTypeFont::face_count(&bytes).map_err(|e| classify_font_error(path, e))?;
     let mut first_error: Option<zl_text::FontError> = None;
     for index in 0..faces {
         match TrueTypeFont::from_face(bytes.clone().into(), index) {
             Ok(font) => return Ok(std::sync::Arc::new(font) as SharedTextEngine),
-            Err(e) => first_error.get_or_insert(e),
-        };
+            Err(e) => {
+                first_error.get_or_insert(e);
+            }
+        }
     }
     // TTC 里每个 face 都加载失败（例如全是 CFF 轮廓）：给出第一个原因
     Err(match first_error {
-        Some(e) => format!("{}{e}", context()),
-        None => format!("{}文件里没有任何 face", context()),
+        Some(e) => classify_font_error(path, e),
+        None => FontLoadError::Invalid {
+            path: path.to_path_buf(),
+            message: "文件里没有任何 face".to_string(),
+        },
     })
+}
+
+/// 加载一个字体文件（TTF 或 TTC 的任意 face）。失败时返回带路径与原因的中文说明。
+pub fn load_font(path: &Path) -> Result<SharedTextEngine, String> {
+    load_font_detailed(path).map_err(|e| e.to_string())
 }
 
 /// 决定用哪个文本引擎。
 ///
 /// - 指定了 `path`：必须能加载，否则返回错误（用户明确给了文件，不该悄悄换别的）。
 /// - 没指定：按 [`FONT_CANDIDATES`] 在系统字体目录里找第一个能加载的；
-///   都找不到则回退到 [`BitmapFont`]，并在 `note` 里说明。
+///   都找不到则回退到 [`BitmapFont`]，并在 `note` 里说明**为什么**没找到：
+///   是机器上压根没有候选字体，还是找到了但格式内核不支持（CFF 轮廓）。
 pub fn resolve_text_engine(path: Option<&Path>) -> Result<TextEngineChoice, String> {
     if let Some(path) = path {
         let engine = load_font(path)?;
         return Ok(TextEngineChoice { engine, font_path: Some(path.to_path_buf()), note: None });
     }
-    let mut tried = Vec::new();
+    let mut tried: Vec<FontLoadError> = Vec::new();
     for dir in system_font_dirs() {
         for name in FONT_CANDIDATES {
             let candidate = dir.join(name);
             if !candidate.is_file() {
                 continue;
             }
-            match load_font(&candidate) {
-                Ok(engine) => return Ok(TextEngineChoice { engine, font_path: Some(candidate), note: None }),
+            match load_font_detailed(&candidate) {
+                Ok(engine) => {
+                    return Ok(TextEngineChoice { engine, font_path: Some(candidate), note: None })
+                }
                 Err(e) => tried.push(e),
             }
         }
     }
     let note = if tried.is_empty() {
-        format!("系统字体目录里没有找到候选字体（{}），回退到内置点阵字体：中文将显示为方框，可用 --font 指定 .ttf 文件", FONT_CANDIDATES.join("、"))
+        // 一个候选文件都没见到：机器上没装这些字体。
+        format!(
+            "系统字体目录里没有找到候选字体（{}），回退到内置点阵字体：中文将显示为方框，可用 --font 指定 .ttf 文件",
+            FONT_CANDIDATES.join("、")
+        )
+    } else if tried.iter().all(|e| e.is_unsupported()) {
+        // 找到了，但每一个都是内核不支持的格式（典型是 Linux 上的 CFF 轮廓）。
+        format!(
+            "找到候选字体但格式暂不支持（{}），回退到内置点阵字体：中文将显示为方框。内核当前只支持 TrueType（glyf）轮廓，Noto CJK、思源黑体这类 CFF 轮廓需要 M3 的 P03 支持；也可以用 --font 指定一个 .ttf 文件",
+            tried.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("；")
+        )
     } else {
-        format!("候选字体都无法加载（{}），回退到内置点阵字体：中文将显示为方框，可用 --font 指定 .ttf 文件", tried.join("；"))
+        format!(
+            "候选字体都无法加载（{}），回退到内置点阵字体：中文将显示为方框，可用 --font 指定 .ttf 文件",
+            tried.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("；")
+        )
     };
     Ok(TextEngineChoice { engine: std::sync::Arc::new(BitmapFont) as SharedTextEngine, font_path: None, note: Some(note) })
 }
@@ -644,6 +748,57 @@ mod tests {
         let _ = std::fs::remove_file(&not_font);
         assert!(err.contains("不是 TrueType/OpenType 字体"), "{err}");
         assert!(err.contains("zhulong-not-a-font.ttf"), "错误里带路径：{err}");
+    }
+
+    #[test]
+    fn 字体加载失败能区分没找到_格式不支持_数据无效() {
+        // 文本引擎不是 Debug，所以不能用 unwrap_err，手动取错误。
+        fn expect_error(result: Result<SharedTextEngine, FontLoadError>) -> FontLoadError {
+            match result {
+                Ok(_) => panic!("这个文件应当加载失败"),
+                Err(e) => e,
+            }
+        }
+
+        // 一、没找到：文件读不到。
+        let missing = expect_error(load_font_detailed(Path::new("不存在的字体.ttf")));
+        assert!(matches!(missing, FontLoadError::NotFound { .. }), "实际是：{missing}");
+        assert!(missing.to_string().contains("无法读取字体文件"), "{missing}");
+
+        // 二、格式不支持：文件读到了，但不是内核认识的字体格式。
+        let not_font = std::env::temp_dir().join("zhulong-not-a-font-detailed.ttf");
+        std::fs::write(&not_font, b"this is not a font at all").unwrap();
+        let unsupported = expect_error(load_font_detailed(&not_font));
+        let _ = std::fs::remove_file(&not_font);
+        assert!(unsupported.is_unsupported(), "应当是格式不支持：{unsupported}");
+        assert!(unsupported.to_string().contains("字体格式暂不支持"), "{unsupported}");
+
+        // 三、数据无效：是字体，但被截断了。
+        let fixture_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../zl-text/tests/fixtures/tiny.ttf");
+        let fixture = std::fs::read(fixture_path).unwrap();
+        let truncated = std::env::temp_dir().join("zhulong-truncated.ttf");
+        std::fs::write(&truncated, &fixture[..fixture.len() / 2]).unwrap();
+        let invalid = expect_error(load_font_detailed(&truncated));
+        let _ = std::fs::remove_file(&truncated);
+        assert!(matches!(invalid, FontLoadError::Invalid { .. }), "实际是：{invalid}");
+        assert!(!invalid.is_unsupported(), "截断的文件不是格式不支持：{invalid}");
+    }
+
+    #[test]
+    fn 候选字体把文泉驿排在_noto_与_思源之前() {
+        // Linux 上 Noto CJK 与思源黑体多是 CFF 轮廓，内核加载不了；
+        // 文泉驿是 TrueType 轮廓，必须排在它们前面。
+        let position = |name: &str| {
+            FONT_CANDIDATES.iter().position(|candidate| *candidate == name).unwrap_or_else(|| {
+                panic!("候选表里应当有 {name}")
+            })
+        };
+        assert!(position("wqy-zenhei.ttc") < position("NotoSansCJK-Regular.ttc"));
+        assert!(position("wqy-microhei.ttc") < position("NotoSansCJK-Regular.ttc"));
+        assert!(position("wqy-microhei.ttc") < position("SourceHanSansSC-Regular.otf"));
+        // Windows 侧仍然是黑体优先，渲染基线依赖它。
+        assert_eq!(position("simhei.ttf"), 0);
     }
 
     #[test]

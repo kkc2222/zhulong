@@ -17,9 +17,12 @@ zhulong 0.1 — 烛龙浏览器内核
   zhulong dom    <文件.html>                           打印解析出的 DOM 树
   zhulong layout <文件.html> [--width W]               打印布局树（每个盒子的坐标）
 
-字体：不指定 --font 时在系统字体目录里按 simhei.ttf、Deng.ttf、msyh.ttc、simsun.ttc、arial.ttf
-      的顺序找第一个能加载的；都没有则回退到内置点阵字体（中文显示为方框）。
-      支持 TrueType 轮廓的 .ttf 与 .ttc（取第一个能用的 face），不支持 CFF 的 .otf。
+字体：不指定 --font 时在系统字体目录里按候选顺序找第一个能加载的——
+      Windows 上是 simhei.ttf、Deng.ttf、msyh.ttc、simsun.ttc；
+      Linux 与国产 OS 上优先文泉驿（wqy-zenhei.ttc、wqy-microhei.ttc）。
+      都找不到则回退到内置点阵字体（中文显示为方框）。
+      只支持 TrueType 轮廓的 .ttf 与 .ttc（取第一个能用的 face）；
+      CFF 轮廓的 .otf（例如 Noto CJK、思源黑体）当前不支持。
 
 窗口操作：←→ 按钮后退/前进、R 刷新、H 首页；地址栏显示标题与当前路径。
 快捷键：Alt+←/→ 前进后退、F5 刷新、Alt+Home 首页；

@@ -7,7 +7,19 @@
 //!
 //! 支持：协议（scheme）、用户信息（userinfo）、主机（host）、端口（port）、
 //! 路径（path）、查询（query）、片段（fragment）；绝对 URL 与相对 URL 解析；
-//! 百分号编码与解码；默认端口；`file:` URL 的跨平台路径往返。
+//! 百分号编码与解码；默认端口；`file:` URL 的跨平台解析。
+//!
+//! # `file:` URL 与本地路径
+//!
+//! 本模块只负责**解析**：`file:///C:/dir/a.html` 与 `file:///home/u/a.html`
+//! 都能解析出来，并且 `scheme`、`host`、`path` 三段信息**分开保存**，
+//! 不把路径拼成一个字符串——这样批次 B 的 `zl-platform::path`（P04）
+//! 才能按运行平台决定怎么把路径还原成本地路径、怎么把本地路径变成 URL。
+//!
+//! **路径 ↔ URL 的双向转换不在本模块**：那一层需要知道「当前平台的路径
+//! 长什么样」（Windows 的 `C:\dir\a.html` 与 POSIX 的 `/home/u/a.html`
+//! 差别很大），属于平台抽象层的职责，硬编码在网络层会出现两套互相
+//! 打架的实现。
 //!
 //! **不支持**（v1 明确拒绝或按简化规则处理）：
 //!
@@ -26,7 +38,6 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::path::{Path, PathBuf};
 
 /// URL 解析失败的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,10 +56,6 @@ pub enum UrlError {
     InvalidCharacter(char),
     /// 相对 URL 没有可用的基准。
     NoBase,
-    /// `file:` URL 里没有可用的路径。
-    MissingFilePath,
-    /// 路径不是绝对路径，不能转换成 `file:` URL。
-    RelativeFilePath,
 }
 
 impl fmt::Display for UrlError {
@@ -63,8 +70,6 @@ impl fmt::Display for UrlError {
             }
             Self::InvalidCharacter(ch) => write!(f, "URL 里出现了不允许的字符：{ch}"),
             Self::NoBase => write!(f, "相对 URL 没有基准地址"),
-            Self::MissingFilePath => write!(f, "file URL 里没有路径"),
-            Self::RelativeFilePath => write!(f, "只有绝对路径才能转换成 file URL"),
         }
     }
 }
@@ -159,63 +164,6 @@ impl Url {
     /// 路径的百分号解码结果。
     pub fn decoded_path(&self) -> String {
         percent_decode(&self.path)
-    }
-
-    /// 把 `file:` URL 变成本地路径。
-    ///
-    /// 跨平台口径：
-    ///
-    /// - `file:///C:/dir/a.html`（Windows 盘符）→ `C:/dir/a.html`；
-    /// - `file:///home/x.html`（POSIX 绝对路径）→ `/home/x.html`；
-    /// - `file://localhost/home/x.html` 里的 `localhost` 按 WHATWG 当成空主机，
-    ///   结果与上一行相同；
-    /// - 带远程主机的 `file://server/share` v1 不支持（返回 `None`）。
-    ///
-    /// 路径里保留百分号编码的字符会被解码。
-    pub fn file_path(&self) -> Option<PathBuf> {
-        if self.scheme != "file" {
-            return None;
-        }
-        if !self.host.is_empty() {
-            return None;
-        }
-        let path = percent_decode(&self.path);
-        if is_windows_drive_path(&path) {
-            // 去掉盘符前面那个多出来的斜杠：C:/dir/a.html。
-            return Some(PathBuf::from(&path[1..]));
-        }
-        Some(PathBuf::from(path))
-    }
-
-    /// 把本地路径变成 `file:` URL。
-    ///
-    /// 跨平台口径：
-    ///
-    /// - 形如 `C:/dir/a.html` 的 Windows 盘符路径 → `file:///C:/dir/a.html`；
-    /// - POSIX 绝对路径 `/home/x.html` → `file:///home/x.html`；
-    /// - 反斜杠只在「看起来是 Windows 盘符路径」时才换成斜杠，
-    ///   因为在 POSIX 上反斜杠是合法的文件名字符，不能乱动。
-    ///
-    /// 相对路径会被拒绝（`file:` URL 只能表示绝对路径）。
-    pub fn from_file_path(path: &Path) -> Result<Url, UrlError> {
-        let raw = path.to_string_lossy().into_owned();
-        let is_drive = looks_like_windows_drive(&raw);
-        let normalized = if is_drive { raw.replace('\\', "/") } else { raw };
-        if !is_drive && !normalized.starts_with('/') {
-            return Err(UrlError::RelativeFilePath);
-        }
-        let trimmed = normalized.trim_start_matches('/');
-        Ok(Url {
-            scheme: "file".to_string(),
-            username: String::new(),
-            password: None,
-            host: String::new(),
-            port: None,
-            path: format!("/{}", percent_encode(trimmed, EncodeSet::Path)),
-            query: None,
-            fragment: None,
-            has_authority: true,
-        })
     }
 }
 
@@ -694,21 +642,6 @@ fn hex_value(byte: u8) -> Option<u8> {
     }
 }
 
-/// 路径是不是 Windows 盘符形式（`/C:/...`）。
-fn is_windows_drive_path(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 2
-        && bytes[0] == b'/'
-        && bytes[1].is_ascii_alphabetic()
-        && bytes.get(2) == Some(&b':')
-}
-
-/// 字符串是不是 Windows 盘符形式（`C:/...` 或 `C:\...`）。
-fn looks_like_windows_drive(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -893,43 +826,44 @@ mod tests {
     }
 
     #[test]
-    fn file_url_round_trips_on_windows_style_path() {
+    fn file_url_keeps_scheme_host_and_path_apart() {
+        // Windows 形态：盘符属于路径段，不单独拆出来。
         let parsed = url("file:///C:/path/to.html");
         assert_eq!(parsed.scheme, "file");
         assert_eq!(parsed.host, "");
         assert_eq!(parsed.path, "/C:/path/to.html");
-        let path = parsed.file_path().expect("应当能换成本地路径");
-        assert_eq!(path, PathBuf::from("C:/path/to.html"));
-        let again = Url::from_file_path(&path).unwrap();
-        assert_eq!(again.to_string(), "file:///C:/path/to.html");
+        assert_eq!(parsed.decoded_path(), "/C:/path/to.html");
     }
 
     #[test]
-    fn file_url_round_trips_on_posix_style_path() {
+    fn file_url_parses_posix_style_path() {
         let parsed = url("file:///home/x.html");
+        assert_eq!(parsed.scheme, "file");
+        assert_eq!(parsed.host, "");
         assert_eq!(parsed.path, "/home/x.html");
-        let path = parsed.file_path().expect("应当能换成本地路径");
-        assert_eq!(path, PathBuf::from("/home/x.html"));
-        let again = Url::from_file_path(&path).unwrap();
-        assert_eq!(again.to_string(), "file:///home/x.html");
     }
 
     #[test]
     fn file_url_treats_localhost_as_empty_host() {
         let parsed = url("file://localhost/home/x.html");
         assert_eq!(parsed.host, "");
-        assert_eq!(parsed.file_path(), Some(PathBuf::from("/home/x.html")));
+        assert_eq!(parsed.path, "/home/x.html");
     }
 
     #[test]
-    fn file_url_rejects_relative_path() {
-        assert_eq!(Url::from_file_path(Path::new("a/b.html")), Err(UrlError::RelativeFilePath));
-    }
-
-    #[test]
-    fn file_url_with_remote_host_is_not_converted() {
+    fn file_url_keeps_remote_host_in_the_host_field() {
+        // 远程主机（UNC 共享）落在 host 段里，不会混进路径。
         let parsed = url("file://server/share/a.html");
-        assert_eq!(parsed.file_path(), None);
+        assert_eq!(parsed.scheme, "file");
+        assert_eq!(parsed.host, "server");
+        assert_eq!(parsed.path, "/share/a.html");
+    }
+
+    #[test]
+    fn file_url_decodes_percent_escapes_in_path() {
+        let parsed = url("file:///home/%E7%83%9B%E9%BE%99.html");
+        assert_eq!(parsed.path, "/home/%E7%83%9B%E9%BE%99.html");
+        assert_eq!(parsed.decoded_path(), "/home/烛龙.html");
     }
 
     #[test]

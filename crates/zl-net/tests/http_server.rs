@@ -214,6 +214,20 @@ fn connection_refused_returns_connect_error() {
     let request = Request::get(&format!("http://{address}/")).expect("URL 应当能解析");
     let error = HttpClient::new().with_timeout(Duration::from_millis(500)).send(&request).unwrap_err();
     assert!(matches!(error, NetError::Connect { .. }), "应当是连接失败，实际是：{error}");
+    // 「连接被拒绝」是失败，不能与「内核不支持」混为一谈。
+    assert!(!error.is_unsupported(), "连接被拒绝属于失败：{error}");
+    assert!(error.to_string().contains("连接失败"), "{error}");
+}
+
+#[test]
+fn https_is_reported_as_unsupported_rather_than_as_a_failure() {
+    let request = Request::get("https://example.com/").expect("URL 应当能解析");
+    let error = HttpClient::new().send(&request).unwrap_err();
+    assert!(matches!(error, NetError::Unsupported { .. }), "实际是：{error}");
+    assert!(error.is_unsupported(), "https 属于「内核还没有这个能力」：{error}");
+    let text = error.to_string();
+    assert!(text.contains("暂不支持"), "{text}");
+    assert!(text.contains("TLS"), "{text}");
 }
 
 #[test]

@@ -11,6 +11,11 @@
 //! - **有 I/O 的部分**（`http`）：只依赖 `std::net`，每个请求新建一条连接。
 //!
 //! 压缩解码复用自研的 `zl-inflate`（零第三方依赖），见 [`zl_inflate`]。
+//!
+//! `file:` URL 与本地路径的双向转换不在本层：那一层需要知道当前平台的
+//! 路径形态（Windows 的盘符与 POSIX 的根目录差别很大），属于平台抽象层
+//! `zl-platform::path`（批次 B 的 P04）的职责。本层只负责解析，并把
+//! `scheme` / `host` / `path` 三段信息分开保存，不拼成单一字符串。
 
 pub mod charset;
 pub mod cookie;
@@ -19,7 +24,10 @@ pub mod http;
 pub mod mime;
 pub mod url;
 
-pub use charset::{decode, decode_content_type, parse_charset, Charset};
+pub use charset::{
+    content_type_charset, decode, decode_checked, decode_content_type, decode_content_type_checked,
+    parse_charset, Charset, CharsetError,
+};
 pub use cookie::{
     build_cookie_header, matching, parse_set_cookie, parse_set_cookie_at, Cookie, SameSite, SetCookie,
 };
