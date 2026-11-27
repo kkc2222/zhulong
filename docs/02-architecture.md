@@ -158,7 +158,7 @@ zhulong（CLI/GUI 外壳）  zhulong-mcp  zhulong-script（脚本进程）  zhul
 | 层 | 位置 | 内容 | 硬性规则 |
 | --- | --- | --- | --- |
 | **L1 内核层** | `zl-html` `zl-dom` `zl-css` `zl-layout` `zl-paint` `zl-text` `zl-engine` `zl-geom` `zl-json` `zl-inflate` `zl-net`（纯协议部分）`zl-netctx` `zl-principal` `zl-task` `zl-sched` `zl-ipc` `zl-js` `zl-webapi` `zl-semantic` `zl-kb` `zl-api` `zl-mcp` `zl-wasm` `zl-node` `zl-taskcenter` `zl-kernel` | 纯 Rust 算法：解析、样式、布局、光栅化、文本、协议编解码 | **零平台分支**：不出现 `cfg(target_os)` / `cfg(windows)`，不直接读平台环境变量做平台判断；只用 `std` 的跨平台子集；`#![forbid(unsafe_code)]` |
-| **L2 平台抽象层** | `zl-platform`（`src/lib.rs` 与新增 `src/traits.rs` `src/font.rs` `src/tls.rs` `src/path.rs`） | 只放**安全**的类型与 trait：`WindowBackend` `EventSink` `EventSource` `FontLocator` `TlsProvider`，以及平台无关的目录候选表、路径/URL 归一、字符集名归一 | `#![deny(unsafe_code)]`；不含任何 `extern` 声明与裸指针；不含 `cfg(target_os)`（后端选择集中在一处） |
+| **L2 平台抽象层** | `zl-platform`（`src/lib.rs` 与新增 `src/traits.rs` `src/font.rs` `src/path.rs`；**TLS 抽象不在这一层**——`TlsProvider`/`TlsStream` 定义在 `zl-net/src/tls.rs`，`zl-platform` 只提供 `src/schannel.rs` 后端） | 只放**安全**的类型与 trait：`WindowBackend` `EventSink` `EventSource` `FontLocator`，以及平台无关的目录候选表、路径/URL 归一 | `#![deny(unsafe_code)]`；不含任何 `extern` 声明与裸指针；不含 `cfg(target_os)`（后端选择集中在一处） |
 | **L3 平台实现层** | `zl-platform/src/` 下的平台后端文件：`win32.rs`（已落地）`schannel.rs`（P06）`x11.rs`（P11 之后）`stub.rs`（降级） | 真正的系统调用：Win32 窗口与 SChannel，未来的 X11 与 Wayland | **`unsafe` 只允许出现在本层的文件里**；每个 `unsafe` 块前必须有 `// SAFETY:` 注释；由 §9.6 的静态检查护栏强制 |
 
 依赖方向不变且更严格：**L1 → L2 → L3**，L3 不认识 L1/L2 的业务语义（`win32.rs` 只认识 `Canvas`、`Event`、`Cursor`、`Key` 四个数据形状）。
@@ -543,7 +543,7 @@ pub trait HostContext {
 | `zl-html` | M6：`scripts.rs`（`script_sources`） | M6 | 无 |
 | `zl-engine` | **M2（已完成）**：`Page::relayout/set_viewport` 改调 `layout_viewport`；新增 `clamp_scroll`、`paint(scroll)`、`hit_test/link_at`（裁剪感知）；布局与命中测试复用同一套视口。M5：`styled.rs`（拆出 `StyledDocument`，`Page` 内部组合）；`paint.rs`（三个自由函数）；M4：`relayout_dirty` | M2/M4/M5 | 无 |
 | `zl-paint` | **M1（已完成）**：`paint_fragment` 改为调用 `TextEngine::draw_styled`，字重取自 `Fragment.style.font_weight`（点阵字体的默认实现忽略它）。**M2（已完成）**：`paint_children/paint_fragment` 应用 `Fragment.clip`（与 `zl-layout::overflow::intersect` 同口径）、绘制滚动条占位、支持 `scroll` 平移与 `blit_canvas`（供 `shell_canvas`）。M4：`region.rs`（`paint_tree_region`） | M1/M2/M4 | 无 |
-| `zl-platform` | **M2（已完成）**：`Key` 新增 `Back/Forward/Reload/HomePage`；`win32.rs` 用 `GetKeyState(VK_MENU)` 翻译 Alt+←/→/Home、F5。新增 `unsafe` 仍只在 `win32.rs`。**M3（v1.3 追记，P01/P02/P06）**：拆成三层（§3.4）——`src/lib.rs` 收拢 `Window` 门面与 `Event/Key/Cursor`；新增 `src/traits.rs`（`WindowBackend` `EventSink` `EventSource`）、`src/font.rs`（`FontLocator` + 跨平台字体目录与候选表）、`src/tls.rs`（`TlsProvider` 抽象）与 `src/schannel.rs`（Windows TLS 后端）、`src/path.rs`（`file://` ↔ 路径、数据目录）；`win32.rs` 改为 `WindowBackend` 的一个实现；`stub.rs` 扩为「无窗口平台的降级后端」。`Window` 的**公开方法签名一个不变**（§5.6）。M5：`quota.rs`、`window_set.rs`；M6：`Window::wait_event(timeout)`；M8：`entropy()` | M2/M3/M5/M6/M8 | 无 |
+| `zl-platform` | **M2（已完成）**：`Key` 新增 `Back/Forward/Reload/HomePage`；`win32.rs` 用 `GetKeyState(VK_MENU)` 翻译 Alt+←/→/Home、F5。新增 `unsafe` 仍只在 `win32.rs`。**M3（v1.3 追记，P01/P02/P06）**：拆成三层（§3.4）——`src/lib.rs` 收拢 `Window` 门面与 `Event/Key/Cursor`；新增 `src/traits.rs`（`WindowBackend` `EventSink` `EventSource`）、`src/font.rs`（`FontLocator` + 跨平台字体目录与候选表）、`src/path.rs`（`file://` ↔ 路径、数据目录）、`src/schannel.rs`（Windows TLS 后端；**`TlsProvider` 抽象在 `zl-net/src/tls.rs`，不在本 crate**）；`win32.rs` 改为 `WindowBackend` 的一个实现；`stub.rs` 扩为「无窗口平台的降级后端」。`Window` 的**公开方法签名一个不变**（§5.6）。M5：`quota.rs`、`window_set.rs`；M6：`Window::wait_event(timeout)`；M8：`entropy()` | M2/M3/M5/M6/M8 | 无 |
 | `zhulong` | **M1（已完成）**：`load_file`、`run_window` 增加 `text: &dyn TextEngine` 参数；`TextEngineChoice`、`resolve_text_engine`、`load_font`、`FONT_CANDIDATES`，CLI `--font`。**M2（已完成，B12）**：`BrowserShell`、`shell_canvas`、`default_home`、`TOOLBAR_HEIGHT`、`ToolbarButton`、`Key`/`ShellCommand` 翻译、`resolve_link`；`tests/browser_shell.rs`、`tests/render_regression.rs` + 快照；**批次 A（已落地）**：`FontLoadError { NotFound, Unsupported, Invalid }` + `load_font_detailed()`（`load_font()` 签名不变）、`resolve_text_engine` 的 note 分三档（区分「没找到」与「格式不支持」）、跨平台 `system_font_dirs()`（按 `#[cfg(target_os)]` 分支）、`FONT_CANDIDATES` 增 Linux 名单；M3：`open` 支持 `http://`；M5：`task` 子命令、`taskcenter` 命令；M6：`--no-js`；M7：`kb` 子命令；M8：`api` 子命令。**M3（v1.3 追记，P02/P04/P07）**：`system_font_dirs()` 与 `FONT_CANDIDATES` 迁到 `zl-platform::font`，本 crate 用 `pub use` 再导出（**调用点与签名不变**）；`FontLoadError` 与 `load_font_detailed` 迁到 `zl-text::font`（新模块），本 crate 同样 `pub use` 再导出；`resolve_link` 改走 `zl-platform::path` 的跨平台解析（`file://`、盘符、UNC、`..` 归一）；无窗口平台自动降级到 headless 渲染 | M1/M2/M3–M8 | 无 |
 
 ### 3.2 新增 crate
@@ -770,7 +770,7 @@ pub trait HostContext {
 | `zl-html` | `src/scripts.rs` | M6 |
 | `zl-engine` | `src/styled.rs` `src/paint.rs`（M5；M2 直接在 `src/lib.rs` 改 `Page` 的视口/滚动/命中，未新建文件） | M5 |
 | `zl-paint` | `src/region.rs`（M4；M2 裁剪/滚动条占位/平移直接落在 `src/lib.rs`） | M4 |
-| `zl-platform` | `src/quota.rs` `src/window_set.rs`（M5/M6/M8）；M2 在 `src/lib.rs`、`src/win32.rs`、`src/stub.rs` 修改（`Key` 四个新枚举与翻译），无新增文件；**批次 A 已落地** `tests/cross_platform.rs`（跨平台护栏雏形，P08 在同一文件上扩展）；**v1.3（P01/P02/P04/P06）**：`src/traits.rs`（`WindowBackend` `EventSink` `EventSource`）`src/font.rs`（`FontLocator` + 跨平台目录/候选表；`FontLoadError` 在 `zl-text`，此处只用）`src/tls.rs`（TLS 抽象侧的类型）`src/schannel.rs`（Windows TLS 后端，**`unsafe` 白名单文件**）`src/path.rs`（`file://` ↔ 路径、`..` 归一、数据目录）`tests/font_dirs.rs` `tests/path.rs`（P02/P04） | M2/M3/M5/M6/M8 |
+| `zl-platform` | `src/quota.rs` `src/window_set.rs`（M5/M6/M8）；M2 在 `src/lib.rs`、`src/win32.rs`、`src/stub.rs` 修改（`Key` 四个新枚举与翻译），无新增文件；**批次 A 已落地** `tests/cross_platform.rs`（跨平台护栏雏形，P08 在同一文件上扩展）；**v1.3（P01/P02/P04/P06）**：`src/traits.rs`（`WindowBackend` `EventSink` `EventSource`）`src/font.rs`（`FontLocator` + 跨平台目录/候选表；`FontLoadError` 在 `zl-text`，此处只用）`src/schannel.rs`（Windows TLS 后端，**`unsafe` 白名单文件**；**TLS 抽象 `TlsProvider` 在 `zl-net/src/tls.rs`，本 crate 不再设 `src/tls.rs`**）`src/path.rs`（`file://` ↔ 路径、`..` 归一、数据目录）`tests/font_dirs.rs` `tests/path.rs`（P02/P04） | M2/M3/M5/M6/M8 |
 | `zl-inflate` | `src/lib.rs` `src/huffman.rs` `src/gzip.rs` `tests/vectors.rs` | M3 |
 | `zl-net` | `src/lib.rs` `src/url.rs` `src/mime.rs` `src/charset.rs` `src/headers.rs` `src/cookie.rs` `src/http.rs` `src/tls.rs`（可选）`tests/http_server.rs`；**v1.3（P05/P06）**：`src/tls/schannel.rs`（SChannel 适配器，零 `unsafe`）、`tests/charset_gb.rs`（GB18030/GBK 测试）`tests/tls_unsupported.rs`（无 provider 时的 `Unsupported` 路径） | M3 |
 | `zl-principal` | `src/lib.rs` `src/policy.rs` `src/approval.rs` `src/token.rs` | M3/M5/M8 |
@@ -1890,6 +1890,15 @@ sequenceDiagram
 **定位**：P 段是**跨平台与国产操作系统适配**的独立任务线，字母 `P` 取自 Platform。它不属于 M1–M9 任一里程碑，而是**横切**的：P01–P07 是 M3 批次 B/C 里的「地基」，P08–P10 是随之而来的护栏与验证，P11 是独立立项。
 
 **批次归属（给工程师）**：P01、P04 与批次 B 同批；P02、P05、P06 与批次 C 同批（或紧随）；P07 与批次 C 同批；P08、P09、P10 在 M3 收尾前完成；P11 只出设计文档。
+
+> **批次纪律（v1.3 追记 A 追加，2026-11-27，主理人定）**：
+>
+> 1. **按批交付，不得跨批顺手做**。批次 B 只做 C08–C10 + P01 + P04；批次 C 只做 P02/P03/P05/P06/P07；P08–P10 属 M3 收尾。**在批次 B 里提前做批次 C 的事**（例如把 `FontLoadError` 提前迁出 `zhulong`）会让批次 C 的验收清单对不上账，因此**不做**。
+> 2. **范围与接口归属的变更，先由主理人定**。本表的「涉及文件 / 要做的事 / 验收 / 依赖」四列是批次验收的唯一依据；任何会改变**任务范围**或**跨 crate 接口归属**的修订（例如把某个类型挪到另一个 crate、增删一条依赖），先经主理人裁定，再回写本表。
+> 3. **依赖改动要错开**。根 `Cargo.toml` 的 `[workspace.dependencies]` 与各 crate 的 `Cargo.toml` 是共享改动点；同一时段只由一个人改，改的人用 `git add <具体路径>` 精确暂存，避免把别人的在途改动带进提交。
+> 4. **对外承诺统一出口**。像「Linux TLS 后置」「OpenSSL 动态链接暂不做」这类结论，写进本文档即等于对用户做出承诺，一律由主理人出口；工程师与架构师在任务书与裁定记录中保持口径一致即可。
+>
+> 技术细节的澄清（某个 API 怎么用、某个报错怎么解读、文档某句话指什么）可以在工程师、架构师之间直接进行，**不必绕行**——只是**不要在澄清之外顺带改变任务范围**。
 
 | 编号 | 任务 | 涉及文件 | 要做的事 | 验收 | 依赖 | 批次 |
 | --- | --- | --- | --- | --- | --- | --- |
