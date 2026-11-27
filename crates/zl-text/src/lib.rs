@@ -13,9 +13,14 @@
 //!
 //! 模块划分：[`sfnt`]（容器与表目录）→ [`glyf`]（字形轮廓）→ [`raster`]（覆盖率掩码），
 //! [`cmap`] 与 [`shape`] 负责字符到字形的映射与整形，[`truetype`] 把它们拼成 `TextEngine`。
+//!
+//! [`font`] 是「一个字体文件」这一层：加载、错误分类（[`FontLoadError`]）与
+//! 家族名读取（[`family_names`]）。它不关心字体从哪来——从系统目录里发现
+//! 字体是平台层（`zl-platform::font`）的事。
 
 mod bitmap;
 mod cmap;
+pub mod font;
 mod glyf;
 mod raster;
 mod sfnt;
@@ -27,6 +32,7 @@ use zl_geom::Color;
 
 pub use bitmap::BitmapFont;
 pub use cmap::{Cmap, hmtx_advance};
+pub use font::{FontLoadError, family_names, load_font_bytes, load_font_detailed};
 pub use glyf::{CurvePoint, Outline, Path};
 pub use raster::{Mask, dilate_h, fill_path};
 pub use sfnt::{Sfnt, TableRecord};

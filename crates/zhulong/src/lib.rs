@@ -11,8 +11,15 @@ use zl_engine::Page;
 use zl_geom::{Color, Edges, Rect};
 use zl_kernel::{resolve_url, Kernel, LoadError, LoadedDocument, NetworkContextId};
 use zl_paint::{draw_border, Canvas};
+use zl_platform::font::{FontLocator, SystemFontLocator, FONT_FAMILY_NAMES};
 use zl_platform::{Cursor, Event, Key, Window};
-use zl_text::{BitmapFont, PixelSink, SharedTextEngine, TextEngine, TrueTypeFont};
+use zl_text::{BitmapFont, PixelSink, SharedTextEngine, TextEngine};
+
+// 字体的**发现**在平台层（`zl-platform::font`），字体的**加载与错误分类**在
+// 文本层（`zl-text::font`）。这里原样再导出，旧调用点
+// （`zhulong::FONT_CANDIDATES`、`zhulong::load_font_detailed` 等）一行都不用改。
+pub use zl_platform::font::{system_font_dirs, FONT_CANDIDATES};
+pub use zl_text::{FontLoadError, load_font_detailed};
 
 /// 渲染背景色：白。
 pub const BACKGROUND: Color = Color::WHITE;
@@ -21,45 +28,6 @@ pub const BACKGROUND: Color = Color::WHITE;
 pub const DEFAULT_WIDTH: u32 = 1024;
 /// 默认视口高度（CSS 像素）。
 pub const DEFAULT_HEIGHT: u32 = 720;
-
-/// 没有指定 `--font` 时，按这个顺序在系统字体目录里找第一个能加载的文件。
-///
-/// 顺序是按「能不能真的渲染中文」排的，不是按名气排的：
-///
-/// - **Windows 自带字体排在最前**：`simhei.ttf`（黑体）是首选，中文页面在
-///   Windows 上一直用它，渲染基线不能变；后面是 `Deng.ttf`、`msyh.ttc`、
-///   `simsun.ttc` 与两个拉丁字体。
-/// - **Linux / 国产 OS 优先文泉驿**：`wqy-microhei.ttc` 与 `wqy-zenhei.ttc`
-///   都是 TrueType（glyf）轮廓，内核能直接用；`DroidSansFallbackFull.ttf`
-///   同理。顺序与架构 §5.6.2 的 `FONT_CANDIDATES_LINUX` 一致。
-/// - **Noto CJK 与思源黑体排在文泉驿之后**：它们多数是 CFF 轮廓（`OTTO`），
-///   当前内核只支持 glyf 轮廓，会被跳过并记进提示里；等 CFF 支持（M3 的 P03）
-///   落地之后，这一组才应该排到前面。
-/// - 最后是两个拉丁字体兜底（没有中文字形）。
-///
-/// 注意：字体文件只在运行时读取，仓库里没有任何系统字体的拷贝。
-pub const FONT_CANDIDATES: &[&str] = &[
-    // Windows 自带：simhei 是黑体，中文页面的首选，渲染基线依赖它。
-    "simhei.ttf",
-    "Deng.ttf",
-    "msyh.ttc",
-    "simsun.ttc",
-    "arial.ttf",
-    "Arial Unicode.ttf",
-    // Linux / 国产 OS：文泉驿与 Droid Sans Fallback 都是 TrueType 轮廓，
-    // 能直接用，排在 Noto 与思源之前（顺序与架构 §5.6.2 的
-    // `FONT_CANDIDATES_LINUX` 一致）。
-    "wqy-microhei.ttc",
-    "wqy-zenhei.ttc",
-    "DroidSansFallbackFull.ttf",
-    // Noto 与思源黑体：多为 CFF 轮廓，当前内核加载不了（等 M3 的 P03）。
-    "NotoSansCJK-Regular.ttc",
-    "NotoSerifCJK-Regular.ttc",
-    "SourceHanSansSC-Regular.otf",
-    // 其余的拉丁字体兜底。
-    "DejaVuSans.ttf",
-    "LiberationSans-Regular.ttf",
-];
 
 /// 选定的文本引擎，以及它是怎么来的。
 #[derive(Clone)]
@@ -82,144 +50,6 @@ impl TextEngineChoice {
     }
 }
 
-/// 系统字体目录（按优先级）。
-///
-/// 按平台分支，全部用跨平台的 `std::path` 拼路径，不出现任何盘符字面量：
-///
-/// - **Windows**：`%WINDIR%\Fonts`、`%LOCALAPPDATA%\Microsoft\Windows\Fonts`；
-/// - **Linux 与国产 OS**（统信 UOS、麒麟 Kylin、openEuler、Anolis、Deepin 等
-///   都是 Linux 内核）：`/usr/share/fonts`、`/usr/local/share/fonts`、
-///   `~/.fonts`、`~/.local/share/fonts`；
-/// - **macOS**：`/System/Library/Fonts`、`/Library/Fonts`。
-///
-/// 环境变量缺失时对应的目录会被跳过，不会退回到硬编码的盘符路径。
-pub fn system_font_dirs() -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(windir) = std::env::var_os("WINDIR").or_else(|| std::env::var_os("SystemRoot")) {
-            dirs.push(Path::new(&windir).join("Fonts"));
-        }
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            dirs.push(Path::new(&local).join("Microsoft").join("Windows").join("Fonts"));
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        dirs.push(PathBuf::from("/System/Library/Fonts"));
-        dirs.push(PathBuf::from("/Library/Fonts"));
-    }
-
-    // Linux 与其他 Unix（含统信、麒麟、openEuler 等国产发行版）。
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-    {
-        dirs.push(PathBuf::from("/usr/share/fonts"));
-        dirs.push(PathBuf::from("/usr/local/share/fonts"));
-        if let Some(home) = std::env::var_os("HOME") {
-            dirs.push(Path::new(&home).join(".fonts"));
-            dirs.push(Path::new(&home).join(".local").join("share").join("fonts"));
-        }
-    }
-
-    dirs
-}
-
-/// 字体加载失败的原因。
-///
-/// 分成三类是因为处置方式完全不同：
-///
-/// - [`FontLoadError::NotFound`]：文件都读不到——路径写错了、权限不对；
-/// - [`FontLoadError::Unsupported`]：文件读到了，但内核不认识这种格式
-///   （最典型的是 CFF 轮廓的 `OTTO` 字体）；
-/// - [`FontLoadError::Invalid`]：文件是字体，但数据损坏或被截断。
-///
-/// 「没找到」与「格式不支持」必须能分开：前者是部署问题，后者是内核能力
-/// 边界——在 Linux 上，前者说明机器上没装中文字体，后者说明装的是
-/// Noto CJK、思源黑体这类 CFF 轮廓字体，而内核当前只支持 TrueType 轮廓。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FontLoadError {
-    /// 读不到字体文件。
-    NotFound {
-        /// 字体路径。
-        path: PathBuf,
-        /// 底层原因。
-        message: String,
-    },
-    /// 认识这种格式，但内核还不支持。
-    Unsupported {
-        /// 字体路径。
-        path: PathBuf,
-        /// 底层原因。
-        message: String,
-    },
-    /// 文件是字体，但数据损坏或被截断。
-    Invalid {
-        /// 字体路径。
-        path: PathBuf,
-        /// 底层原因。
-        message: String,
-    },
-}
-
-impl std::fmt::Display for FontLoadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotFound { path, message } => write!(f, "无法读取字体文件 {}：{message}", path.display()),
-            Self::Unsupported { path, message } => write!(f, "无法加载字体 {}：{message}", path.display()),
-            Self::Invalid { path, message } => write!(f, "无法加载字体 {}：{message}", path.display()),
-        }
-    }
-}
-
-impl std::error::Error for FontLoadError {}
-
-impl FontLoadError {
-    /// 这个错误是不是「内核还不支持这种格式」。
-    pub fn is_unsupported(&self) -> bool {
-        matches!(self, FontLoadError::Unsupported { .. })
-    }
-}
-
-/// 把 `zl-text` 的字体错误翻译成 [`FontLoadError`]。
-fn classify_font_error(path: &Path, error: zl_text::FontError) -> FontLoadError {
-    let message = error.to_string();
-    match error {
-        zl_text::FontError::Unsupported(_) => FontLoadError::Unsupported { path: path.to_path_buf(), message },
-        zl_text::FontError::Invalid(_) => FontLoadError::Invalid { path: path.to_path_buf(), message },
-    }
-}
-
-/// 加载一个字体文件（TTF 或 TTC 的任意 face），返回带原因的错误。
-///
-/// 错误分三类（见 [`FontLoadError`]），调用方可以据此区分
-/// 「没找到字体」与「找到了但内核不支持这种轮廓」。
-pub fn load_font_detailed(path: &Path) -> Result<SharedTextEngine, FontLoadError> {
-    let bytes = std::fs::read(path).map_err(|e| FontLoadError::NotFound {
-        path: path.to_path_buf(),
-        message: e.to_string(),
-    })?;
-    let faces = TrueTypeFont::face_count(&bytes).map_err(|e| classify_font_error(path, e))?;
-    let mut first_error: Option<zl_text::FontError> = None;
-    for index in 0..faces {
-        match TrueTypeFont::from_face(bytes.clone().into(), index) {
-            Ok(font) => return Ok(std::sync::Arc::new(font) as SharedTextEngine),
-            Err(e) => {
-                first_error.get_or_insert(e);
-            }
-        }
-    }
-    // TTC 里每个 face 都加载失败（例如全是 CFF 轮廓）：给出第一个原因
-    Err(match first_error {
-        Some(e) => classify_font_error(path, e),
-        None => FontLoadError::Invalid {
-            path: path.to_path_buf(),
-            message: "文件里没有任何 face".to_string(),
-        },
-    })
-}
-
 /// 加载一个字体文件（TTF 或 TTC 的任意 face）。失败时返回带路径与原因的中文说明。
 pub fn load_font(path: &Path) -> Result<SharedTextEngine, String> {
     load_font_detailed(path).map_err(|e| e.to_string())
@@ -228,48 +58,49 @@ pub fn load_font(path: &Path) -> Result<SharedTextEngine, String> {
 /// 决定用哪个文本引擎。
 ///
 /// - 指定了 `path`：必须能加载，否则返回错误（用户明确给了文件，不该悄悄换别的）。
-/// - 没指定：按 [`FONT_CANDIDATES`] 在系统字体目录里找第一个能加载的；
-///   都找不到则回退到 [`BitmapFont`]，并在 `note` 里说明**为什么**没找到：
-///   是机器上压根没有候选字体，还是找到了但格式内核不支持（CFF 轮廓）。
+/// - 没指定：先用**文件名候选**（目录表 + 候选表）找，找不到再按**家族名**
+///   扫描目录；两者都失败则回退到 [`BitmapFont`]，并在 `note` 里说明**为什么**
+///   没找到：是机器上压根没有候选字体，还是找到了但格式内核不支持（CFF 轮廓）。
 pub fn resolve_text_engine(path: Option<&Path>) -> Result<TextEngineChoice, String> {
     if let Some(path) = path {
         let engine = load_font(path)?;
         return Ok(TextEngineChoice { engine, font_path: Some(path.to_path_buf()), note: None });
     }
-    let mut tried: Vec<FontLoadError> = Vec::new();
-    for dir in system_font_dirs() {
-        for name in FONT_CANDIDATES {
-            let candidate = dir.join(name);
-            if !candidate.is_file() {
-                continue;
-            }
-            match load_font_detailed(&candidate) {
-                Ok(engine) => {
-                    return Ok(TextEngineChoice { engine, font_path: Some(candidate), note: None })
-                }
-                Err(e) => tried.push(e),
-            }
+    let locator = SystemFontLocator::new();
+    // 一、文件名候选：按平台的目录表 + 候选表找第一个**能加载**的。
+    let primary = match locator.locate(FONT_CANDIDATES) {
+        Ok(found) => return choice_of(&found),
+        Err(error) => error,
+    };
+    // 二、家族名回退：发行版的字体文件名不统一，家族名才稳定。
+    match locator.locate_by_family(FONT_FAMILY_NAMES) {
+        Ok(found) => choice_of(&found),
+        Err(family_error) => {
+            let note = if primary.is_unsupported() {
+                // 找到了，但每一个都是内核不支持的格式（典型是 Linux 上的 CFF 轮廓）。
+                format!(
+                    "找到候选字体但格式暂不支持（{primary}），回退到内置点阵字体：中文将显示为方框。内核当前只支持 TrueType（glyf）轮廓，Noto CJK、思源黑体这类 CFF 轮廓需要 M3 的 P03 支持；也可以用 --font 指定一个 .ttf 文件"
+                )
+            } else {
+                // 一个候选文件都没见到：机器上没装这些字体。
+                format!(
+                    "系统字体目录里没有找到可用的候选字体（文件名候选：{}；按家族名扫描：{family_error}），回退到内置点阵字体：中文将显示为方框，可用 --font 指定 .ttf 文件",
+                    FONT_CANDIDATES.join("、")
+                )
+            };
+            Ok(TextEngineChoice {
+                engine: std::sync::Arc::new(BitmapFont) as SharedTextEngine,
+                font_path: None,
+                note: Some(note),
+            })
         }
     }
-    let note = if tried.is_empty() {
-        // 一个候选文件都没见到：机器上没装这些字体。
-        format!(
-            "系统字体目录里没有找到候选字体（{}），回退到内置点阵字体：中文将显示为方框，可用 --font 指定 .ttf 文件",
-            FONT_CANDIDATES.join("、")
-        )
-    } else if tried.iter().all(|e| e.is_unsupported()) {
-        // 找到了，但每一个都是内核不支持的格式（典型是 Linux 上的 CFF 轮廓）。
-        format!(
-            "找到候选字体但格式暂不支持（{}），回退到内置点阵字体：中文将显示为方框。内核当前只支持 TrueType（glyf）轮廓，Noto CJK、思源黑体这类 CFF 轮廓需要 M3 的 P03 支持；也可以用 --font 指定一个 .ttf 文件",
-            tried.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("；")
-        )
-    } else {
-        format!(
-            "候选字体都无法加载（{}），回退到内置点阵字体：中文将显示为方框，可用 --font 指定 .ttf 文件",
-            tried.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("；")
-        )
-    };
-    Ok(TextEngineChoice { engine: std::sync::Arc::new(BitmapFont) as SharedTextEngine, font_path: None, note: Some(note) })
+}
+
+/// 用找到的字体文件建一个选择结果。
+fn choice_of(path: &Path) -> Result<TextEngineChoice, String> {
+    let engine = load_font(path)?;
+    Ok(TextEngineChoice { engine, font_path: Some(path.to_path_buf()), note: None })
 }
 
 /// 从文件加载页面。文件不存在或不是 UTF-8 兼容字节时返回错误说明。
@@ -982,6 +813,7 @@ pub fn run_window_at(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zl_platform::font::{FONT_CANDIDATES_LINUX, FONT_CANDIDATES_WINDOWS};
 
     #[test]
     fn explicit_font_must_load() {
@@ -1033,16 +865,16 @@ mod tests {
     fn 候选字体把文泉驿排在_noto_与_思源之前() {
         // Linux 上 Noto CJK 与思源黑体多是 CFF 轮廓，内核加载不了；
         // 文泉驿是 TrueType 轮廓，必须排在它们前面。
-        let position = |name: &str| {
-            FONT_CANDIDATES.iter().position(|candidate| *candidate == name).unwrap_or_else(|| {
+        let position = |table: &[&str], name: &str| {
+            table.iter().position(|candidate| *candidate == name).unwrap_or_else(|| {
                 panic!("候选表里应当有 {name}")
             })
         };
-        assert!(position("wqy-zenhei.ttc") < position("NotoSansCJK-Regular.ttc"));
-        assert!(position("wqy-microhei.ttc") < position("NotoSansCJK-Regular.ttc"));
-        assert!(position("wqy-microhei.ttc") < position("SourceHanSansSC-Regular.otf"));
+        assert!(position(FONT_CANDIDATES_LINUX, "wqy-zenhei.ttc") < position(FONT_CANDIDATES_LINUX, "NotoSansCJK-Regular.ttc"));
+        assert!(position(FONT_CANDIDATES_LINUX, "wqy-microhei.ttc") < position(FONT_CANDIDATES_LINUX, "NotoSansCJK-Regular.ttc"));
+        assert!(position(FONT_CANDIDATES_LINUX, "wqy-microhei.ttc") < position(FONT_CANDIDATES_LINUX, "SourceHanSansSC-Regular.otf"));
         // Windows 侧仍然是黑体优先，渲染基线依赖它。
-        assert_eq!(position("simhei.ttf"), 0);
+        assert_eq!(FONT_CANDIDATES_WINDOWS[0], "simhei.ttf");
     }
 
     #[test]

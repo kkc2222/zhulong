@@ -5,7 +5,7 @@
 //!
 //! 这一层分成两半（架构 §3.4）：
 //!
-//! - **抽象层**（[`traits`]，将来的 `font` / `path` / `tls`）：只写安全代码，
+//! - **抽象层**（[`traits`]、[`font`]、将来的 `path` / `tls`）：只写安全代码，
 //!   用 trait 描述「平台能做什么」。内核的其余部分只认 trait，不认任何
 //!   具体系统 API。
 //! - **实现层**（`win32.rs`，将来的 `schannel.rs` / `x11.rs`）：直接声明
@@ -22,9 +22,11 @@ use std::time::Duration;
 
 use zl_paint::Canvas;
 
+pub mod font;
 pub mod path;
 pub mod traits;
 
+pub use font::{FontLocator, SystemFontLocator};
 pub use path::{data_dir, file_url_to_path, path_to_file_url, FileUrlParts, PathError};
 pub use traits::{EventQueue, EventSink, EventSource, PlatformError, WindowBackend};
 
