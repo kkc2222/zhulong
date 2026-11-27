@@ -47,8 +47,11 @@
 //! - 同一个资源的两种写法（`/中文` 与 `/%E4%B8%AD`）得到**同一个串**，
 //!   所以拿 `to_string()` 当缓存键不会分裂成两条。
 //!
-//! 顺序按 WHATWG：**先消点段（`..`、`.`），后百分号编码**——反过来会把
-//! `%2E%2E`（用户显式编码的 `..`）误当成点段消掉。
+//! 顺序按 WHATWG：**先消点段（`..`、`.`），后百分号编码**。
+//!
+//! 注：Path 编码集**不含** `.` 与 `/`，所以「先编码」也不会把 `..` 编成
+//! `%2E%2E`——两种顺序在本实现下结果完全相同。按规范顺序是为了与浏览器
+//! 保持一致、将来扩展编码集时不引入偏差。
 //!
 //! 与 WHATWG 的差别：WHATWG 会把路径里的制表符与换行**删掉**，这里是把它们
 //! 编码成 `%09`、`%0A` 保留下来。
@@ -449,7 +452,9 @@ fn build(scheme: String, mut parts: Parts) -> Result<Url, UrlError> {
         }
         path = remove_dot_segments(&path);
     }
-    // 规范化百分号编码（WHATWG 的顺序：先消点段，后编码）。
+    // 规范化百分号编码。顺序按 WHATWG：先消点段，后编码，与浏览器一致。
+    // 注：Path 编码集不含 `.` 与 `/`，所以两种顺序在本实现下结果相同；
+    // 按规范顺序是为了将来扩展编码集时不引入偏差。
     // 这是最后一步，保证存下来的 `path` 已经是编码形态。
     path = percent_encode(&path, EncodeSet::Path);
     let query = parts.query.map(|text| percent_encode(&text, EncodeSet::Query));
@@ -602,8 +607,11 @@ fn normalize_path(path: &str, special: bool) -> String {
 
 /// 归一路径并做规范化百分号编码。
 ///
-/// 顺序按 WHATWG：**先消点段，后百分号编码**。反过来会把 `%2E%2E`
-/// （用户显式编码的 `..`）误当成点段消掉。
+/// 顺序按 WHATWG：**先消点段，后百分号编码**，与浏览器一致。
+///
+/// 注：Path 编码集**不含** `.` 与 `/`，所以「先编码」也不会把 `..` 编成
+/// `%2E%2E`——两种顺序在本实现下结果完全相同；按规范顺序是为了将来扩展
+/// 编码集时不引入偏差。
 fn normalize_and_encode_path(path: &str, special: bool) -> String {
     percent_encode(&normalize_path(path, special), EncodeSet::Path)
 }
