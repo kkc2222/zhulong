@@ -143,8 +143,9 @@ fn gb_系的字符集名字认得出来但暂时不能解码() {
             "{name} 应当被解析成 GB 系，实际是：{charset:?}"
         );
         assert!(charset.is_recognized(), "{name} 应当被认识");
-        assert!(charset.is_reserved(), "{name} 应当是预留位");
-        assert!(!charset.is_supported(), "{name} 暂时还不能解码");
+        // P05 后 GB 系不再是预留位，解码表已落地。
+        assert!(!charset.is_reserved(), "{name} 不再是预留位");
+        assert!(charset.is_supported(), "{name} 现在应能解码");
     }
 }
 
@@ -156,23 +157,27 @@ fn gb2312_会被映射成_gbk() {
 
 #[test]
 fn decode_checked_对_gb_系返回_unsupported_且中文说明提到字符集() {
+    // P05 后 GB 系 checked 入口成功解码，ASCII 直通。
     for charset in [Charset::Gb18030, Charset::Gbk] {
-        let error = decode_checked(b"abc", &charset).expect_err("必须报错");
-        let CharsetError::Unsupported { charset: name, message } = &error;
-        assert_eq!(name, charset.name());
-        assert!(message.contains("字符集"), "说明里必须提到「字符集」：{message}");
-        let text = error.to_string();
-        assert!(text.contains("暂不支持"), "文案必须说明「暂不支持」：{text}");
-        assert!(text.contains(charset.name()), "文案必须提到字符集名：{text}");
+        assert_eq!(decode_checked(b"abc", &charset).unwrap(), "abc", "{charset:?} 现在应能解码");
     }
+    // 完全未知的名字仍报 Unsupported，错误语义不变。
+    let error = decode_checked(b"abc", &Charset::Unsupported("shift_jis".to_string())).unwrap_err();
+    let CharsetError::Unsupported { charset: name, .. } = &error;
+    assert_eq!(name, "shift_jis");
+    assert!(error.to_string().contains("暂不支持"), "{error}");
 }
 
 #[test]
 fn decode_对_gb_系回退到_utf8_容错而不是_panic() {
     let text = decode(&[0x61, 0xff, 0x62], &Charset::Gbk);
     assert_eq!(text, "a\u{fffd}b");
-    let text = decode("中文".as_bytes(), &Charset::Gb18030);
+    // P05 后走 GB18030 解码器：用真正的 GBK 字节 D6 D0 CE C4 解出「中文」。
+    let text = decode(&[0xd6, 0xd0, 0xce, 0xc4], &Charset::Gb18030);
     assert_eq!(text, "中文");
+    // UTF-8 的「中文」字节按 GB18030 解本来就是乱码，只断言不 panic 且结果非空。
+    let text = decode("中文".as_bytes(), &Charset::Gb18030);
+    assert!(!text.is_empty(), "UTF-8 字节按 GB18030 解得乱码，但不应 panic");
 }
 
 #[test]
@@ -194,7 +199,9 @@ fn 按_content_type_取字符集() {
     assert_eq!(content_type_charset("text/html; charset=utf-8"), Charset::Utf8);
     assert_eq!(content_type_charset("text/html; charset=GB2312"), Charset::Gbk);
     assert_eq!(decode_content_type("text/html; charset=utf-8", "烛龙".as_bytes()), "烛龙");
-    assert!(decode_content_type_checked("text/html; charset=gb2312", b"abc").is_err());
+    // P05 后 charset=gb2312 走 GB18030 解码器，checked 入口不再报错。
+    assert!(decode_content_type_checked("text/html; charset=gb2312", b"abc").is_ok());
+    assert_eq!(decode_content_type_checked("text/html; charset=gb2312", b"abc").unwrap(), "abc");
 }
 
 // ---------------------------------------------------------------------------
