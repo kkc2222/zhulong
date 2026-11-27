@@ -25,9 +25,12 @@
 pub mod kernel;
 pub mod loader;
 
-pub use kernel::{Clock, FixedClock, Kernel, SystemClock};
+pub use kernel::Kernel;
 pub use loader::{resolve_url, DocumentLoader, LoadError, LoadedDocument};
 
+// 时钟只有一个定义（在存储层 `zl-netctx`），内核层**原样转出**，
+// 这样 `zl_kernel::Clock` 仍然可用，但全仓只有一份 trait 与实现。
+//
 // 网络上下文 id 由 `zl-netctx` 定义，内核层原样转出，
 // 这样上层不必为了拿一个 id 就直接依赖存储层。
-pub use zl_netctx::context::NetworkContextId;
+pub use zl_netctx::{Clock, FixedClock, NetworkContextId, SystemClock};

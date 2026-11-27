@@ -18,80 +18,21 @@
 //! [`Clock`] 取时间，测试注入 [`FixedClock`]，需要时手动推进。
 //! 这一层**不允许**出现任何平台分支（`cfg(target_os = …)`）：
 //! 平台差异由 [`zl_platform`] 负责。
+//!
+//! # 时钟只有一份
+//!
+//! [`Clock`] 定义在存储层（`zl-netctx`），内核层**原样转出**
+//! （`zl_kernel::Clock` 就是它），**中间没有适配层**。
+//! 内核与网络上下文用的是**同一个时钟对象**，所以注入一个假时钟，
+//! 两边的时间一起被控制。
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-use zl_netctx::context::{ContextPolicy, NetworkContext, NetworkContextId};
+use zl_netctx::context::{Clock, ContextPolicy, NetworkContext, NetworkContextId, SystemClock};
 use zl_netctx::registry::{NetworkContextRegistry, RegistryError};
 use zl_principal::{Principal, PrincipalId, PrincipalKind, PrincipalRegistry};
 
 use crate::loader::{DocumentLoader, LoadError, LoadedDocument};
-
-/// 时钟：内核里所有「现在」都从这里来。
-///
-/// 必须 `Send + Sync`：上下文会在多个任务之间共享，内核本身也可能被
-/// 多个线程共用。
-pub trait Clock: std::fmt::Debug + Send + Sync {
-    /// 现在的时刻（epoch 毫秒）。
-    fn now_ms(&self) -> u64;
-}
-
-/// 真实时钟。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_ms(&self) -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|since| since.as_millis() as u64)
-            .unwrap_or(0)
-    }
-}
-
-/// 固定时钟：测试用，可以手动推进。
-#[derive(Debug, Clone, Copy)]
-pub struct FixedClock {
-    /// 当前时刻（epoch 毫秒）。
-    now_ms: u64,
-}
-
-impl FixedClock {
-    /// 新建一个固定在 `now_ms` 的时钟。
-    pub fn new(now_ms: u64) -> FixedClock {
-        FixedClock { now_ms }
-    }
-
-    /// 推进 `millis` 毫秒。
-    pub fn advance(&mut self, millis: u64) {
-        self.now_ms = self.now_ms.saturating_add(millis);
-    }
-
-    /// 把时刻设成 `now_ms`。
-    pub fn set(&mut self, now_ms: u64) {
-        self.now_ms = now_ms;
-    }
-}
-
-impl Clock for FixedClock {
-    fn now_ms(&self) -> u64 {
-        self.now_ms
-    }
-}
-
-/// 把内核的时钟接到网络上下文上。
-///
-/// 网络上下文有自己的时钟 trait（`zl_netctx` 定义的同名 trait），
-/// 这里用一层薄适配把内核的时钟送过去：两层各管各的，不合并类型。
-#[derive(Debug)]
-struct ContextClock(Arc<dyn Clock>);
-
-impl zl_netctx::context::Clock for ContextClock {
-    fn now_ms(&self) -> u64 {
-        self.0.now_ms()
-    }
-}
 
 /// 内核雏形。
 ///
@@ -141,13 +82,26 @@ impl Kernel {
     }
 
     /// 换掉时钟。
+    ///
+    /// **已经建好的上下文也跟着换**——它们和内核用的是同一个时钟对象，
+    /// 所以换一处就处处生效。
     pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
-        self.clock = clock;
+        self.clock = Arc::clone(&clock);
+        for id in self.registry.ids() {
+            let Some(shared) = self.registry.get(id) else { continue };
+            let mut guard = shared.lock().expect("上下文锁不该中毒");
+            guard.set_clock(Arc::clone(&clock));
+        }
     }
 
     /// 现在的时刻（epoch 毫秒）。
     pub fn now_ms(&self) -> u64 {
         self.clock.now_ms()
+    }
+
+    /// 从进程起点算起的单调纳秒数。
+    pub fn monotonic_ns(&self) -> u64 {
+        self.clock.monotonic_ns()
     }
 
     /// 登记一个主体。
@@ -204,7 +158,7 @@ impl Kernel {
         let clock = Arc::clone(&self.clock);
         if let Some(shared) = self.registry.get(id) {
             let mut guard = shared.lock().expect("上下文锁不该中毒");
-            guard.set_clock(Box::new(ContextClock(clock)));
+            guard.set_clock(clock);
         }
         Ok(id)
     }
@@ -254,6 +208,7 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::FixedClock;
 
     #[test]
     fn 时钟可以注入并推进() {
@@ -263,6 +218,41 @@ mod tests {
         clock.advance(500);
         kernel.set_clock(Arc::new(clock));
         assert_eq!(kernel.now_ms(), 5_500);
+    }
+
+    #[test]
+    fn 内核与上下文用同一个时钟() {
+        let mut kernel = Kernel::with_clock(Arc::new(FixedClock::new(1_000)));
+        let human = kernel.human();
+        let id = kernel.create_context(&human, "浏览").expect("应当能创建上下文");
+        let shared = kernel.context(id).expect("应当能拿到上下文");
+        {
+            let guard = shared.lock().expect("锁不该中毒");
+            assert_eq!(guard.now_ms(), 1_000, "上下文用的就是内核那个时钟");
+        }
+        // 换时钟之后，已经建好的上下文也跟着换。
+        kernel.set_clock(Arc::new(FixedClock::new(9_000)));
+        let shared = kernel.context(id).expect("应当能拿到上下文");
+        let guard = shared.lock().expect("锁不该中毒");
+        assert_eq!(guard.now_ms(), 9_000, "换时钟后上下文也应当跟着换");
+    }
+
+    #[test]
+    fn 单调时钟只增不减() {
+        let kernel = Kernel::new();
+        let first = kernel.monotonic_ns();
+        let second = kernel.monotonic_ns();
+        assert!(second >= first, "单调时钟不能往回走：{first} → {second}");
+    }
+
+    #[test]
+    fn zl_kernel_的_clock_路径可用() {
+        // `zl_kernel::Clock` 仍然是原来的调用路径（内核层原样转出存储层的 trait）。
+        // 公开路径本身由集成测试 `tests/clock_path.rs` 验证。
+        fn takes_clock(_clock: &dyn crate::Clock) {}
+        let clock = crate::SystemClock;
+        takes_clock(&clock);
+        assert!(clock.monotonic_ns() < u64::MAX);
     }
 
     #[test]

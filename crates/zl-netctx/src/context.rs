@@ -26,7 +26,8 @@
 //! 罐子（N-A2）——上层用 `Arc<Mutex<NetworkContext>>` 包住它，锁粒度是一次请求。
 
 use std::collections::HashMap;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use zl_net::cookie::{build_cookie_header, parse_set_cookie_at, Cookie};
 use zl_net::headers::Headers;
@@ -146,15 +147,42 @@ impl RequestObserver for NullObserver {
 
 /// 时钟：可注入，便于测试。
 ///
-/// 必须 `Send`：上下文会被 `Arc<Mutex<_>>` 包住，在多个任务之间共享（N-A2）。
-pub trait Clock: std::fmt::Debug + Send {
-    /// 现在的时刻（epoch 毫秒）。
+/// # 全仓只有这一个
+///
+/// 架构 §9.3 规定全局只有一个 `Clock`：**内核层**（`zl-kernel`）与
+/// **存储层**（本 crate）用的是同一个 trait、同一份实现，中间没有适配层。
+/// `zl_kernel::Clock` 只是本 trait 的原样转出。
+///
+/// 必须 `Send + Sync`：上下文会被 `Arc<Mutex<_>>` 包住，在多个任务之间共享
+/// （N-A2）；内核层则用 `Arc<dyn Clock>` 持有**同一个**时钟对象。
+pub trait Clock: std::fmt::Debug + Send + Sync {
+    /// 现在的时刻（epoch 毫秒，**墙钟**）。
+    ///
+    /// 墙钟会被 NTP 校正**跳变**，所以它只适合回答「现在是几点」，
+    /// **不适合**拿来算「过了多久」。
     fn now_ms(&self) -> u64;
+
+    /// 从**进程起点**算起的单调纳秒数。
+    ///
+    /// 单调时钟不受校时影响、只增不减，所以「过了多久」（时间预算、
+    /// 时间线事件的 `t_mono_ns`）一律用它。
+    fn monotonic_ns(&self) -> u64;
 }
 
 /// 真实时钟。
 #[derive(Debug, Default, Clone, Copy)]
 pub struct SystemClock;
+
+impl SystemClock {
+    /// 进程起点（进程内第一次用到时确定，之后一直不变）。
+    ///
+    /// 用 `OnceLock` 存，所以 `SystemClock` 仍然是**单元结构体**，
+    /// 仍然可以 `Copy`。
+    fn baseline() -> &'static Instant {
+        static BASELINE: OnceLock<Instant> = OnceLock::new();
+        BASELINE.get_or_init(Instant::now)
+    }
+}
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
@@ -163,6 +191,10 @@ impl Clock for SystemClock {
             .map(|since| since.as_millis() as u64)
             .unwrap_or(0)
     }
+
+    fn monotonic_ns(&self) -> u64 {
+        Self::baseline().elapsed().as_nanos() as u64
+    }
 }
 
 /// 固定时钟：测试用，可以手动推进。
@@ -170,28 +202,39 @@ impl Clock for SystemClock {
 pub struct FixedClock {
     /// 当前时刻（epoch 毫秒）。
     now_ms: u64,
+    /// 当前的单调时刻（纳秒）。
+    monotonic_ns: u64,
 }
 
 impl FixedClock {
     /// 新建一个固定在 `now_ms` 的时钟。
+    ///
+    /// 单调时刻跟着 `now_ms` 一起定（毫秒换算成纳秒），这样测试里
+    /// 「推进 1 毫秒」在两个时钟上是同一件事，断言也简单。
     pub fn new(now_ms: u64) -> FixedClock {
-        FixedClock { now_ms }
+        FixedClock { now_ms, monotonic_ns: now_ms.saturating_mul(1_000_000) }
     }
 
-    /// 推进 `millis` 毫秒。
+    /// 推进 `millis` 毫秒（两个时钟一起推进）。
     pub fn advance(&mut self, millis: u64) {
         self.now_ms = self.now_ms.saturating_add(millis);
+        self.monotonic_ns = self.monotonic_ns.saturating_add(millis.saturating_mul(1_000_000));
     }
 
-    /// 把时刻设成 `now_ms`。
+    /// 把时刻设成 `now_ms`（单调时刻一起设）。
     pub fn set(&mut self, now_ms: u64) {
         self.now_ms = now_ms;
+        self.monotonic_ns = now_ms.saturating_mul(1_000_000);
     }
 }
 
 impl Clock for FixedClock {
     fn now_ms(&self) -> u64 {
         self.now_ms
+    }
+
+    fn monotonic_ns(&self) -> u64 {
+        self.monotonic_ns
     }
 }
 
@@ -226,7 +269,7 @@ pub struct NetworkContext {
     /// 流量统计。
     traffic: TrafficStats,
     /// 时钟。
-    clock: Box<dyn Clock>,
+    clock: Arc<dyn Clock>,
     /// HTTP 客户端。
     client: HttpClient,
     /// 原始 URL → 最终 URL（跟随过重定向时才有）。
@@ -256,7 +299,7 @@ impl NetworkContext {
             proxy: None,
             log: NetEventLog::default(),
             traffic: TrafficStats::default(),
-            clock: Box::new(SystemClock),
+            clock: Arc::new(SystemClock),
             client: HttpClient::new(),
             final_urls: HashMap::new(),
             destroyed: false,
@@ -268,8 +311,16 @@ impl NetworkContext {
         self.clock.now_ms()
     }
 
+    /// 从进程起点算起的单调纳秒数，取自注入的时钟。
+    pub fn monotonic_ns(&self) -> u64 {
+        self.clock.monotonic_ns()
+    }
+
     /// 换掉时钟（测试用）。
-    pub fn set_clock(&mut self, clock: Box<dyn Clock>) {
+    ///
+    /// 传的是 `Arc`，所以内核层可以把**同一个时钟对象**共享给上下文，
+    /// 不需要再做一层适配。
+    pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
         self.clock = clock;
     }
 
@@ -699,5 +750,33 @@ mod tests {
         assert_eq!(clock.now_ms(), 1_000);
         clock.advance(500);
         assert_eq!(clock.now_ms(), 1_500);
+    }
+
+    #[test]
+    fn 固定时钟的单调时刻跟着一起走() {
+        let mut clock = FixedClock::new(1_000);
+        // 单调时刻跟着 `now_ms` 一起定（毫秒 → 纳秒）。
+        assert_eq!(clock.monotonic_ns(), 1_000 * 1_000_000);
+        clock.advance(500);
+        assert_eq!(clock.monotonic_ns(), 1_500 * 1_000_000);
+        clock.set(2_000);
+        assert_eq!(clock.monotonic_ns(), 2_000 * 1_000_000);
+    }
+
+    #[test]
+    fn 真实时钟的单调时刻只增不减() {
+        let clock = SystemClock;
+        let first = clock.monotonic_ns();
+        let second = clock.monotonic_ns();
+        // 用 `>=` 而不是 `>`：时钟精度可能让两次取到同一个值。
+        assert!(second >= first, "单调时钟不能往回走：{first} → {second}");
+    }
+
+    #[test]
+    fn 上下文用的是注入进来的时钟() {
+        let mut context = 上下文();
+        context.set_clock(Arc::new(FixedClock::new(7_000)));
+        assert_eq!(context.now_ms(), 7_000);
+        assert_eq!(context.monotonic_ns(), 7_000 * 1_000_000);
     }
 }
