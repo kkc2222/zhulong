@@ -27,7 +27,8 @@ classDiagram
     class FontLocator {
         <<trait>>
         +font_dirs() Vec
-        +locate(candidates) Option
+        +locate(candidates) Result
+        +locate_by_family(families) Result
     }
     class TlsProvider {
         <<trait>>
@@ -90,6 +91,7 @@ classDiagram
 
     Window *-- WindowBackend : inner
     Window ..|> EventSource : 门面实现
+    WindowBackend --|> EventSource : 超 trait（后端必须能出事件）
     WindowBackend ..> Event
     WindowBackend ..> Cursor
     EventSink ..> Event

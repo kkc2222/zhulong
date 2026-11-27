@@ -446,9 +446,17 @@ impl NetworkContext {
     /// 文档发起请求的唯一入口：jar → cache → http → 回写 jar/hsts/流量计数
     pub fn request(&mut self, req: &Request, observer: &mut dyn RequestObserver) -> Result<Response, NetError>;
     pub fn snapshot_cookies(&self) -> Vec<Cookie>;    // 导出用（N-02）
+    pub fn snapshot_cookies_with_partitions(&self) -> Vec<(Cookie, Option<String>)>;
+                                            // 克隆用：**必须带分区键**，丢键会让克隆出来的
+                                            // Cookie 掉进默认分区，等于绕过 N-A4 的分区隔离
+    pub fn snapshot_cache(&self) -> Vec<(String, CachedResponse)>;
+    pub fn now_ms(&self) -> u64;                     // 读注入的时钟（Cookie 过期、TTL、日志时间戳）
+    pub fn set_clock(&mut self, clock: Box<dyn Clock>);   // 测试用
     pub fn clear(&mut self);                           // 销毁：N-A5
 }
 ```
+
+**`User-Agent` 的优先级（v1.3 追记 C 修订）**：**请求头优先，客户端默认值兜底**——请求里带了 `User-Agent` 就用请求里的，没带才用 `HttpClient` 的默认值。这与「`host` / `content-length` / `connection` 由客户端独占写」不同：`User-Agent` 是**客户端身份**（`ClientIdentity.user_agent`），属于上下文可覆盖的语义，所以它不在「客户端独占头」之列（`is_managed_header` 仍然把它挡在「调用方逐字透传」之外，但 `build_request_head` 会**优先取请求里的值**）。`Headers::get` 大小写不敏感，`user-agent` 与 `User-Agent` 都命中。
 
 **Cookie 罐的键（v1.3 追记 B，2026-11-27 修订）**：键 = **(domain, path, name, partition)**。
 
@@ -636,6 +644,8 @@ pub trait HostContext {
 
 > **依赖方向说明（v1.3 裁定）**：`TlsProvider` **定义在 `zl-net`**（业务侧持有抽象、注入点在那里），SChannel 的 FFI **实现在 `zl-platform`**（唯一允许 `unsafe` 的 crate），两者之间的**适配器**（一层安全胶水，约 30 行、零 `unsafe`）放在 `zl-net/src/tls/schannel.rs`。代价是 `zl-net` 新增对 `zl-platform` 的依赖——这是**向下依赖**，方向正确；若反过来让 `zl-platform` 依赖 `zl-net`，会形成「平台层依赖业务层」的反向依赖，且 `zl-net` 将来若要用平台熵会成环。此代价仅是编译期的传递依赖（`zl-platform → zl-paint → zl-text`），无运行时开销、无第三方包；本轮接受。
 
+> **v1.3 追记 C 补充（批次 B 工程师提问时再次确认）**：把 trait **也**放进 `zl-platform`（于是 `zl-net` 依赖 `zl-platform` 并实现它）在**依赖方向上同样成立**，本设计**仍不采用**，理由是**职责**而非方向：`zl-platform` 是「OS 接缝层」，只提供窗口、字体、路径、TLS 这类**平台能力**；`TlsProvider` 是「内核与传输层之间的契约」，它的**注入点在 `zl-net` 的 `HttpClient` 上**。契约归契约、平台实现归平台实现——这与 §3.4.2 的「trait 定义在 L2、实现在 L3」是同一个原则，只是 L2 在这里指的是**业务侧**的 L2（`zl-net`）。
+
 #### 3.4.4 后端选择点
 
 平台分支**只允许出现在一个地方**：`zl-platform/src/lib.rs` 里的后端选择函数（`#[cfg(windows)]` / `#[cfg(not(windows))]` 各一支），以及 L3 后端文件内部的 `#[cfg]`。其余任何 crate 出现 `cfg(target_os)` 视为违规，由 P08 的静态检查护栏拦截。
@@ -702,7 +712,7 @@ pub trait HostContext {
 | **窗口** | `win32.rs` 直接实现 | 无 X11/Wayland 后端；服务器版无桌面会话 | `WindowBackend` trait；`stub.rs` 降级；headless 出 PNG；X11 独立立项 | P01 P07 P11 | R22 R24 |
 | **字体发现** | `%WINDIR%\Fonts` + 候选文件名 | 目录约定不同（`/usr/share/fonts` + `truetype/`、`opentype/` 子目录）、字体文件分散、命名不统一（`NotoSansCJK-Regular.ttc` / `NotoSansCJKsc-Regular.otf` / `SourceHanSansSC-Regular.otf` / `wqy-microhei.ttc` / `ukai.ttc` / `uming.ttc`）、**用户级目录是 `~/.local/share/fonts` 与 `~/.fonts`** | `FontLocator` trait：按平台的目录表 + 候选表 + **家族名扫描回退** | P02 | R25 R28 |
 | **字体轮廓格式** | `simhei.ttf`/`msyh.ttc`/`simsun.ttc` 都是 glyf | **Noto Sans CJK / 思源黑体的 OTC/OTF 是 CFF 轮廓** → 当前 `zl-text` 加载失败 → 中文全是方框 | 新增 `zl-text/src/cff.rs`；`Font` 门面按 sfnt 版本自动选解析器；过渡期把文泉驿（TrueType）排候选首位 | **P03** | **R28** |
-| **路径 / `file://`** | 盘符 `C:\` | 无盘符、根路径 `/`、大小写敏感、`~` 展开 | `zl-platform/src/path.rs`：`file://` ↔ 路径双向、`..`/`.` 归一、百分号解码、UNC | P04 | — |
+| **路径 / `file://`** | 盘符 `C:\` | 无盘符、根路径 `/`、大小写敏感、`~` 展开 | `zl-platform/src/path.rs`：`file://` ↔ 路径双向、`..`/`.` 归一、**百分号双向编解码**、UNC | P04 | — |
 | **数据目录** | `%LOCALAPPDATA%\zhulong\` | `$XDG_DATA_HOME`（缺省 `~/.local/share/zhulong/`） | 同上，集中在一个函数里 | P04 | — |
 | **字符集** | windows-1252 / UTF-8 | **GB2312/GBK/GB18030 仍是国内站点与本地 HTML 的常见编码** | `zl-net/src/charset.rs` 增 GB 系解码（自研表或 `encoding_rs`，见 N18） | P05 | **R23** |
 | **区域与编码环境变量** | `WINDIR`/`LOCALAPPDATA` | `LANG`/`LC_ALL`/`LC_CTYPE`（影响默认编码与 `std::env` 的行为）、`HOME`、`XDG_*` | 统一在 `zl-platform` 读取；**其他 crate 不得直接读**（§3.4.6 第 4 条） | P01 P04 P08 | — |
@@ -788,7 +798,7 @@ pub trait HostContext {
 | `zl-json` | `src/lib.rs` `src/value.rs` `src/parse.rs` `src/write.rs` `tests/conformance.rs` | M5 |
 | `zl-task` | `src/lib.rs` `src/id.rs` `src/budget.rs` `src/state.rs` `src/level.rs` `src/action.rs` `src/step.rs` `src/document.rs` `src/task.rs` `src/timeline.rs` `src/export.rs` `src/render_need.rs`（M7） | M5/M7 |
 | `zl-sched` | `src/lib.rs` `src/queue.rs` `src/quota.rs` `src/runner.rs` `src/placement.rs`（M9） | M5/M9 |
-| `zl-kernel` | `src/lib.rs` `src/kernel.rs` `src/loader.rs` `src/events.rs` `src/headless.rs` `src/script_host.rs` `src/loop.rs`（M6）`src/semantic.rs` `src/takeover.rs` `src/kb_bridge.rs`（M7）`src/api_mount.rs`（M8）`src/node_server.rs`（M9） | M5–M9 |
+| `zl-kernel` | `src/lib.rs` `src/kernel.rs` `src/loader.rs`（**M3 已落地**，C10）`src/events.rs` `src/headless.rs` `src/script_host.rs` `src/loop.rs`（M6）`src/semantic.rs` `src/takeover.rs` `src/kb_bridge.rs`（M7）`src/api_mount.rs`（M8）`src/node_server.rs`（M9）；`tests/document_loader.rs`（M3 已落地） | M3（雏形）→ M9 |
 | `zl-taskcenter` | `src/lib.rs` `src/view.rs` `src/html.rs` `src/actions.rs` `src/app.rs` `tests/snapshot.rs` | M5 |
 | `zl-ipc` | `src/lib.rs` `src/frame.rs` `src/msg.rs` `src/transport.rs` `src/endpoint.rs` `tests/roundtrip.rs` | M6 |
 | `zl-js` | `src/lib.rs` `src/value.rs` `src/engine.rs` | M6 |
@@ -1011,14 +1021,33 @@ impl CookieStore {
     pub fn purge_expired(&mut self, now_ms: u64);
 }
 // zl-netctx/src/registry.rs
+pub enum DenyReason { ProgramDefault, CrossPrincipal, NotFound }   // 拒绝的三种理由
+pub enum BindDecision { Allow, NeedApproval(ApprovalKind), Deny(DenyReason), Gone(NetworkContextId) }
+                                                                          // 四态：`Gone` **不是**拒绝的一种
+pub enum BindError { NeedsApproval(ApprovalKind), Deny(DenyReason), Gone(NetworkContextId) }
 pub fn check_bind(registry: &NetworkContextRegistry, principal: &Principal, id: NetworkContextId, policy: &TaskPolicy)
-    -> Result<(), BindError>;   // 同主体 OK；人的上下文被 AI/程序绑定 → Err(BindError::NeedsApproval(kind))；销毁的 id → Err(Gone)
+    -> Result<(), BindError>;   // 同主体 OK；人的上下文被 AI/程序绑定 → Err(BindError::NeedsApproval(kind))；
+                                // 销毁的 id → Err(Gone(id))；从未创建过的 id → Err(Deny(NotFound))
 // zl-netctx/src/context.rs
 impl NetworkContext {
     pub fn request(&mut self, req: &Request, observer: &mut dyn RequestObserver) -> Result<Response, NetError>;
+    pub fn now_ms(&self) -> u64;                     // 读注入的时钟
+    pub fn set_clock(&mut self, clock: Box<dyn Clock>);
 }
 pub trait RequestObserver { fn on_request_headers(&mut self, bytes: usize); fn on_body_chunk(&mut self, bytes: usize) -> Result<(), NetError>; }
                                                                                   // 内核用它把流量记到 Task，并在超限时中止
+// zl-net/src/http.rs
+pub enum NetError { InvalidUrl(String), Dns { host: String, message: String }, Connect { address: String, message: String },
+                     Timeout { message: String }, Protocol { message: String }, Io { message: String },
+                     Unsupported { message: String }, Gone { message: String } }
+                                                                                  // `Gone` = 上下文已销毁后的迟到请求
+                                                                                  // （与 `BindError::Gone` 配对）；`is_gone()` 供调用方分流
+// zl-netctx/src/store.rs
+impl CookieStore {
+    pub fn snapshot(&self) -> Vec<Cookie>;
+    pub fn snapshot_with_partitions(&self) -> Vec<(Cookie, Option<String>)>;   // 克隆用：保住分区键
+    pub fn snapshot_partition(&self, partition: Option<&str>) -> Vec<Cookie>;
+}
 // zl-net/src/cookie.rs（纯函数）
 pub fn parse_set_cookie(header: &str, request_url: &Url) -> Option<Cookie>;
 pub fn cookie_header<'a>(cookies: impl Iterator<Item = &'a Cookie>) -> String;
@@ -1262,7 +1291,8 @@ classDiagram
     class FontLocator {
         <<trait>>
         +font_dirs() Vec
-        +locate(candidates) Option
+        +locate(candidates) Result
+        +locate_by_family(families) Result
     }
     class TlsProvider {
         <<trait>>
@@ -1325,6 +1355,7 @@ classDiagram
 
     Window *-- WindowBackend : inner
     Window ..|> EventSource : 门面实现
+    WindowBackend --|> EventSource : 超 trait（后端必须能出事件）
     WindowBackend ..> Event
     WindowBackend ..> Cursor
     EventSink ..> Event
@@ -1365,8 +1396,11 @@ impl std::error::Error for PlatformError {}
 /// 窗口后端：把画布放上屏幕，并把系统输入翻译成内核事件。
 ///
 /// 线程模型：只能在创建它的线程上使用（Win32 与 X11 的要求均是）。
-pub trait WindowBackend {
+pub trait WindowBackend: EventSource {
     /// 创建并显示窗口；`width` / `height` 是客户区尺寸（物理像素）。
+    ///
+    /// 带 `Self: Sized` 约束，因此 `open` **不进虚表**，trait 仍然可对象化
+    /// （`Box<dyn WindowBackend>` 合法）。
     fn open(title: &str, width: u32, height: u32) -> Result<Self, PlatformError>
     where
         Self: Sized;
@@ -1405,6 +1439,11 @@ pub trait EventSource {
     fn wait_event(&mut self, timeout: Duration) -> Option<Event>;
 }
 ```
+
+**两条硬约束（v1.3 追记 C 追加，批次 B 落地后确认）**：
+
+1. **`WindowBackend: EventSource`**——「后端必须能出事件」是**类型级**约束，不是靠调用方自觉。`Window` 门面也 `impl EventSource for Window`（`poll_event` / `wait_event` 转发到 `Box<dyn WindowBackend>`），所以 M6 的内核事件循环可以只认 `EventSource`。
+2. **`wait_event(timeout)` 必须真的遵守这个上限**。Win32 上不能用阻塞的 `GetMessageW`——它会一直等，「超时」形同虚设；正确做法是**非阻塞的 `PeekMessageW` + 1ms 轮询**到截止时刻。M6 的内核事件循环拿它当「这一段时间没有新事件」的信号用，超时假了整套定时逻辑就假了。
 
 ```rust
 // crates/zl-platform/src/lib.rs —— 门面：M2 的公开 API 一个不变
@@ -1786,13 +1825,13 @@ sequenceDiagram
 | C01 | inflate 解码 | `zl-inflate/src/lib.rs`、`src/huffman.rs`、`src/gzip.rs`、`tests/vectors.rs` | 存储/固定/动态块、`max_out` 解压炸弹上限、gzip 头与尾部校验（Adler-32 实现拷贝自 `zl-paint::adler32` 并注明） | RFC 1951 向量往返；`max_out` 超限返回 `Err` | — |
 | C02 | URL 解析 | `zl-net/src/url.rs` | WHATWG 子集：scheme/authority/path/query/fragment，相对解析，百分号编码/解码；非 ASCII 主机名 v1 拒绝 | 单测 30 条（相对/绝对/`..`/默认端口） | — |
 | C03 | MIME 与字符集 | `zl-net/src/mime.rs`、`src/charset.rs`、`src/headers.rs` | `Content-Type` 解析；UTF-8（容错）/UTF-16 BOM/windows-1252 解码；头部折叠与大小写 | 单测 | — |
-| C04 | HTTP/1.1 客户端 | `zl-net/src/http.rs`、`tests/http_server.rs` | `std::net::TcpStream`：请求行/头、`Content-Length` 与 `chunked`、状态码、`Content-Encoding: gzip/deflate`、每请求新建连接；DNS 经 `ToSocketAddrs`；测试用 `TcpListener` 起本地服务器 | 对本地服务器 GET/POST/chunked/gzip 通过；超时与拒绝连接返回 `NetError` | C01 C02 C03 |
+| C04 | HTTP/1.1 客户端 | `zl-net/src/http.rs`、`tests/http_server.rs` | `std::net::TcpStream`：请求行/头、`Content-Length` 与 `chunked`、状态码、`Content-Encoding: gzip/deflate`、每请求新建连接；DNS 经 `ToSocketAddrs`；测试用 `TcpListener` 起本地服务器。**`NetError` 变体**：`InvalidUrl` / `Dns` / `Connect` / `Timeout` / `Protocol` / `Io` / `Unsupported` / **`Gone`**（上下文已销毁后的迟到请求，配 `is_gone()`）。**请求头优先级**：`User-Agent` **请求头优先、客户端默认值兜底**；`host`/`content-length`/`connection` 由客户端独占写 | 对本地服务器 GET/POST/chunked/gzip 通过；超时与拒绝连接返回 `NetError`；**请求自带 `User-Agent` 时发出的就是它**（不被客户端默认值覆盖） | C01 C02 C03 |
 | C05 | Cookie 解析与生成 | `zl-net/src/cookie.rs` | `Set-Cookie` 全部属性、`Cookie:` 头生成、domain/path/secure 匹配规则（纯函数） | 单测覆盖过期/HttpOnly/SameSite/非法丢弃 | C02 |
 | C06 | 主体身份 | `zl-principal/src/lib.rs` | `PrincipalId(u32)`、`PrincipalKind`、`Principal`、单调分配器 | 单测：id 不重复 | — |
 | C07 | Cookie 与缓存存储 | `zl-netctx/src/store.rs` | `CookieStore`（**键 = (domain, path, name, partition)**，`secure` 不参与键；`insert` 是**替换**而非追加，见 §2.7）、`CacheStore`（字节上限、`no-store/no-cache` 不缓存）、`HstsStore` | 单测：两份 store 互不可见；过期清理；**同名同域同路径后设置的覆盖先设置的**（先 `sid=1` 再 `sid=2; Secure` → 罐里只剩一条，`matching()` 只返回一条，`Cookie:` 头不出现 `sid=1; sid=2`）；partition 不同则互不覆盖 | C05 |
-| C08 | `NetworkContext` | `zl-netctx/src/context.rs`、`src/log.rs` | `request()` 组合 jar → cache → `zl_net::http` → 回写；`ClientIdentity`、`ContextPolicy`、`epoch`、`clear()`；`NetEventLog` | 集成测试：经上下文请求本地服务器两次，第二次带 Cookie；`clear()` 后不带（N-A5） | C04 C07 C06 |
-| C09 | 注册表与绑定策略 | `zl-netctx/src/registry.rs`、`tests/isolation.rs` | 创建/销毁（清存储 + tombstone）/克隆；`check_bind`：同主体 OK、AI 绑定人的 → `NeedsApproval`、程序默认 `Deny`；AI 创建 Task 时默认分配全新上下文（依赖 Q10） | N-A1/N-A2 测试；销毁后 `get` 返回 `None`；跨主体绑定被拒 | C08 |
-| C10 | 内核雏形与文档加载器 | `zl-kernel/src/lib.rs`、`src/kernel.rs`、`src/loader.rs`；`zhulong/src/lib.rs`、`src/main.rs` | `Kernel` 骨架（时钟、主体表、上下文表）；`DocumentLoader::load(ctx, url) -> LoadedDocument{bytes, final_url, content_type}` 支持 `file://` 与 `http://`；`open` 接受 URL | `zhulong open http://127.0.0.1:PORT/` 对本地测试服务器可渲染；点击 `http` 链接可导航；现有命令输出不变 | C09 C03 |
+| C08 | `NetworkContext` | `zl-netctx/src/context.rs`、`src/log.rs` | `request()` 组合 jar → cache → `zl_net::http` → 回写；`ClientIdentity`、`ContextPolicy`、`epoch`、`clear()`；`NetEventLog`；**注入的时钟**（`now_ms()` / `set_clock()`，供 Cookie 过期、缓存 TTL、日志时间戳）；**分区感知的快照**（`snapshot_cookies_with_partitions()` / `snapshot_cache()`） | 集成测试：经上下文请求本地服务器两次，第二次带 Cookie；`clear()` 后不带（N-A5）；**上下文自定义的 `User-Agent` 真的出现在请求里**；**时钟透传**（注入固定时钟后过期判定按它走）；**克隆上下文后 Cookie 仍在原分区** | C04 C07 C06 |
+| C09 | 注册表与绑定策略 | `zl-netctx/src/registry.rs`、`tests/isolation.rs` | 创建/销毁（清存储 + tombstone）/克隆；`check_bind` **四态**：`Allow` / `NeedApproval(kind)` / `Deny(reason)` / **`Gone(id)`**；`DenyReason` **三种**：`ProgramDefault` / `CrossPrincipal` / **`NotFound`**（**「从未创建过」与「已销毁（墓碑）」必须分开报错**——前者是调用方传错 id，后者是 `epoch` 递增后的迟到请求，语义完全不同）；AI 创建 Task 时默认分配全新上下文（依赖 Q10） | N-A1/N-A2 测试；销毁后 `get` 返回 `None`；跨主体绑定被拒；**未创建过的 id 报 `NotFound`、已销毁的 id 报 `Gone`，两者文案不同** | C08 |
+| C10 | 内核雏形与文档加载器 | **新 crate `zl-kernel`**（`src/lib.rs`、`src/kernel.rs`、`src/loader.rs`、`tests/document_loader.rs`）；`zhulong/src/lib.rs`、`src/main.rs` | `Kernel` 骨架（时钟、主体表、上下文表）；`DocumentLoader::load(ctx, url) -> LoadedDocument{bytes, final_url, content_type}` 支持 `file://` 与 `http://`；`open` 接受 URL。**依赖方向** `zl-kernel → {zl-netctx, zl-net, zl-principal, zl-platform}`（全部向下 ✅）。**时钟只有一个**：`Clock` 的 trait 定义在 `zl-netctx`，`zl-kernel` 用 `pub use` 转出，全项目**不得出现第二个**（见 §9.3） | `zhulong open http://127.0.0.1:PORT/` 对本地测试服务器可渲染；点击 `http` 链接可导航；现有命令输出不变；**全仓只有一个 `Clock` trait**（护栏可查） | C09 C03 |
 | C11 | TLS（v1.3：已由 **P06** 承接，本行保留为历史追溯、不再单独执行） | `zl-net/src/tls.rs`、`Cargo.toml` | **原设计**：方案 A `rustls`+`ring` 作为可选特性；方案 B SChannel 经 `win32.rs`。**v1.3 裁定**（N4）：抽象先行 + Windows SChannel，Linux 后端后置；实现细节见 §7.10 的 P06 | `https://` 站点可打开（**仅 Windows**；Linux 给出「当前平台暂不支持 TLS」） | C10 + 用户批准 |
 
 ### 7.4 M4 增量
@@ -1897,7 +1936,7 @@ sequenceDiagram
 
 ### 7.10 跨平台适配任务（P 段，v1.3 新增）
 
-**定位**：P 段是**跨平台与国产操作系统适配**的独立任务线，字母 `P` 取自 Platform。它不属于 M1–M9 任一里程碑，而是**横切**的：P01–P07 是 M3 批次 B/C 里的「地基」，P08–P10 是随之而来的护栏与验证，P11 是独立立项。
+**定位**：P 段是**跨平台与国产操作系统适配**的独立任务线，字母 `P` 取自 Platform。它不属于 M1–M9 任一里程碑，而是**横切**的：P01–P07 是 M3 批次 B/C 里的「地基」，P08 是随之而来的护栏（**v1.3 追记 B 起与批次 C 同批**），P09/P10 是 M3 收尾的构建目标与基线复核，P11 是独立立项。
 
 **批次归属（给工程师，v1.3 追记 B 修订）**：P01、P04 与批次 B 同批；**P02、P03、P05、P06、P07、P08 与批次 C 同批**；P09、P10 属 M3 收尾；P11 只出设计文档。
 
@@ -1917,7 +1956,7 @@ sequenceDiagram
 | P01 | **平台层 trait 抽象与三层分层** | `zl-platform/src/lib.rs`、`src/traits.rs`、`src/win32.rs`、`src/stub.rs` | ① 新增 `PlatformError`、`WindowBackend`、`EventSink`、`EventSource`（§5.6.2 签名）；② `Window` 改为门面 + `Box<dyn WindowBackend>`，**七个公开方法与 `Window::open` 的返回类型 `Result<Window, String>` 一个不变**；③ `win32.rs` 改为 `WindowBackend` 的实现，`stub.rs` 改为「无窗口降级后端」；④ 后端选择集中在**一个** `#[cfg]` 函数里；⑤ 修订 `zl-platform/src/lib.rs` 的 crate 级文档措辞（「唯一含有 unsafe 的 crate」仍然成立，但「unsafe 全部封闭在私有的 win32 模块里」要改成「封闭在平台实现层文件内，白名单见 §9.6」）；⑥ `zhulong` 与 `zl-platform` 的现有调用点**零改动** | 现有 339 个测试全绿；`zhulong/tests/browser_shell.rs` 不改一行通过；新增单测：`Window::open` 在 stub 后端返回**含原因**的中文错误；`EventSource::poll_event` 与 `Window::poll_event` 行为一致 | — | **B** |
 | P02 | **字体发现跨平台化** | `zl-text/src/font.rs`（新模块）、`zl-platform/src/font.rs`（新模块）、`zl-platform/Cargo.toml`、`zhulong/src/lib.rs`、`zhulong/tests/`（字体相关测试） | ① **`FontLoadError` 与 `load_font_detailed` 从 `zhulong` 移进 `zl-text/src/font.rs`**（新模块）：`Unsupported`/`Invalid` 两类是字体格式层面的事，与 `zl_text::FontError` 同源；`zl-platform` 只能向下依赖 `zl-text`，放在 `zhulong`（上层）或 `zl-platform`（平台层）都讲不通。`zhulong` 用 `pub use zl_text::{FontLoadError, load_font_detailed};` 再导出 → **旧调用点零改动**（`load_font(path) -> Result<SharedTextEngine, String>` 签名不变）。② `zl-platform` 新增**显式**依赖 `zl-text`（现在只经 `zl-paint` 间接依赖）；`zl-text` 不新增依赖。③ `FontLocator` trait + `SystemFontLocator`（签名见 §5.6.2，`locate`/`locate_by_family` 返回 `Result<_, FontLoadError>` 而不是 `Option`）。④ 按平台的目录表：Windows `%WINDIR%\Fonts`、`%LOCALAPPDATA%\Microsoft\Windows\Fonts`；Linux `/usr/share/fonts`（含 `truetype/`、`opentype/` 子目录）、`/usr/local/share/fonts`、`~/.local/share/fonts`、`~/.fonts`、`$XDG_DATA_HOME/fonts`。⑤ 候选表按平台分（**Windows 名单原样保留**；Linux 名单见 §5.6.2，批次 A 已逐条对齐）。⑥ 回退策略：文件名候选失败后，按**家族名**扫描目录（读 `name` 表）匹配「思源黑体/Source Han Sans/Noto Sans CJK/文泉驿/黑体」等。⑦ `zhulong::system_font_dirs()` 与 `FONT_CANDIDATES` **迁到 `zl-platform::font`**，本 crate 用 `pub use` 再导出（调用点与签名不变）。⑧ **迁移后 `zhulong/src/lib.rs` 不再出现 `#[cfg(target_os = …)]`**（§3.4.6 第 2 条要求平台分支只在平台层） | 单测：Windows 目录表含 `%WINDIR%\Fonts`；Linux 目录表含 `/usr/share/fonts` 与 `~/.fonts`；`~` 展开正确；候选表在两个平台各含已知字体名；`zhulong::system_font_dirs()` / `FONT_CANDIDATES` / `FontLoadError` / `load_font_detailed` 仍可从 `zhulong` 命名空间访问（编译期断言）；`locate` 失败时能区分「没找到」与「格式不支持」两种 `FontLoadError`；**`zhulong/src/lib.rs` 全文无 `cfg(target_os`**（用护栏规则 2 反查）；`Cargo.lock` 无第三方包 | P01 | **C** |
 | P03 | **CFF/OTTO 轮廓支持**（Linux 中文字体可用性的前提） | `zl-text/src/cff.rs`（新模块）、`zl-text/src/font.rs`、`zl-text/src/lib.rs`、`zl-text/tests/`、`crates/zhulong/src/lib.rs` | `zl-text` 现只支持 glyf 轮廓（`TrueTypeFont`）。Linux 上最常见的中文字体 **Noto Sans CJK / 思源黑体的 OTC/OTF 发行版是 CFF 轮廓**，当前加载会失败 → 中文全是方框。新增 `cff.rs`：CFF INDEX / charstrings / subrs 解析、二次贝塞尔展平（与 `glyf.rs` 的展平口径一致）；`Font` 门面按 sfnt 版本（`0x00010000`/`true` → glyf，`OTTO` → CFF）自动选解析器；**保留 `TrueTypeFont` 的公开 API 不变**（`from_bytes/from_shared/from_face/from_file/face_count`）。**夹具走 §9.9 的「零依赖程序化生成器」约定**：程序化产出一个最小 CFF 字体（`tests/support/cff_font.rs` → `tests/fixtures/cff_mini.otf`），**不得引入任何第三方字体文件**（许可风险，见 R25） | 单测：程序化生成的最小 CFF 夹具可加载并渲染出字形；`tests/fixture.rs` 断言**入库夹具与生成器输出逐字节一致**；`OTTO` 文件返回**可读错误**而非 panic；CFF 与 glyf 两条路径渲染同一字形的覆盖率差异在容差内；现有 339 个测试全绿 | P01 P02 | **C** |
-| P04 | **路径、URL 与数据目录跨平台** | `zl-platform/src/path.rs`、`zl-net/src/url.rs`（**只读参照，不改结构**）、`zhulong/src/lib.rs`、`zhulong/src/main.rs` | ① **`zl-net::Url` 保持批次 A 的三段结构**（`scheme` / `host` / `path` 三段分开保存，**不拼路径字符串**）；`zl-platform::path` 负责 `Url` ↔ `Path` 的**双向**转换，不在 `zl-net` 里做盘符判断；② 三种形态往返一致：`file:///C:/path/to.html` → `scheme="file"`, `host=""`, `path="/C:/path/to.html"`；`file:///home/x.html` → `path="/home/x.html"`；`file://server/share/a.html` → `host="server"`, `path="/share/a.html"`（UNC 主机落在 host 段）；③ 相对路径 `..`/`.` 归一与百分号解码；④ `zhulong::resolve_link` 改走跨平台解析（现实现只做 `parent().join(href)`，在 Linux 上对 `file://` 链接会拼出错误路径）；⑤ 数据目录：`%LOCALAPPDATA%\zhulong\`（Windows）/ `$XDG_DATA_HOME/zhulong`（Linux，缺省 `~/.local/share/zhulong`），`ZHULONG_DATA_DIR` 覆盖（§9.8）；⑥ 核对 HTML 文本节点里的 `\r\n` 是否产生双空格 | 单测：`file://` 三种形态往返一致；`..` 归一；`%20`/`%E4%B8%AD` 解码；数据目录在两个平台的取值（含 `XDG_DATA_HOME` 未设置时的缺省）；`resolve_link` 对 `file://` 与相对链接给出预期路径；现有 `zhulong` 测试全绿；**`zl-net/src/url.rs` 的结构不被改动**（只被 `zl-platform::path` 引用） | P01 | **B** |
+| P04 | **路径、URL 与数据目录跨平台** | `zl-platform/src/path.rs`、`zl-net/src/url.rs`（**只读参照，不改结构**）、`zhulong/src/lib.rs`、`zhulong/src/main.rs` | ① **`zl-net::Url` 保持批次 A 的三段结构**（`scheme` / `host` / `path` 三段分开保存，**不拼路径字符串**）；`zl-platform::path` 负责 `Url` ↔ `Path` 的**双向**转换，不在 `zl-net` 里做盘符判断；② 三种形态往返一致：`file:///C:/path/to.html` → `scheme="file"`, `host=""`, `path="/C:/path/to.html"`；`file:///home/x.html` → `path="/home/x.html"`；`file://server/share/a.html` → `host="server"`, `path="/share/a.html"`（UNC 主机落在 host 段）；③ 相对路径 `..`/`.` 归一与百分号解码；④ `zhulong::resolve_link` 改走跨平台解析（现实现只做 `parent().join(href)`，在 Linux 上对 `file://` 链接会拼出错误路径）；⑤ 数据目录：`%LOCALAPPDATA%\zhulong\`（Windows）/ `$XDG_DATA_HOME/zhulong`（Linux，缺省 `~/.local/share/zhulong`），`ZHULONG_DATA_DIR` 覆盖（§9.8）；⑥ 核对 HTML 文本节点里的 `\r\n` 是否产生双空格 | 单测：`file://` 三种形态往返一致；`..` 归一；`%20`/`%E4%B8%AD` 解码；**百分号编解码双向都做**（`percent_encode_path` + 解码，往返回到同一串；空格 → `%20`、中文 → UTF-8 百分号、`%` → `%25`——`%` 必须编码，否则「文件名里本来就有 `%`」与转义混淆、往返就不是同一个路径）；数据目录在两个平台的取值（含 `XDG_DATA_HOME` 未设置时的缺省）；`resolve_link` 对 `file://` 与相对链接给出预期路径；现有 `zhulong` 测试全绿；**`zl-net/src/url.rs` 的结构不被改动**（只被 `zl-platform::path` 引用） | P01 | **B** |
 | P05 | **GB18030 / GBK 字符集** | `zl-net/src/charset.rs`、`zl-net/tests/`（字符集测试）、`zl-net/src/`（GB 解码表数据文件）、`zl-platform/src/font.rs`（家族名匹配用） | **批次 A 已把 `Charset::Gb18030` 与 `Charset::Gbk` 预留进枚举**（`is_supported()` 为 `false`、`is_reserved()` 为 `true`、`parse_charset` 已把 `gb2312`/`cp936`/`ms936`/`x-gbk` 映射到 `Gbk`），**P05 只需实现解码表并把 `is_supported()` 翻成 `true`**：GBK 双字节 + GB18030 四字节扩展。**表的数据来源与许可口径必须写进模块文档**：GBK/GB18030 的映射表是**国家标准 GB 18030-2000 的字符映射**，本项目的做法是**用仓库内的程序化生成器**产出该表（沿用 §9.9 的「零依赖程序化生成器」约定，**不引入第三方 crate、不拷贝第三方数据文件**），生成脚本与表的**许可口径**（标准本身不限制实施，但生成脚本与产出的表文件随仓库以 MIT/Apache-2.0 许可发布）在 `zl-net/src/charset.rs` 的模块文档里写清楚；备选方案见 N18（`encoding_rs`，需用户批准） | 单测：**表可校验**——至少一条测试用**已知字节序列**断言解码结果（GBK 的「中文」= `D6 D0 CE C4` → 「中文」；GB18030 四字节序列 → 对应汉字）；`Content-Type: text/html; charset=gb2312` 的响应按 GB18030 解码且不乱码；非法字节按容错策略处理（替换字符，不 panic）；`Charset::Gb18030.is_supported()` 为 `true`；模块文档写明数据来源与许可口径 | P01 | **C** |
 | P06 | **TLS Provider 抽象 + Windows SChannel 后端** | `zl-net/src/tls.rs`、`zl-net/src/tls/schannel.rs`、`zl-net/src/http.rs`、`zl-net/Cargo.toml`、`zl-platform/src/schannel.rs`、`zl-platform/src/lib.rs`、`crates/zl-platform/tests/cross_platform.rs`（豁免名单） | ① `zl-net/src/tls.rs` 定义 `TlsProvider` / `TlsStream` / `TlsError` / `TlsErrorKind`（§5.6.2）——**纯逻辑，零 `unsafe`、零 `extern`、零平台分支**。② **SChannel FFI 放在 `crates/zl-platform/src/schannel.rs`，不进 `win32.rs`**（§9.6 白名单表：`win32.rs` = 窗口 + 配额，`schannel.rs` = TLS，职责分开）：`AcquireCredentialsHandle` / `InitializeSecurityContext` / `EncryptMessage` / `DecryptMessage` / `QueryContextAttributes`；`#![allow(unsafe_code)]`，**每个 `unsafe` 块前必须有 `// SAFETY:` 注释**（§9.5 约定）。③ `zl-net/src/tls/schannel.rs` 写适配器：**零 `unsafe`、零 `extern`**，只做类型转换与错误映射。④ `HttpClient` 增 `set_tls_provider(Box<dyn TlsProvider>)`，`HttpClient::new()` 行为不变。⑤ **Linux 后端本轮明确报错**：`TlsErrorKind::Unsupported` + 简体中文说明「当前平台暂不支持 TLS」；`https://` 在无 provider 时返回同样的 `Unsupported`（而不是 panic）。⑥ **把 `crates/zl-platform/src/schannel.rs` 加进 `cross_platform.rs` 的 `EXEMPT` 名单**（§9.6 白名单表；P08 的护栏会卡这条）。⑦ `zl-net` 新增对 `zl-platform` 的依赖（**向下依赖，方向正确**），在根 `Cargo.toml` 的 `[workspace.dependencies]` 里登记 `zl-platform.workspace = true`（§7.10 批次纪律第 3 条：依赖改动与工程师错开） | 单测：Linux/无 provider 路径返回 `Unsupported` 且消息含「暂不支持 TLS」；`HttpClient` 未装 provider 时 `https://` 请求返回该错误；`zl-net/src/tls/schannel.rs` 全文无 `unsafe`/无 `extern`（用护栏规则 5 反查）；Windows 上用本机自签证书起一个 TLS 测试服务器完成一次握手（**该测试标 `#[ignore]`**，需要证书）；`cross_platform.rs` 对 `schannel.rs` 不误报；现有测试全绿 | P01 C10 | **C** |
 | P07 | **无窗口平台的 headless 降级路径** | `zhulong/src/main.rs`、`zhulong/src/lib.rs`、`zl-platform/src/stub.rs`、`zhulong/tests/headless_fallback.rs` | 服务器版国产 OS、容器、CI 里没有 X11/Wayland 桌面会话。`Window::open` 失败时，`zhulong open` **不退出**，改为把 `BrowserShell::render` 的画布写成 PNG 并打印路径 + 说明；CLI 增加 **`--headless` 显式开关**（显式开关与自动降级都要有：显式开关让 CI 可控输出路径，自动降级让「双击就开」的用法在无桌面环境也不至于报错退出） | 测试：无窗口后端时 `open --headless` 产出 PNG 且**退出码为 0**；不加 `--headless` 但无窗口时**自动降级**（同样产出 PNG、退出码 0、提示「当前环境没有图形会话，已改为离屏渲染」）；有桌面会话时行为与 M2 完全一致（现有 `browser_shell` 测试不变） | P01 P04 | **C** |
@@ -1957,6 +1996,33 @@ QA 对 M3 批次 A 做**独立验收**，用故意违规的样例实测了护栏
 | **D-06** | `crates/zl-principal/src/lib.rs` 的 `PrincipalRegistry` 是 `Vec` + `iter().find()`，允许**同 ID 多条**；`register_human()` 每次插 0 号，两次登记后 `len() == 2` | 属实 | **架构文档不改代码描述**（代码由工程师修），但这是**跨文件的行为约定**：`zl-kernel` 的主体表与 `zl-netctx` 的 `owner` 字段都依赖「主体 ID 在注册表内唯一」 | §9.1（新增「主体 ID 的唯一性约定」段：`PrincipalId::HUMAN`（0 号）是人的固定 ID，重复登记**视为更新**） |
 | **G1–G5** | 护栏机制**确实会失败**（QA 用故意违规的孤儿 `.rs` 实测，10 个违规模式抓到 5 个）→ 机制有效，但有 **5 个漏报**：G1 字面量换行（`Path::new(` 与字面量不同行，规则按**行**判断上下文）、G2 `Path :: new` 带空格（`PATH_MARKERS` 是精确子串匹配）、G3 `std::path::MAIN_SEPARATOR` 拼路径（规则里没这一项）、G4 `windows_sys::` 下划线写法（规则只查连字符 `"windows-sys"`）、G5 原始字符串里的盘符路径（`r"C:\` 只有 1 个反斜杠） | 属实。批次 A 的护栏是**雏形**，规则按行判断 + 精确子串匹配，两种匹配方式都不足以覆盖 Rust 的书写自由度 | **P08 任务书必须同时补上 G1–G5**，并补一条验收：**违规样例必须能被护栏抓住，且样例本身不能被 `cargo test` 当成测试编译** | §7.10 P08 行（批次列改为 **C**、依赖改为 **P01 P02 P06**、内嵌 G1–G5 各自的修法与验收） |
 | **批次调整** | — | — | **P08 从「M3 收尾」提前到批次 C**：批次 C 要动 `crates/zl-platform/src/{font,schannel}.rs`——正是护栏要豁免的两个文件。先扩完护栏再豁免，少返工一次 | §7.10「批次归属」与「批次纪律」第 1 条、§3.6.3 CI 作业表（新增 `check-deps` 作业） |
+
+#### 批次 B 落地对账与 v1.3 追记 C（2026-11-27，架构师）
+
+工程师交付批次 B（`5c90b35`，未 push；C08–C10 + P01 + P04）。架构师逐项核对源码后，把落地与原设计的出入**逐条对账**。原则同批次 A：**设计服从已落地事实**，但**事实与原设计冲突时要说明为什么**，不能默默分叉。
+
+| # | 批次 B 的落地 | 与 v1.3 原设计的出入 | 裁定 |
+| --- | --- | --- | --- |
+| 1 | `zl-platform/src/path.rs` 新增 `percent_encode_path` | 原 P04 只写了「百分号解码」 | **接受，且是补漏**。只解码不编码，拼出来的 `file:` URL 本身**不合法**（路径里有空格或中文时）。编码口径按 RFC 3986：`pchar` 的合法子集 + `/` + `:` + `@` 保留，其余百分号编码；**`%` 必须编码**，否则「文件名里本来就有 `%`」与转义混淆，往返就不是同一个路径。P04 验收补「双向都做编解码，往返一致」 |
+| 2 | **新 crate `zl-kernel`** 落地（C10）：`src/{lib,kernel,loader}.rs` + `tests/document_loader.rs` | §4 的文件列表原把它整体归到 M5–M9 | **接受**。`zl-kernel` 的**存在**是 M3 的事（内核雏形），**内容**分批长：M3 落 `lib/kernel/loader`，M5 起加 `events/headless/loop`，M6 加 `script_host`，M7 加 `semantic/takeover/kb_bridge`，M8 加 `api_mount`，M9 加 `node_server`。依赖方向 `zl-kernel → {zl-netctx, zl-net, zl-principal, zl-platform}` 全部向下 ✅ |
+| 3 | `zl-netctx/src/registry.rs` 新增 `DenyReason::NotFound` 与 `BindDecision::Gone`（`check_bind` 对应 `BindError::Gone(id)`） | 原规格是三态（`Allow` / `NeedApproval` / `Deny`） | **接受**。批次 A 的错误文案纪律要求把「上下文**不存在**」与「上下文**已销毁**（墓碑）」分开报错——两者语义完全不同：前者是调用方传错了 id，后者是 `epoch` 递增之后的迟到请求。**`Gone` 不是拒绝的一种**，它与 `Deny` 并列 |
+| 4 | `zl_net::NetError` 新增 `Gone { message }` 变体 + `is_gone()` | 原规格未列 | **接受**。与 `BindError::Gone` 配对：上下文销毁后迟到的请求用它失败，而不是当成普通 I/O 错误。`NetError` 的完整变体清单同步进 §5.2 与 §7.3 C04 |
+| 5 | `zl-kernel::Clock` 与 `zl-netctx::Clock` **各自定义**（方法集相同、trait 约束略不同），中间用 `ContextClock` 适配层桥接 | §9.3 规定**一个** `Clock` trait（`zl-kernel::clock` 模块，方法 `monotonic_ns()` + `wall_ms()`） | **不接受重复**。裁定见 §9.3「归属说明」：**全局只有一个 `Clock`**，trait 定义在 `zl-netctx`，`zl-kernel` 用 `pub use` 转出；删掉 kernel 侧重复的 trait 与两个实现，**删掉 `ContextClock` 适配层**（同一个 trait 之后不需要转换）。**依赖图不变、不动任何 `Cargo.toml`**——`zl-kernel` 本来就依赖 `zl-netctx` |
+| 6 | 两个 `Clock` 都**只有** `now_ms() -> u64` | §9.3 要求 `monotonic_ns()` + `wall_ms() -> Option<u64>` | **部分接受**。`now_ms()` 保留（M3 的 Cookie 过期、缓存 TTL、事件日志时间戳够用，且已是落地事实）；**`monotonic_ns()` 必须补**——墙钟会被 NTP 校正跳变，M5 的时间预算（E13）与时间线的 `t_mono_ns` 不能靠墙钟累加。这是**加法式**改动（不破坏任何现有调用点）。`wall_ms()` 的 `Option` 化随 M5 时间线产物一并落地 |
+| 7 | §9.3 的 `clippy::disallowed_methods` lint **尚未配置**（根 `Cargo.toml` 的 `[workspace.lints]` 只有 `cargo.unused_workspace_dependencies = "allow"`）；`std::time::Instant::now` / `SystemTime::now` 仍被多处直接调用 | §9.3 把它写成「禁止直接调用 `std::time`」的**机械**约束 | **接受为已知缺口**，列为待办。补 lint 时注意 `zl-platform/src/traits.rs` 的 `EventQueue::wait_event` 也在调 `Instant::now()`——它需要改用 `Clock` 或另找出路 |
+| 8 | `zl-net/src/http.rs` 的 `User-Agent` 优先级改为「**请求里带了就用请求里的**，没带才用 `HttpClient` 的默认值」 | 原实现里 `is_managed_header` 把 `user-agent` 排除在调用方头之外，导致请求自带的 UA 被丢弃、客户端默认值覆盖 | **接受，且是修 bug**。原行为让 `ClientIdentity.user_agent` **完全失效**（上下文设了 UA，最终发出的还是客户端默认值）。现在的口径是**请求头优先、客户端默认值兜底**；`host` / `content-length` / `connection` 仍由客户端独占写。`Headers::get` 大小写不敏感，`user-agent` 与 `User-Agent` 都命中 |
+| 9 | `NetworkContext` 新增 `now_ms()`（读注入的时钟）与 `set_clock()` | 原规格的 `NetworkContext` 结构体没有时钟入口 | **接受**。测试要断言时钟透传（Cookie 过期、TTL、日志时间戳都依赖它）。结构体同步进 §2.7 与 §5.2 |
+| 10 | `CookieStore::snapshot_with_partitions()` / `snapshot_partition()` 与 `CacheStore::snapshot()`；上下文层 `snapshot_cookies_with_partitions()` / `snapshot_cache()` | 原规格只有 `snapshot_cookies()` | **接受**。**克隆上下文必须保住 Cookie 的分区键**——丢掉键会让克隆出来的 Cookie 掉进默认分区，等于绕过 N-A4 的分区隔离 |
+| 11 | `zl-platform/src/traits.rs` 的 `WindowBackend: EventSource`（超 trait）；`wait_event` 在 Win32 上用 `PeekMessageW` + 1ms 轮询 | §5.6.2 的签名把 `WindowBackend` 与 `EventSource` 写成两个独立 trait | **接受**。`WindowBackend: EventSource` 让「后端必须能出事件」成为**类型级**约束；`wait_event` 必须**真的**遵守超时上限（原 `GetMessageW` 是阻塞的，超时形同虚设），M6 的内核事件循环拿它当「这段时间没有新事件」的信号用。两条硬约束已写进 §5.6.2 |
+| 12 | 工程师提问：P06 的 `TlsProvider` 依赖方向，(a) `zl-platform` 依赖 `zl-net` / (b) trait 下沉 | — | **(a) 排除**（平台层依赖业务层，方向反了，且 `zl-net` 将来要用平台熵时会成环）。**(b) 的方向对，但 trait 的落位原规格已定**：`TlsProvider` / `TlsStream` 定义在 **`zl-net/src/tls.rs`**（业务侧持有抽象、注入点在那里），SChannel 的 FFI 在 **`zl-platform/src/schannel.rs`**，适配器在 **`zl-net/src/tls/schannel.rs`**（零 `unsafe`），依赖方向 `zl-net → zl-platform`（向下）。**批次 C 按 P06 任务书原样执行即可，不需要再定**（§3.4.3 已补明「trait 放进 `zl-platform`」也被排除的理由） |
+
+**追记 C 的待办（交主理人排期）**：
+
+| # | 事项 | 影响面 | 建议批次 |
+| --- | --- | --- | --- |
+| 1 | `Clock` 合并为一个（`zl-netctx` 持有，`zl-kernel` 转出，删 `ContextClock`） | `zl-kernel/src/kernel.rs`、`zl-netctx/src/context.rs` | **批次 C 之前**（越早越省事，改动只有两处） |
+| 2 | `Clock` 补 `monotonic_ns()` | 同上 | 批次 C 或 M5 前 |
+| 3 | 配置 `clippy::disallowed_methods` 并让 `EventQueue::wait_event` 改用 `Clock` | 根 `Cargo.toml`、`zl-platform/src/traits.rs`、`zl-netctx/src/context.rs`、`zl-kernel/src/kernel.rs` | M5 前（不阻塞 M3） |
 
 ### 7.11 任务依赖图
 
@@ -2165,8 +2231,28 @@ flowchart LR
 
 ### 9.3 时间与可复现性
 
-- `trait Clock { fn monotonic_ns(&self) -> u128; fn wall_ms(&self) -> Option<u64>; }`，两个实现：`SystemClock`、`FrozenClock`（测试与回放）。`Kernel` 持有 `Arc<dyn Clock>`，所有时间戳只能从它取；**禁止直接调用 `std::time`**（lint：`clippy::disallowed_methods` 配置 `std::time::Instant::now`、`SystemTime::now`，只放行 `zl-kernel::clock` 模块）。
+- **全项目只有一个 `Clock` trait**，不允许出现第二个同名 trait。
+
+  ```rust
+  // crates/zl-netctx/src/context.rs —— v1 的落位（见下方「归属说明」）
+  pub trait Clock: std::fmt::Debug + Send + Sync {
+      fn now_ms(&self) -> u64;          // 墙钟时刻（epoch 毫秒）
+      fn monotonic_ns(&self) -> u128;   // 单调时钟；M5 起必须
+  }
+  ```
+
+  - 两个实现：`SystemClock`（真实时钟）、`FixedClock`（测试与回放，可推进）。
+  - `NetworkContext` 持有注入的时钟（`now_ms()` / `set_clock()`），`Kernel` 持有 `Arc<dyn Clock>`；**所有时间戳只能从它取**。
+  - **`monotonic_ns()` 不是可选项**：墙钟会被 NTP 校正**跳变**，M5 的时间预算（E13「墙钟时间」）与时间线事件的 `t_mono_ns` 都不能靠墙钟累加。**M3 批次 B 落地时只有 `now_ms()`，`monotonic_ns()` 尚未补齐**（见 §7.10「批次 B 落地对账与 v1.3 追记 C」）。
+- **归属说明（v1.3 追记 C 裁定）**：`Clock` 的 trait 定义**住在 `zl-netctx`**（`zl-netctx/src/context.rs`），`zl-kernel` 用 `pub use` 原样转出——对外只有一个 `zl_kernel::Clock`。
+  - **为什么不是 `zl-platform`**：时钟是**业务抽象**，不是平台能力。`zl-platform` 只提供 OS 接缝（窗口、字体、路径、TLS），把 trait 的家放在那里会让网络层反过来依赖窗口层。
+  - **为什么不单开一个 crate**：为一个只有两个方法的 trait 单开一个 crate，对当前规模过重。M5 引入 `zl-sched` / `zl-task` 后若出现第三个使用方，再提取成独立的 `zl-time` crate 也不迟——那是一次**向下**迁移，成本低。
+  - **硬约束**：`zl-netctx` 与 `zl-kernel` **不得各自定义** `Clock`；发现重复即刻合并（批次 B 曾一度各定义一个并用适配层桥接，是重复，不是设计）。
+  - **合并时的两个细节**：① `zl-netctx::Clock` 现在只约束到 `Send`，要补上 `Sync`——`Kernel` 持有 `Arc<dyn Clock>` 需要它（`zl-kernel::Clock` 本来就是 `Send + Sync`）；② 合并后 `SystemClock` / `FixedClock` 只有一份实现，两个 crate 共用。
+- **禁止直接调用 `std::time`**（lint：`clippy::disallowed_methods` 配置 `std::time::Instant::now`、`SystemTime::now`，只放行 `Clock` 实现所在的模块）。
+  - **现状（v1.3 追记 C，已知缺口）**：根 `Cargo.toml` 的 `[workspace.lints]` 目前只有 `cargo.unused_workspace_dependencies = "allow"`，**这条 lint 尚未配置**，`std::time` 仍被多处直接调用（`zl-netctx` 与 `zl-kernel` 的 `SystemClock`、`zl-platform/src/traits.rs` 的 `EventQueue::wait_event`）。补 lint 时注意 `EventQueue::wait_event` 也需要改用 `Clock`。
 - 时间线事件存 `t_mono_ns`（相对 Task 创建，**可复现**）与 `wall_ms: Option<u64>`（**不可复现**，冻结时钟下为 `None`）。
+  - **v1.3 追记 C**：M3 的 `Clock` 只提供 `now_ms() -> u64`（**非 `Option`**），冻结时钟返回固定值；`wall_ms` 的 `Option` 化随 M5 的时间线产物（E13/E14）一并落地，届时再定。
 - 快照、导出、IPC 里的浮点一律经 `zl-json` 的确定性写出；布局用 `f32`，同平台同输入结果一致。
 - 可复现性测试的输入三要素：页面字节（本地夹具或录制的响应）、视口、冻结时钟。
 
