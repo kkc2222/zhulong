@@ -29,6 +29,8 @@ use std::path::{Path, PathBuf};
 /// 允许出现 Windows 专属内容的文件（相对仓库根）。
 const EXEMPT: &[&str] = &[
     "crates/zl-platform/src/win32.rs",
+    // P06：SChannel / SSPI 的 FFI 实现，与窗口职责分开，独占该文件的 unsafe。
+    "crates/zl-platform/src/schannel.rs",
     "crates/zl-platform/tests/cross_platform.rs",
 ];
 

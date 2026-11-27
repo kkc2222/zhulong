@@ -24,6 +24,7 @@ use zl_paint::Canvas;
 
 pub mod font;
 pub mod path;
+pub mod schannel;
 pub mod traits;
 
 pub use font::{FontLocator, SystemFontLocator};
