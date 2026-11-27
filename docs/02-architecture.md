@@ -1037,11 +1037,17 @@ impl NetworkContext {
 pub trait RequestObserver { fn on_request_headers(&mut self, bytes: usize); fn on_body_chunk(&mut self, bytes: usize) -> Result<(), NetError>; }
                                                                                   // 内核用它把流量记到 Task，并在超限时中止
 // zl-net/src/http.rs
-pub enum NetError { InvalidUrl(String), Dns { host: String, message: String }, Connect { address: String, message: String },
-                     Timeout { message: String }, Protocol { message: String }, Io { message: String },
-                     Unsupported { message: String }, Gone { message: String } }
-                                                                                  // `Gone` = 上下文已销毁后的迟到请求
-                                                                                  // （与 `BindError::Gone` 配对）；`is_gone()` 供调用方分流
+pub enum NetError { InvalidUrl(String), InvalidRequest(String), Dns { host: String, message: String },
+                     Connect { address: String, message: String }, Timeout { message: String },
+                     Protocol { message: String }, Io { message: String },
+                     Unsupported { message: String }, Gone { message: String },
+                     BodyTooLarge { limit: usize } }
+                                                                                  // `InvalidUrl` = URL 本身不合法（解析失败、缺主机名）
+                                                                                  // `InvalidRequest` = **调用方构造的请求**不合法（方法 / 请求目标 /
+                                                                                  //   请求头名 / 请求头值）——**不是** URL 的问题（v1.3 追记 D）
+                                                                                  // `Gone` = 上下文已销毁后的迟到请求（与 `BindError::Gone` 配对）；
+                                                                                  //   `is_gone()` 供调用方分流
+                                                                                  // `BodyTooLarge` = 响应体超过上限
 // zl-netctx/src/store.rs
 impl CookieStore {
     pub fn snapshot(&self) -> Vec<Cookie>;
@@ -1052,6 +1058,26 @@ impl CookieStore {
 pub fn parse_set_cookie(header: &str, request_url: &Url) -> Option<Cookie>;
 pub fn cookie_header<'a>(cookies: impl Iterator<Item = &'a Cookie>) -> String;
 ```
+
+#### URL 的百分号编码不变式（v1.3 追记 D 追加）
+
+**`zl_net::Url` 的 `path` 与 `query` 恒为 ASCII 的百分号编码形式**——解析时即完成规范化，不留「原始形态」与「线上形态」两份表示。
+
+- **谁负责编码**：**URL 层**（`zl-net::url`）。**HTTP 层只负责拒绝**（`http.rs` 的 `find_illegal_target_char`），不再承担规范化职责——它保留下来是**纵深防御**：万一将来有人绕过 URL 层直接构造请求目标，仍然拦得住。
+- **用什么编码**：**已有的** `zl_net::url::percent_encode(text, EncodeSet::Path / Query)`——**零新增依赖、零新增编码器**。它的 `%` 语义正好满足「**已编码的不二次编码**」（`%` 不在编码集里）。
+- **为什么必须在解析时规范化（而不是发请求时才编）**：`CacheStore` 用 `url.to_string()` 作缓存键（`zl-netctx/src/store.rs`）。若 `/中文` 与 `/%E4%B8%AD` 规范化后不等价，同一个资源会占**两条缓存条目**。解析时规范化保证「同一资源只有一个键」。
+- **`decoded_path()` 不受影响**：它对已规范化的 `path` 再做一次百分号解码，仍得到原始的中文路径。
+
+#### 百分号编码的两个契约（**不要把它们「统一」**）
+
+仓库里有两个百分号编码器。二者的**保留字符集完全一致**（RFC 3986 `pchar` + `/` + `:` + `@`，其余百分号编码），**唯一差别是 `%` 的处理**——而那正是**契约差异，不是实现差异**：
+
+| 函数 | 输入是什么 | `%` 怎么办 | 干什么用 |
+| --- | --- | --- | --- |
+| `zl_net::url::percent_encode(text, set)` | **URL 分段**（可能已经含 `%XX`） | **保留**（`%` 不在编码集里） | **规范化**：把含非 ASCII 的分段变成可传输的 ASCII 形式 |
+| `zl_platform::path::percent_encode_path(raw)` | **原始文件系统路径**（`%` 是字面字符） | **编码成 `%25`** | **构造**：把文件路径变成 `file:` URL 的 path 分段 |
+
+**为什么要分开记**：两者服务的 URL 方案不同（`http(s):` 的请求目标 vs `file:` 的路径分段），输入的语义也不同（URL 分段 vs 文件系统路径）。如果把其中一个改成另一个的 `%` 语义，会出现下面两个 bug 之一：`%25` 被二次编码成 `%2525`（原始路径往返不回来），或者文件路径里的字面 `%` 被当成转义前缀（文件名读错）。
 
 ### 5.3 进程通信与脚本绑定（`zl-ipc` / `zl-js` / `zl-webapi`）
 
@@ -1823,9 +1849,9 @@ sequenceDiagram
 | 编号 | 任务 | 涉及文件 | 要做的事 | 验收 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
 | C01 | inflate 解码 | `zl-inflate/src/lib.rs`、`src/huffman.rs`、`src/gzip.rs`、`tests/vectors.rs` | 存储/固定/动态块、`max_out` 解压炸弹上限、gzip 头与尾部校验（Adler-32 实现拷贝自 `zl-paint::adler32` 并注明） | RFC 1951 向量往返；`max_out` 超限返回 `Err` | — |
-| C02 | URL 解析 | `zl-net/src/url.rs` | WHATWG 子集：scheme/authority/path/query/fragment，相对解析，百分号编码/解码；非 ASCII 主机名 v1 拒绝 | 单测 30 条（相对/绝对/`..`/默认端口） | — |
+| C02 | URL 解析 | `zl-net/src/url.rs` | WHATWG 子集：scheme/authority/path/query/fragment，相对解析，百分号编码/解码；非 ASCII 主机名 v1 拒绝。**解析时规范化 path/query 的百分号编码**（v1.3 追记 D）：`Url::path` / `Url::query` 恒为 ASCII 的百分号编码形式，用**已有的** `percent_encode(text, EncodeSet::Path / Query)`；已编码的 `%XX` **不二次编码** | 单测 30 条（相对/绝对/`..`/默认端口）；**中文路径与中文查询参数的 URL，解析后 `path` 是 `%E4%B8%AD` 这样的 ASCII**；**`/中文` 与 `/%E4%B8%AD` 解析后得到同一个 `Url`**（缓存键不分裂）；`decoded_path()` 仍给回中文 | — |
 | C03 | MIME 与字符集 | `zl-net/src/mime.rs`、`src/charset.rs`、`src/headers.rs` | `Content-Type` 解析；UTF-8（容错）/UTF-16 BOM/windows-1252 解码；头部折叠与大小写 | 单测 | — |
-| C04 | HTTP/1.1 客户端 | `zl-net/src/http.rs`、`tests/http_server.rs` | `std::net::TcpStream`：请求行/头、`Content-Length` 与 `chunked`、状态码、`Content-Encoding: gzip/deflate`、每请求新建连接；DNS 经 `ToSocketAddrs`；测试用 `TcpListener` 起本地服务器。**`NetError` 变体**：`InvalidUrl` / `Dns` / `Connect` / `Timeout` / `Protocol` / `Io` / `Unsupported` / **`Gone`**（上下文已销毁后的迟到请求，配 `is_gone()`）。**请求头优先级**：`User-Agent` **请求头优先、客户端默认值兜底**；`host`/`content-length`/`connection` 由客户端独占写 | 对本地服务器 GET/POST/chunked/gzip 通过；超时与拒绝连接返回 `NetError`；**请求自带 `User-Agent` 时发出的就是它**（不被客户端默认值覆盖） | C01 C02 C03 |
+| C04 | HTTP/1.1 客户端 | `zl-net/src/http.rs`、`tests/http_server.rs` | `std::net::TcpStream`：请求行/头、`Content-Length` 与 `chunked`、状态码、`Content-Encoding: gzip/deflate`、每请求新建连接；DNS 经 `ToSocketAddrs`；测试用 `TcpListener` 起本地服务器。**`NetError` 变体**：`InvalidUrl` / **`InvalidRequest`** / `Dns` / `Connect` / `Timeout` / `Protocol` / `Io` / `Unsupported` / **`Gone`**（上下文已销毁后的迟到请求，配 `is_gone()`）/ **`BodyTooLarge`**。**请求头优先级**：`User-Agent` **请求头优先、客户端默认值兜底**；`host`/`content-length`/`connection` 由客户端独占写 | 对本地服务器 GET/POST/chunked/gzip 通过；超时与拒绝连接返回 `NetError`；**请求自带 `User-Agent` 时发出的就是它**（不被客户端默认值覆盖）；**中文路径的 URL 应当发得出去**，请求行是百分号编码后的 ASCII（`http://example.com/中文` → 请求行 `GET /%E4%B8%AD HTTP/1.1`）；**请求方法 / 请求目标 / 请求头名 / 请求头值不合法时报 `InvalidRequest` 而不是 `InvalidUrl`**（见 §9.2 的三类错误） | C01 C02 C03 |
 | C05 | Cookie 解析与生成 | `zl-net/src/cookie.rs` | `Set-Cookie` 全部属性、`Cookie:` 头生成、domain/path/secure 匹配规则（纯函数） | 单测覆盖过期/HttpOnly/SameSite/非法丢弃 | C02 |
 | C06 | 主体身份 | `zl-principal/src/lib.rs` | `PrincipalId(u32)`、`PrincipalKind`、`Principal`、单调分配器 | 单测：id 不重复 | — |
 | C07 | Cookie 与缓存存储 | `zl-netctx/src/store.rs` | `CookieStore`（**键 = (domain, path, name, partition)**，`secure` 不参与键；`insert` 是**替换**而非追加，见 §2.7）、`CacheStore`（字节上限、`no-store/no-cache` 不缓存）、`HstsStore` | 单测：两份 store 互不可见；过期清理；**同名同域同路径后设置的覆盖先设置的**（先 `sid=1` 再 `sid=2; Secure` → 罐里只剩一条，`matching()` 只返回一条，`Cookie:` 头不出现 `sid=1; sid=2`）；partition 不同则互不覆盖 | C05 |
@@ -2023,6 +2049,34 @@ QA 对 M3 批次 A 做**独立验收**，用故意违规的样例实测了护栏
 | 1 | `Clock` 合并为一个（`zl-netctx` 持有，`zl-kernel` 转出，删 `ContextClock`） | `zl-kernel/src/kernel.rs`、`zl-netctx/src/context.rs` | **批次 C 之前**（越早越省事，改动只有两处） |
 | 2 | `Clock` 补 `monotonic_ns()` | 同上 | 批次 C 或 M5 前 |
 | 3 | 配置 `clippy::disallowed_methods` 并让 `EventQueue::wait_event` 改用 `Clock` | 根 `Cargo.toml`、`zl-platform/src/traits.rs`、`zl-netctx/src/context.rs`、`zl-kernel/src/kernel.rs` | M5 前（不阻塞 M3） |
+
+#### QA 复核对账与 v1.3 追记 D（2026-11-27，架构师）
+
+QA 对 M3 批次 A/B 做独立验收：D-01～D-06 六条缺陷全部关闭（**ROUTE: NoOne**），D-04 / D-06 按 v1.3 追记 B 的裁定实现后，QA 另写了 13 条独立断言验证通过；护栏的 G1–G5 归 P08 / 批次 C。验收过程中 QA 另外报出**两条文档层面**的事项，本节是它们的落点索引。
+
+| # | QA 报出的问题 | 事实核对 | 裁定 | 落在哪 |
+| --- | --- | --- | --- | --- |
+| **Q1** | `NetError` 变体清单**漂移**：文档只列了 8 个变体，漏了代码里早已存在的 `BodyTooLarge`（`crates/zl-net/src/http.rs`「响应体超过上限」） | 属实 | **补进清单**。这是文档漏改，不是代码问题 | §5.2 的 `NetError` 定义块、§7.3 C04 行 |
+| **Q2** | D-02 的修复把「请求方法 / 请求目标 / 请求头名 / 请求头值不合法」报成了 `NetError::InvalidUrl`，`Display` 渲染成「**URL 非法**：请求头名不合法：X」——URL 本身是好的 | 属实（`http.rs` 里 4 处 `InvalidUrl` 调用点：方法、请求目标、请求头名、请求头值）。**更糟的是它会误导上层分流**：按「用户给的地址错了 → 提示换地址」处置，而正确处置是「调用方代码写错了 → 不重试」 | **采纳 QA 的建议，新增 `NetError::InvalidRequest(String)`**（Display：「请求非法：{message}」），把那 4 处从 `InvalidUrl` 里分出来。理由见 §9.2——**调用方错误要单独成类**。退一步的方案（复用 `Protocol`）**不采纳**：`Protocol` 的语义是「响应不符合 HTTP/1.1」，用在请求侧仍然不准 | §9.2 错误分类、§5.2 的 `NetError` 定义块、§7.3 C04 行 |
+| **Q3** | **中文路径 / 中文查询参数的 URL 现在发不出去**：`http://example.com/中文` → 「请求目标里不能出现非 ASCII 字符 U+4E2D」；`http://example.com/a b` → 「请求目标里不能出现空格」。方向是**安全的**（裸空格会把请求行劈成两半，是请求走私面），但和 URL 层「不做百分号编码」撞在一起就成了硬伤 | 属实。根因：`zl-net/src/url.rs` 的 `Url::path_and_query()` 直接返回原始 `path` / `query`；而 `zl_net::url::percent_encode(text, EncodeSet)` **早就存在**（公开 API）。`http.rs` 自己的注释也写明了「路径与查询里的非 ASCII 字符应当先做百分号编码，v1 的 URL 层不做这一步，所以在这里拒绝」 | **URL 层负责编码，HTTP 层只负责拒绝**——职责边界写进规格。落点：`Url::parse` 解析 `path` / `query` 时用**已有的** `percent_encode(text, EncodeSet::Path / Query)` 规范化（WHATWG 口径：URL 的 path/query 恒为 ASCII 的百分号编码形式），**零新增依赖、零新增编码器**；`percent_encode` 的 `%` 保留语义正好满足「已编码的不二次编码」。`http.rs` 的 `find_illegal_target_char` **保留**为纵深防御，但不再承担规范化职责。**为什么必须在解析时规范化而不是发请求时才编**：`CacheStore` 用 `url.to_string()` 作缓存键，`/中文` 与 `/%E4%B8%AD` 若不等价，同一个资源会占两条缓存条目 | §5.2 新增「URL 的百分号编码不变式」与「百分号编码的两个契约」、§7.3 C02 与 C04 行的验收 |
+| **Q4** | `docs/00-overview.md` 末尾的提交链停在 M2 | 属实 | **更新** | `00-overview.md` 末尾 |
+
+**追记 D 的一条「不要统一」说明**：仓库里现在有**两个**百分号编码器——`zl_net::url::percent_encode(text, EncodeSet)`（批次 A 就有）与 `zl_platform::path::percent_encode_path(raw_path)`（批次 B 新增）。二者的**保留字符集完全一致**（RFC 3986 `pchar` + `/` + `:` + `@`，其余百分号编码），**唯一差别是 `%` 的处理**，而那正是**契约差异，不是实现差异**：
+
+| 函数 | 输入是什么 | `%` 怎么办 | 干什么用 |
+| --- | --- | --- | --- |
+| `zl_net::url::percent_encode(text, set)` | **URL 分段**（可能已经含 `%XX`） | **保留** | **规范化**：把含非 ASCII 的分段变成可传输的 ASCII 形式 |
+| `zl_platform::path::percent_encode_path(raw)` | **原始文件系统路径**（`%` 是字面字符） | **编码成 `%25`** | **构造**：把文件路径变成 `file:` URL 的 path 分段 |
+
+**两者都不该被「统一」**：服务不同 URL 方案（`http(s):` 的请求目标 vs `file:` 的路径分段）、输入语义也不同（URL 分段 vs 文件系统路径）。若把其中一个改成另一个的 `%` 语义，会出现两个 bug 之一：`%25` 被二次编码成 `%2525`（原始路径往返不回来），或者文件路径里的字面 `%` 被当成转义前缀（文件名读错）。写进文档是为了防止后人看到两个近似概念就把语义改齐。
+
+**追记 D 的待办（交主理人排期）**：
+
+| # | 事项 | 影响面 | 建议批次 |
+| --- | --- | --- | --- |
+| 1 | `NetError::InvalidRequest` 变体 + 把 4 处 `InvalidUrl` 改过去 + `Display` 文案 | `crates/zl-net/src/http.rs`（枚举、`Display`、4 处调用点） | **批次 C 之前**。QA 已同步工程师；M3 未发布，此刻改最便宜 |
+| 2 | `Url::parse` 规范化 path/query 的百分号编码（用**已有的** `percent_encode`，不新增编码器） | `crates/zl-net/src/url.rs`、`crates/zl-net/tests/` | **批次 C 之前**。零新增依赖；补中文路径的验收 |
+| 3 | `docs/00-overview.md` 末尾提交链 | 文档 | 本轮已改 |
 
 ### 7.11 任务依赖图
 
@@ -2225,7 +2279,9 @@ flowchart LR
 
 - 每个 crate 一个 `XxxError` 枚举（`zl-net::NetError`、`zl-kb::KbError`、`zl-kernel::KernelError`…），实现 `Display` + `std::error::Error`；**不引入 `anyhow`/`thiserror`**。
 - 上层错误用 `From` 包裹下层（`KernelError::Net(NetError)`）；错误消息为简体中文，形如「无法连接 127.0.0.1:80：连接被拒绝」。
-- 错误分两类并在类型上可区分：**可恢复**（`Timeout`、`QuotaExceeded`、`NeedsApproval`）与**不可恢复**（`Internal`、`Io`）；`Kernel::pump` 对不可恢复错误返回 `KernelEvent::Fatal`，由外壳决定退出码。
+- 错误分**三类**并在类型上可区分：**可恢复**（`Timeout`、`QuotaExceeded`、`NeedsApproval`）、**不可恢复**（`Internal`、`Io`）与**调用方错误**（`NetError::InvalidRequest`、`UrlError::InvalidCharacter` 这类「你自己写错了」）；`Kernel::pump` 对不可恢复错误返回 `KernelEvent::Fatal`，由外壳决定退出码。
+- **调用方错误必须单独成类，不得混进「不可恢复」（v1.3 追记 D 追加）**：调用方错误**重试没有意义**——重发同一个写错的请求还是错。上层对它的正确处置是「报 bug / 记日志 / 提示用户改」，而**不是**「换个地址重试」或「让内核退出」。原先 `zl-net::NetError` 把「请求方法 / 请求目标 / 请求头名 / 请求头值不合法」也报成 `InvalidUrl`，`Display` 渲染成「**URL 非法**：请求头名不合法：X」——URL 本身是好的，**归类错了**，上层会按「用户给的地址错了 → 提示换地址」去处置。因此新增 `NetError::InvalidRequest(String)`（Display：「请求非法：{message}」），把那几处从 `InvalidUrl` 里分出来。
+  - **什么时候改最便宜**：`NetError` 是 `zl-net` 的公开 API，M3 尚未对外发布，**此刻做破坏性变体变更最便宜**；等到 M4/M5 再加，只会让那时已经在跑的调用点多一处 `match` 漏网。
 - API/IPC 错误码是独立的 `u16` 表（`ErrorCode`），与 Rust 枚举一一对应，文档化。
 - 纯函数阶段（样式、布局、语义提取）**不返回错误**：坏输入按容错处理并记录在产物里（与现有 HTML/CSS 解析一致）；只有 I/O 与权限路径返回 `Result`。
 
