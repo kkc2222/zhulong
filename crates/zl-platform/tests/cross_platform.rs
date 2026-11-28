@@ -486,10 +486,10 @@ fn raw_prefix_len(chars: &[char], quote_at: usize) -> usize {
 
 /// 把字符串字面量的**源码内容**解码成它代表的值。
 ///
-/// 普通字符串按 Rust 的转义规则解码（`\\`→`\`、`\n`→换行、`\t`→制表…）；
-/// 原始字符串（`r"…"` / `r#"…"#`）没有转义，内容原样保留。
-/// 未知转义（如 `\b`）保留反斜杠本身：这种写法编译器会拒绝，护栏宁可多看一眼，
-/// 也不要把潜在的路径分隔符当成无害字符。
+/// 普通字符串按 Rust 的转义规则解码（`\\`→`\`、`\n`→换行、`\t`→制表、
+/// `\xNN` / `\u{…}`→对应码点…）；原始字符串（`r"…"` / `r#"…"#`）没有转义，
+/// 内容原样保留。未知转义（如 `\b`）与非法码点保留反斜杠本身：这种写法编译器会拒绝，
+/// 护栏宁可多看一眼，也不要把潜在的路径分隔符当成无害字符。
 fn decode_literal(content: &str, raw: bool) -> String {
     if raw {
         return content.to_string();
@@ -536,11 +536,27 @@ fn decode_literal(content: &str, raw: bool) -> String {
                 continue;
             }
             'u' => {
-                // \u{…}：跳过整个转义。
+                // \u{…}：和上面的 \xNN 一样，必须把码点推入输出，
+                // 否则 "\u{5c}" 解码后是空串，下游 contains('\\') 会漏报。
                 let mut cursor = index + 2;
                 if chars.get(cursor) == Some(&'{') {
+                    cursor += 1;
+                    let start = cursor;
                     while cursor < chars.len() && chars[cursor] != '}' {
                         cursor += 1;
+                    }
+                    let hex: String = chars[start..cursor].iter().collect();
+                    let decoded = u32::from_str_radix(&hex, 16)
+                        .ok()
+                        .and_then(char::from_u32);
+                    match decoded {
+                        Some(ch) => out.push(ch),
+                        // 空串、非十六进制、超出范围或落在代理区的码点：
+                        // 按「未知转义」的既有口径保留反斜杠，宁可多报也不静默漏掉。
+                        None => {
+                            out.push('\\');
+                            out.push(next);
+                        }
                     }
                     index = (cursor + 1).min(chars.len());
                     continue;
@@ -1013,4 +1029,18 @@ fn 主分隔符仍然命中_g3() {
         !hits.iter().any(|hit| hit.rule == "G1"),
         "MAIN_SEPARATOR 应归 G3 而非 G1，实际命中：{hits:?}\n样例：\n{text}"
     );
+}
+
+#[test]
+fn unicode_转义的反斜杠也应命中_g1() {
+    // `\u{…}` 与 `\xNN` 都是 Rust 的转义写法，解码后是同一个字符，口径必须一致。
+    // 最后一项顺带锁住「转义后面还有路径文本」的场景。
+    for escape in ["\\u{5c}", "\\u{5C}", "\\u{005c}", "\\x5c", "\\u{5c}tool"] {
+        let text = format!("fn p() {{ let _ = Path::new(\"{escape}\"); }}");
+        let hits = scan_source(&text, "crates/demo/src/sample.rs");
+        assert!(
+            hits.iter().any(|hit| hit.rule == "G1"),
+            "{escape} 解码后是反斜杠，应命中 G1，实际命中：{hits:?}\n样例：\n{text}"
+        );
+    }
 }
