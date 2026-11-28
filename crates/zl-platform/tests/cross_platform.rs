@@ -27,6 +27,47 @@
 //! `cfg(target_os = …)` 字样、`#![forbid(unsafe_code)]` 里的 `unsafe_code` 造成误报；
 //! 字面量相关规则（③ 之外的环境变量、路径拼接、API 名、盘符）在保留字符串的
 //! 「无注释视图」上匹配。所有注释、测试名、违规文案均为简体中文。
+//!
+//! # 路径拼接上下文（G1/G2/G3）的判据
+//!
+//! 规则文案是「**路径拼接上下文**里用了反斜杠或 .exe 字面量」。Rust 没有独立的
+//! 「路径 join」语法，`.join()` 既可能是 `Path::join` 也可能是 `Vec::join`，
+//! 接收者的类型在源码里静态不可判定，所以判据分三层收窄：
+//!
+//! - **路径类型构造器**：`Path::new` / `PathBuf::from` / `PathBuf::new` /
+//!   `Path::join` / `PathBuf::join`。接收者类型就是路径类型，是最可靠的判据。
+//!   标记之间允许任意空白：带空白归 G2（`Path :: new`），不带空白归 G1
+//!   （`Path::new`；字面量换行到下一行也算 G1）。
+//! - **方法调用 `.join(…)`**：只有方法调用形式（前面是 `.`、后面是 `(`）才算标记，
+//!   再叠加「字面量**解码后**确实含反斜杠或 `.exe`」才判为路径拼接。
+//! - **`MAIN_SEPARATOR`**：平台主路径分隔符，拼路径的强线索，归 G3。
+//!
+//! 字面量一律按**解码后**的值判定，而不是源码里的字面文本：`"\n"` 的源码文本里有
+//! 反斜杠，但它的值是换行符，不是路径分隔符；`"a\\b"` 的值才是真正的反斜杠。
+//!
+//! 收窄后**仍然命中**：`Path::new("a\\b")`、`PathBuf::from("a\\b")`、
+//! `PathBuf::new("a\\b")`、`base.join("a\\b")`、`MAIN_SEPARATOR + "sub\\dir"`。
+//! 收窄后**不再命中**：`items.join("\n")`、`parts.join(", ")`——它们的接收者不是
+//! 可判定的路径类型，字面量解码后也没有路径分隔符。
+//!
+//! # 已知边界（待加固）
+//!
+//! 以下三条是 QA 实测提出、主理人裁定本轮不动的观察。写在这里是为了不让后来人
+//! 误以为规则已经覆盖了这些情形：
+//!
+//! 1. **R2 认不出否定式与组合式平台分支**：`cfg(not(target_os = "windows"))`、
+//!    `cfg(any(target_os = "windows", unix))` 都不命中 R2——规则只认 `cfg(` 后面
+//!    紧跟 `target_os` / `windows` / `unix` / `target_family` 的写法。
+//! 2. **R6 允许 `// SAFETY:` 与 `unsafe {` 之间隔空行**：向上找注释时会跳过空行，
+//!    所以「注释—空行—unsafe 块」也算「紧邻上文有说明」。
+//! 3. **字面量规则对测试文件同样生效**：G1/G2/G3/G4/G5 跑在所有非白名单路径上
+//!    （含 `crates/**/tests/`），只有规则 4（环境变量）限定在生产源码。
+//!
+//! # 已知过宽边界（待加固）
+//!
+//! `.join(…)` 的接收者类型要靠类型推导才能确定，静态判定需要引入完整的前端分析，
+//! 本轮不做。因此「非路径集合拼接 + 路径分隔符字面量」仍会被判为 G1，例如
+//! `items.join("a\\b")`。这是**过宽**（多报），不是漏报。
 
 #![forbid(unsafe_code)]
 
@@ -397,30 +438,178 @@ fn scan_rule_safety(code: &[char], text: &str, lines: &[usize], path: &str, out:
     }
 }
 
-/// 路径拼接标记：返回（结束位置，是否带多余空白，编号）。
-fn match_path_marker(chars: &[char], at: usize) -> Option<(usize, bool, &'static str)> {
-    // Path :: new / PathBuf :: from / PathBuf :: new：允许标记间任意空白。
-    // 基础编号 G1（含跨行），带空白时由调用方升级为 G2。
-    for (prefix, tail, rule) in [
-        ("Path", "new", "G1"),
-        ("PathBuf", "from", "G1"),
-        ("PathBuf", "new", "G1"),
-    ] {
-        if let Some(mut cursor) = eat(chars, at, prefix) {
-            let before = cursor;
-            cursor = skip_ws(chars, cursor);
-            let mut spaced = cursor > before;
-            cursor = eat(chars, cursor, "::")?;
-            let before2 = cursor;
-            cursor = skip_ws(chars, cursor);
-            spaced |= cursor > before2;
-            cursor = eat(chars, cursor, tail)?;
-            return Some((cursor, spaced, rule));
+/// `at` 处的 `join` 是否是**方法调用**：前面是 `.`、后面是 `(`。
+///
+/// 只有方法调用形式才算路径拼接标记：光看 `join` 三个字母会撞上函数名、字段名，
+/// 更撞上 `Vec::join` 这类**非路径**拼接。
+fn is_join_method_call(chars: &[char], at: usize) -> bool {
+    // 标识符边界：`join` 后面不能还是标识符字符（排除 `join_all`）。
+    // "join" 共 4 个字符，后继字符在 at + 4。
+    if let Some(next) = chars.get(at + 4) {
+        if is_ident(*next) {
+            return false;
         }
     }
-    if let Some(cursor) = eat(chars, at, "join") {
-        return Some((cursor, false, "G1"));
+    // 前面必须是 `.`（允许 `base . join(...)` 这种带空格的写法）。
+    let mut index = at;
+    while index > 0 && chars[index - 1].is_whitespace() {
+        index -= 1;
     }
+    if index == 0 || chars[index - 1] != '.' {
+        return false;
+    }
+    // 后面必须是 `(`（允许 `join (`）。
+    let mut cursor = at + 4;
+    while cursor < chars.len() && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    chars.get(cursor) == Some(&'(')
+}
+
+/// 起始双引号之前的原始字符串前缀长度（`r` 加若干井号）；不是原始字符串则返回 0。
+fn raw_prefix_len(chars: &[char], quote_at: usize) -> usize {
+    let mut index = quote_at;
+    while index > 0 && chars[index - 1] == '#' {
+        index -= 1;
+    }
+    if index == 0 || chars[index - 1] != 'r' {
+        return 0;
+    }
+    let start = index - 1;
+    // 前缀不能是别的标识符的一部分（如 `foo r"…"` 里的 `r`）。
+    let before = start.checked_sub(1).and_then(|p| chars.get(p)).copied();
+    if before.is_some_and(is_ident) {
+        return 0;
+    }
+    quote_at - start
+}
+
+/// 把字符串字面量的**源码内容**解码成它代表的值。
+///
+/// 普通字符串按 Rust 的转义规则解码（`\\`→`\`、`\n`→换行、`\t`→制表…）；
+/// 原始字符串（`r"…"` / `r#"…"#`）没有转义，内容原样保留。
+/// 未知转义（如 `\b`）保留反斜杠本身：这种写法编译器会拒绝，护栏宁可多看一眼，
+/// 也不要把潜在的路径分隔符当成无害字符。
+fn decode_literal(content: &str, raw: bool) -> String {
+    if raw {
+        return content.to_string();
+    }
+    let chars: Vec<char> = content.chars().collect();
+    let mut out = String::new();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        if ch != '\\' {
+            out.push(ch);
+            index += 1;
+            continue;
+        }
+        let Some(&next) = chars.get(index + 1) else {
+            // 末尾孤立的反斜杠：原样保留。
+            out.push('\\');
+            break;
+        };
+        match next {
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            '0' => out.push('\0'),
+            '\\' => out.push('\\'),
+            '"' => out.push('"'),
+            '\'' => out.push('\''),
+            'x' => {
+                // \xNN：两位十六进制。
+                let end = chars.len().min(index + 4);
+                let hex: String = if index + 2 <= end {
+                    chars[index + 2..end].iter().collect()
+                } else {
+                    String::new()
+                };
+                if hex.len() == 2 {
+                    if let Ok(value) = u32::from_str_radix(&hex, 16) {
+                        if let Some(decoded) = char::from_u32(value) {
+                            out.push(decoded);
+                        }
+                    }
+                }
+                index += 4;
+                continue;
+            }
+            'u' => {
+                // \u{…}：跳过整个转义。
+                let mut cursor = index + 2;
+                if chars.get(cursor) == Some(&'{') {
+                    while cursor < chars.len() && chars[cursor] != '}' {
+                        cursor += 1;
+                    }
+                    index = (cursor + 1).min(chars.len());
+                    continue;
+                }
+                out.push('\\');
+                out.push(next);
+                index += 2;
+                continue;
+            }
+            _ => {
+                out.push('\\');
+                out.push(next);
+                index += 2;
+                continue;
+            }
+        }
+        index += 2;
+    }
+    out
+}
+
+/// 路径拼接标记：返回（结束位置，是否带多余空白，编号）。
+///
+/// 标记分三类，详见模块文档「路径拼接上下文（G1/G2/G3）的判据」：
+/// 路径类型构造器、方法调用 `.join(…)`、`MAIN_SEPARATOR`。
+fn match_path_marker(chars: &[char], at: usize) -> Option<(usize, bool, &'static str)> {
+    // 标识符边界：标记前不能还是标识符字符（排除 `MyPath::new` 里的 `Path`）。
+    if at > 0 && is_ident(chars[at - 1]) {
+        return None;
+    }
+    // 路径类型构造器：接收者类型就是路径类型，是最可靠的判据。
+    // 候选按「长前缀优先」排列（`PathBuf` 必须排在 `Path` 前面）。
+    // 注意：任何一步匹配失败都只能 `continue` 到下一个候选，不能提前 `return None`
+    // ——否则后面的候选不可达（旧实现正是这样让 PathBuf 两项漏报的）。
+    for (prefix, tail) in [
+        ("PathBuf", "from"),
+        ("PathBuf", "new"),
+        ("PathBuf", "join"),
+        ("Path", "new"),
+        ("Path", "join"),
+    ] {
+        let Some(mut cursor) = eat(chars, at, prefix) else {
+            continue;
+        };
+        let before = cursor;
+        cursor = skip_ws(chars, cursor);
+        let mut spaced = cursor > before;
+        let Some(next) = eat(chars, cursor, "::") else {
+            continue;
+        };
+        cursor = next;
+        let before2 = cursor;
+        cursor = skip_ws(chars, cursor);
+        spaced |= cursor > before2;
+        let Some(next) = eat(chars, cursor, tail) else {
+            continue;
+        };
+        cursor = next;
+        // 构造器带空白（`Path :: new`）归 G2，其余（含跨行取字面量）归 G1。
+        return Some((cursor, spaced, "G1"));
+    }
+    // 方法调用 `.join(…)`：接收者类型静态不可判定，收窄到方法调用形式；
+    // 是否真的算路径拼接，还要看字面量解码后有没有路径分隔符（见 `scan_path_join`）。
+    if let Some(cursor) = eat(chars, at, "join") {
+        if is_join_method_call(chars, at) {
+            return Some((cursor, false, "G1"));
+        }
+    }
+    // 平台主路径分隔符：拼路径的强线索。
     if let Some(cursor) = eat(chars, at, "MAIN_SEPARATOR") {
         return Some((cursor, false, "G3"));
     }
@@ -454,6 +643,11 @@ fn find_literal_after(chars: &[char], from: usize, limit: usize) -> Option<(usiz
 }
 
 /// G1/G2/G3：路径拼接上下文里的反斜杠或 .exe 字面量（跨行记号匹配）。
+///
+/// 判据是字面量**解码后**的值，不是源码里的字面文本：`"\n"` 的源码文本里有
+/// 反斜杠，但它的值是换行符，不是路径分隔符；`"a\\b"` 的值才是真正的反斜杠。
+/// 这条判据同时把「非路径的字符串拼接」挡在外面——集合拼字符串的接收者不是
+/// 可判定的路径类型，字面量里也没有路径分隔符。
 fn scan_path_join(view: &[char], lines: &[usize], path: &str, out: &mut Vec<Violation>) {
     for (at, _) in view.iter().enumerate() {
         let Some((end, spaced, base_rule)) = match_path_marker(view, at) else {
@@ -462,7 +656,8 @@ fn scan_path_join(view: &[char], lines: &[usize], path: &str, out: &mut Vec<Viol
         let Some((start, literal_end)) = find_literal_after(view, end, 160) else {
             continue;
         };
-        let content: String = view[start + 1..literal_end - 1].iter().collect();
+        let source: String = view[start + 1..literal_end - 1].iter().collect();
+        let content = decode_literal(&source, raw_prefix_len(view, start) > 0);
         let has_backslash = content.contains('\\');
         let has_exe = content.contains(".exe");
         if !has_backslash && !has_exe {
@@ -737,4 +932,85 @@ fn fixtures_目录下没有_main_rs() {
     let dir = fixtures_dir(&root);
     assert!(!dir.join("main.rs").exists(), "fixtures 目录下不许有 main.rs");
     assert!(dir.is_dir(), "样例目录应当存在：{}", dir.display());
+}
+
+// ============================================================ 路径拼接判据的回归
+//
+// 下面几条锁住 QA 实测报出的两处缺陷的修法：
+// 1. `PathBuf::from` / `PathBuf::new` 必须与 `Path::new` 同等命中 G1
+//    （旧实现的标记表里列了它们，但前缀匹配后提前 `return None`，那两项不可达）。
+// 2. 非路径的字符串拼接不得命中路径拼接规则
+//    （旧的 `join` 是无条件标记，加上按源码文本判反斜杠，`"\n"` 会被误判）。
+
+/// 样例源码：路径类型构造器里的反斜杠字面量。
+fn 构造器样例(标记: &str) -> String {
+    format!("fn p() {{ let _ = {标记}(\"a\\\\b\"); }}")
+}
+
+#[test]
+fn pathbuf_写法与_path_new_同等命中_g1() {
+    for marker in ["Path::new", "PathBuf::from", "PathBuf::new"] {
+        let text = 构造器样例(marker);
+        let hits = scan_source(&text, "crates/demo/src/sample.rs");
+        assert!(
+            hits.iter().any(|hit| hit.rule == "G1"),
+            "{marker} 里的反斜杠应命中 G1，实际命中：{hits:?}\n样例：\n{text}"
+        );
+    }
+}
+
+#[test]
+fn 带空白的构造器归_g2_而不是_g1() {
+    for marker in ["Path :: new", "PathBuf :: from", "PathBuf :: new"] {
+        let text = 构造器样例(marker);
+        let hits = scan_source(&text, "crates/demo/src/sample.rs");
+        assert!(
+            hits.iter().any(|hit| hit.rule == "G2"),
+            "{marker} 应命中 G2，实际命中：{hits:?}\n样例：\n{text}"
+        );
+        assert!(
+            !hits.iter().any(|hit| hit.rule == "G1"),
+            "{marker} 不该命中 G1，实际命中：{hits:?}\n样例：\n{text}"
+        );
+    }
+}
+
+#[test]
+fn 真正的路径_join_仍然命中_g1() {
+    // `join` 收窄到方法调用形式后，真正的路径拼接不能被一起收掉。
+    let text = "fn p() { let _ = base.join(\"a\\\\b\"); }";
+    let hits = scan_source(text, "crates/demo/src/sample.rs");
+    assert!(
+        hits.iter().any(|hit| hit.rule == "G1"),
+        "base.join(\"a\\\\b\") 应命中 G1，实际命中：{hits:?}\n样例：\n{text}"
+    );
+}
+
+#[test]
+fn 非路径的字符串拼接不命中路径拼接规则() {
+    // `"\n"` 的源码文本里有反斜杠，但解码后是换行符，不是路径分隔符。
+    for text in [
+        "fn p() { let _ = items.join(\"\\n\"); }",
+        "fn p() { let _ = parts.join(\", \"); }",
+    ] {
+        let hits = scan_source(text, "crates/demo/src/sample.rs");
+        assert!(
+            hits.is_empty(),
+            "非路径的字符串拼接不该命中任何规则，实际命中：{hits:?}\n样例：\n{text}"
+        );
+    }
+}
+
+#[test]
+fn 主分隔符仍然命中_g3() {
+    let text = "fn p() { let _ = MAIN_SEPARATOR + \"sub\\\\dir\"; }";
+    let hits = scan_source(text, "crates/demo/src/sample.rs");
+    assert!(
+        hits.iter().any(|hit| hit.rule == "G3"),
+        "MAIN_SEPARATOR 应命中 G3，实际命中：{hits:?}\n样例：\n{text}"
+    );
+    assert!(
+        !hits.iter().any(|hit| hit.rule == "G1"),
+        "MAIN_SEPARATOR 应归 G3 而非 G1，实际命中：{hits:?}\n样例：\n{text}"
+    );
 }
