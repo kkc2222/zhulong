@@ -1,0 +1,133 @@
+@@ s1_unsafe_block
+fn danger() { unsafe { do_thing(); } }
+@@ s2_unsafe_fn
+unsafe fn danger() {
+}
+@@ s3_cfg_os
+#[cfg(target_os = "windows")]
+fn only_windows() {
+}
+@@ s4_cfg_windows
+#[cfg(windows)]
+fn only_windows() {
+}
+@@ s5_cfg_unix
+#[cfg(unix)]
+fn only_unix() {
+}
+@@ s6_cfg_family
+#[cfg(target_family = "windows")]
+fn only_windows() {
+}
+@@ s7_cfg_in_doc
+//! 这个模块在 cfg(target_os = "windows") 下才有意义。
+/// 文档里提到 #[cfg(windows)]。
+fn ok() {
+}
+@@ s8_env_literal
+fn probe() {
+    let _ = std::env::var("HOME");
+    let _ = std::env::var("XDG_DATA_HOME");
+    let _ = std::env::var("WINDIR");
+}
+@@ s9_sys_binding_system
+extern "system" {
+    fn api();
+}
+@@ s10_sys_binding_c
+extern "C" {
+    fn api();
+}
+@@ s11_sys_binding_link
+#[link(name = "user32")]
+extern "system" {
+    fn api();
+}
+@@ s12_unsafe_no_note
+fn danger() {
+    unsafe {
+        do_thing();
+    }
+}
+@@ s13_unsafe_with_note
+fn ok() {
+    // SAFETY: 句柄由本函数独占，释放只走一次。
+    unsafe {
+        do_thing();
+    }
+}
+@@ s14_path_backslash
+fn p() {
+    let _ = Path::new("C:\\Users\\x");
+}
+@@ s15_path_multiline
+fn p() {
+    let _ = Path::new(
+        "sub\\dir",
+    );
+}
+@@ s16_path_spaced
+fn p() {
+    let _ = Path :: new("a\\b");
+}
+@@ s17_main_separator
+fn p() {
+    let s = MAIN_SEPARATOR + "sub\\dir";
+}
+@@ s18_api_name
+fn p() {
+    let _ = "windows-sys";
+    let _ = "windows_sys";
+    let _ = "winapi";
+    let _ = "win_api";
+    let _ = "std::os::windows";
+}
+@@ s19_drive_plain
+fn p() {
+    let _ = "C:\\Users";
+}
+@@ s20_drive_raw
+fn p() {
+    let _ = r"C:\Users";
+}
+@@ s21_drive_raw_hash
+fn p() {
+    let _ = r#"C:\Users"#;
+}
+@@ s22_mixed_violations
+//! 文档里提到 cfg(target_os = "linux") 只是说明。
+fn probe() {
+    let _ = std::env::var("HOME");
+    unsafe {
+        raw();
+    }
+}
+#[cfg(windows)]
+fn only_windows() {
+}
+extern "system" {
+    fn api();
+}
+#[link(name = "user32")]
+fn dummy() {
+}
+@@ s23_clean_code
+//! 普通模块。
+#![forbid(unsafe_code)]
+use std::path::{Path, PathBuf};
+/// 拼一个路径。
+pub fn join(base: &Path, name: &str) -> PathBuf {
+    base.join(name)
+}
+@@ s24_pathbuf_from
+fn p() {
+    let _ = PathBuf::from("a\\b");
+}
+@@ s25_pathbuf_new
+fn p() {
+    let _ = PathBuf::new("a\\b");
+}
+@@ s26_join_newline
+fn p() {
+    let _ = items.join("\n");
+}
