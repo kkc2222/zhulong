@@ -15,6 +15,10 @@ use zl_geom::{Color, Edges, Rect};
 use zl_layout::{Fragment, FragmentKind, LayoutTree};
 use zl_text::{PixelSink, TextEngine};
 
+pub mod region;
+
+pub use region::paint_tree_region;
+
 /// 像素矩形画布。
 #[derive(Debug, Clone)]
 pub struct Canvas {
@@ -82,6 +86,26 @@ impl Canvas {
                 }
                 let dst = &mut self.pixels[py as usize * self.width + px as usize];
                 *dst = if src.a >= 1.0 { src } else { src.over(*dst) };
+            }
+        }
+    }
+
+    /// 整幅画布按整数像素平移；空出的边条置为透明，由调用方填底色。
+    pub fn scroll_by(&mut self, dx: i32, dy: i32) {
+        if dx == 0 && dy == 0 {
+            return;
+        }
+        let (width, height) = (self.width as i32, self.height as i32);
+        let old = self.pixels.clone();
+        for row in 0..height as usize {
+            for col in 0..width as usize {
+                let sx = col as i32 - dx;
+                let sy = row as i32 - dy;
+                self.pixels[row * self.width + col] = if sx >= 0 && sy >= 0 && sx < width && sy < height {
+                    old[sy as usize * self.width + sx as usize]
+                } else {
+                    Color::TRANSPARENT
+                };
             }
         }
     }
@@ -240,7 +264,7 @@ fn dashed(canvas: &mut Canvas, r: Rect, horizontal: bool, on: f32, off: f32, col
 /// `scroll` 是滚动偏移（从布局坐标里减去）；布局是整篇文档的，滚动不触发重新布局。
 /// 画布底色不在这里处理：文档自己的背景就是根元素盒子的背景。
 pub fn paint_tree(tree: &LayoutTree, text: &dyn TextEngine, canvas: &mut Canvas, scroll: (f32, f32)) {
-    paint_fragment(&tree.root, text, canvas, -scroll.0, -scroll.1, None);
+    paint_fragment(&tree.root, text, canvas, -scroll.0, -scroll.1, None, None);
 }
 
 /// 绘制 / 命中共用的层级键：数值越小越先画，命中时按相反的次序取。
@@ -259,18 +283,62 @@ pub fn paint_z(frag: &Fragment) -> i32 {
     }
 }
 
-/// 按层级键升序、同层按树序绘制子片段。
-fn paint_children(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, clip: Option<Rect>) {
+/// 按层级键升序、同层按树序绘制子片段；`region` 为视口坐标的绘制窗口。
+fn paint_children(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, clip: Option<Rect>, region: Option<Rect>) {
     let mut indices: Vec<usize> = (0..frag.children.len()).collect();
     indices.sort_by_key(|&i| (paint_z(&frag.children[i]), i as i64));
     for i in indices {
-        paint_fragment(&frag.children[i], text, canvas, dx, dy, clip);
+        paint_fragment(&frag.children[i], text, canvas, dx, dy, clip, region);
+    }
+}
+
+/// 盒式抗锯齿宽 1 像素：相交判定把被绘制矩形外扩 1 像素。
+fn intersects_region(rect: Rect, region: Rect) -> bool {
+    rect.x - 1.0 < region.right()
+        && rect.y - 1.0 < region.bottom()
+        && rect.right() + 1.0 > region.x
+        && rect.bottom() + 1.0 > region.y
+}
+
+/// 文本绘制的输出代理：把字形的 `fill_rect` / `blit_mask` 严格限制在脏区内。
+///
+/// `TextEngine` 已经以 `&mut dyn PixelSink` 为输出，因此无需改公开 trait；
+/// 非文本分支同样把背景/边框/滚动条裁到 region，两边口径一致。
+struct ClippedSink<'a> {
+    canvas: &'a mut Canvas,
+    clip: Rect,
+}
+
+impl PixelSink for ClippedSink<'_> {
+    fn fill_rect(&mut self, x: f32, y: f32, w: f32, h: f32, color: Color) {
+        let r = intersect_rect(Rect::new(x, y, w, h), self.clip);
+        if r.width > 0.0 && r.height > 0.0 {
+            self.canvas.fill_rect(r.x, r.y, r.width, r.height, color);
+        }
+    }
+
+    fn blit_mask(&mut self, mask: &[u8], width: usize, height: usize, x: i32, y: i32, color: Color) {
+        let left = self.clip.x.ceil() as i32;
+        let top = self.clip.y.ceil() as i32;
+        let right = self.clip.right().floor() as i32;
+        let bottom = self.clip.bottom().floor() as i32;
+        let (x0, y0) = (x.max(left), y.max(top));
+        let (x1, y1) = ((x + width as i32).min(right), (y + height as i32).min(bottom));
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let (sx, sy) = ((x0 - x) as usize, (y0 - y) as usize);
+        let (w, h) = ((x1 - x0) as usize, (y1 - y0) as usize);
+        let clipped: Vec<u8> = (sy..sy + h)
+            .flat_map(|row| mask[row * width + sx..row * width + sx + w].iter().copied())
+            .collect();
+        self.canvas.blit_mask(&clipped, w, h, x0, y0, color);
     }
 }
 
 /// `inherited_clip` 始终是文档坐标里的裁剪盒；每一层按自己的 dx/dy 换算到视口坐标。
 /// `position: fixed` 的子树把 dx/dy 归零，因此滚动不会让它漂移（S5）。
-fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, inherited_clip: Option<Rect>) {
+fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, inherited_clip: Option<Rect>, region: Option<Rect>) {
     if frag.style.display == zl_css::Display::None || frag.style.visibility == zl_css::Visibility::Hidden {
         return;
     }
@@ -289,41 +357,55 @@ fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, d
             return;
         }
     }
+    // 区域过滤只跳过自身绘制，仍要递归子节点：脱流/fixed 子盒可能落在父盒之外。
+    let in_region = region.is_none_or(|r| intersects_region(rect, r));
     if frag.kind == FragmentKind::Text {
+        if !in_region {
+            return;
+        }
         let limited = intersect_rect(rect, clip_doc.map(|c| c.translate(ddx, ddy)).unwrap_or(rect));
         if limited.width <= 0.0 || limited.height <= 0.0 {
             return;
         }
         // 字重经由 draw_styled 传递（默认实现忽略它，点阵字体不受影响）
-        text.draw_styled(
-            canvas,
-            &frag.text,
-            limited.x,
-            frag.baseline + ddy,
-            frag.style.font_size,
-            frag.style.color,
-            zl_text::TextStyle { weight: frag.style.font_weight },
-        );
+        let style = zl_text::TextStyle { weight: frag.style.font_weight };
+        if let Some(r) = region {
+            // 字形必须裁到脏区：否则跨边界文本会在调用方未清的像素上二次合成而变暗。
+            let mut sink = ClippedSink { canvas, clip: r };
+            text.draw_styled(&mut sink, &frag.text, limited.x, frag.baseline + ddy, frag.style.font_size, frag.style.color, style);
+        } else {
+            text.draw_styled(canvas, &frag.text, limited.x, frag.baseline + ddy, frag.style.font_size, frag.style.color, style);
+        }
         return;
     }
     let paint_rect = intersect_rect(rect, own_clip.unwrap_or(rect));
-    if paint_rect.width > 0.0 && paint_rect.height > 0.0 {
+    let paint_rect = match region {
+        Some(r) => intersect_rect(paint_rect, r),
+        None => paint_rect,
+    };
+    if in_region && paint_rect.width > 0.0 && paint_rect.height > 0.0 {
         if !frag.style.background.is_transparent() {
             canvas.fill_rect(paint_rect.x, paint_rect.y, paint_rect.width, paint_rect.height, frag.style.background);
         }
         draw_border(canvas, paint_rect, frag.border, frag.style.border_style, frag.style.border_color);
     }
-    paint_children(frag, text, canvas, ddx, ddy, clip_doc);
+    paint_children(frag, text, canvas, ddx, ddy, clip_doc, region);
     // 滚动条占位画在内容之上（B07）
-    if let Some(c) = frag.clip {
-        let clip = c.translate(ddx, ddy);
-        if matches!(frag.style.overflow, zl_css::Overflow::Scroll | zl_css::Overflow::Auto) {
-            let mut content = Rect::ZERO;
-            for child in &frag.children {
-                content = content.union(child.rect.translate(ddx, ddy));
-            }
-            if let Some(bar) = zl_layout::overflow::scrollbar(clip, content) {
-                canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, zl_geom::Color::rgb8(222, 222, 222));
+    if in_region {
+        if let Some(c) = frag.clip {
+            let clip = c.translate(ddx, ddy);
+            if matches!(frag.style.overflow, zl_css::Overflow::Scroll | zl_css::Overflow::Auto) {
+                let mut content = Rect::ZERO;
+                for child in &frag.children {
+                    content = content.union(child.rect.translate(ddx, ddy));
+                }
+                if let Some(bar) = zl_layout::overflow::scrollbar(clip, content) {
+                    let bar = match region {
+                        Some(r) => intersect_rect(bar, r),
+                        None => bar,
+                    };
+                    canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, zl_geom::Color::rgb8(222, 222, 222));
+                }
             }
         }
     }

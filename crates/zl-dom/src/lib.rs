@@ -7,7 +7,12 @@
 //! 这样没有引用计数开销、没有循环引用问题、也不会出现 `RefCell` 借用冲突，
 //! 整棵树可以廉价地整体替换，为「不可变快照 + 并行样式/布局」打基础。
 
+pub mod dirty;
+
+pub use dirty::{DirtySet, DomEdit};
+
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 节点句柄，即 arena 下标。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -60,7 +65,7 @@ pub enum NodeKind {
 }
 
 /// 单个节点。
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Node {
     /// 父节点；文档根与已分离的节点为 `None`。
     pub parent: Option<NodeId>,
@@ -70,13 +75,41 @@ pub struct Node {
     pub kind: NodeKind,
 }
 
+/// 世系号分配器：只用于给每一个新建的 `Dom` 发号，不参与渲染决策。
+static NEXT_LINEAGE: AtomicU64 = AtomicU64::new(1);
+
 /// DOM 树。下标 0 固定为 `Document`。
-#[derive(Clone, Default)]
+///
+/// `lineage` 区分两套独立的 arena：只有世系相同的两棵树，`NodeId` 才具有身份语义。
+/// `revision` 只是「自上次快照以来有没有变更」的快速判据，不用于身份判定。
+#[derive(Clone)]
 pub struct Dom {
     nodes: Vec<Node>,
+    lineage: u64,
+    revision: u64,
+}
+
+impl Default for Dom {
+    fn default() -> Self {
+        Dom {
+            nodes: Vec::new(),
+            lineage: NEXT_LINEAGE.fetch_add(1, Ordering::Relaxed),
+            revision: 0,
+        }
+    }
 }
 
 impl Dom {
+    /// 世系号：两次独立解析必然不同；`Clone` 保持不变。
+    pub fn lineage(&self) -> u64 {
+        self.lineage
+    }
+
+    /// 变更计数：每次成功的 alloc/detach/append/insert_before/set_text/set_attr/remove_attr 递增。
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// 创建只含文档根的空树。
     pub fn new() -> Self {
         let mut dom = Dom::default();
@@ -93,6 +126,7 @@ impl Dom {
     pub fn alloc(&mut self, kind: NodeKind) -> NodeId {
         let id = NodeId(self.nodes.len() as u32);
         self.nodes.push(Node { parent: None, children: Vec::new(), kind });
+        self.revision = self.revision.wrapping_add(1);
         id
     }
 
@@ -157,14 +191,62 @@ impl Dom {
         }
     }
 
-    /// 从当前父节点上摘下（子树保留，可再次挂载）。
-    pub fn detach(&mut self, id: NodeId) {
-        if let Some(parent) = self.nodes[id.index()].parent.take() {
-            let children = &mut self.nodes[parent.index()].children;
-            if let Some(pos) = children.iter().position(|&c| c == id) {
-                children.remove(pos);
+    /// 改文本；非文本节点返回 `false`；成功时 `revision` 递增。
+    pub fn set_text(&mut self, id: NodeId, text: String) -> bool {
+        match &mut self.nodes[id.index()].kind {
+            NodeKind::Text(t) => {
+                *t = text;
+                self.revision = self.revision.wrapping_add(1);
+                true
             }
+            _ => false,
         }
+    }
+
+    /// 改／增属性；非元素返回 `false`；成功时 `revision` 递增。
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: String) -> bool {
+        let Some(el) = self.element_mut(id) else { return false };
+        if let Some((_, slot)) = el.attrs.iter_mut().find(|(k, _)| k == name) {
+            *slot = value;
+        } else {
+            el.attrs.push((name.to_string(), value));
+        }
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// 删属性；属性不存在或节点非元素时返回 `false`；成功时 `revision` 递增。
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) -> bool {
+        let Some(el) = self.element_mut(id) else { return false };
+        let Some(pos) = el.attrs.iter().position(|(k, _)| k == name) else { return false };
+        el.attrs.remove(pos);
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
+    /// 元素的可变引用；非元素返回 `None`。
+    fn element_mut(&mut self, id: NodeId) -> Option<&mut Element> {
+        match &mut self.nodes[id.index()].kind {
+            NodeKind::Element(e) => Some(e),
+            _ => None,
+        }
+    }
+
+    /// 从当前父节点上摘下（子树保留，可再次挂载）；已经在树外时是空操作。
+    pub fn detach(&mut self, id: NodeId) {
+        if self.detach_inner(id) {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// 摘链的内部实现；调用方负责决定何时递增 `revision`，避免 `insert_before` 重复计数。
+    fn detach_inner(&mut self, id: NodeId) -> bool {
+        let Some(parent) = self.nodes[id.index()].parent.take() else { return false };
+        let children = &mut self.nodes[parent.index()].children;
+        if let Some(pos) = children.iter().position(|&c| c == id) {
+            children.remove(pos);
+        }
+        true
     }
 
     /// 追加为最后一个子节点。
@@ -175,7 +257,7 @@ impl Dom {
     /// 插入到 `reference` 之前；`reference` 为 `None` 时追加到末尾。
     /// 若子节点已有父节点，先从原处摘下。
     pub fn insert_before(&mut self, parent: NodeId, child: NodeId, reference: Option<NodeId>) {
-        self.detach(child);
+        self.detach_inner(child);
         let children = &mut self.nodes[parent.index()].children;
         let pos = match reference {
             Some(r) => children.iter().position(|&c| c == r).unwrap_or(children.len()),
@@ -183,6 +265,7 @@ impl Dom {
         };
         children.insert(pos, child);
         self.nodes[child.index()].parent = Some(parent);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// 以先序（父节点在子节点之前）遍历 `root` 及其所有后代。

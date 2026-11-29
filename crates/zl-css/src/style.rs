@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use zl_dom::{Dom, NodeId};
+use zl_dom::{DirtySet, Dom, NodeId};
 use zl_geom::{Color, Edges};
 
 use crate::color::color_from_value;
@@ -904,97 +904,177 @@ struct Candidate<'a> {
     decl: &'a Declaration,
 }
 
+/// 单节点的完整层叠计算：全量与增量共用，杜绝两套算法漂移。
+///
+/// 保持三遍顺序（font-size → color → 其余）、`Ctx` 组装与边框宽度归零。
+fn compute_one(
+    dom: &Dom,
+    node: NodeId,
+    parent: Option<&Style>,
+    rules: &[&Rule],
+    root_font_size: f32,
+    viewport_w: f32,
+    viewport_h: f32,
+) -> Style {
+    let Some(el) = dom.element(node) else { return Style::inherited(parent) };
+    let mut style = Style::inherited(parent);
+
+    let mut candidates: Vec<Candidate<'_>> = Vec::new();
+    for (order, rule) in rules.iter().enumerate() {
+        let mut best: Option<Specificity> = None;
+        for sel in &rule.selectors {
+            if sel.matches(dom, node) {
+                let s = sel.specificity();
+                best = Some(best.map_or(s, |b| b.max(s)));
+            }
+        }
+        if let Some(specificity) = best {
+            for decl in &rule.declarations {
+                candidates.push(Candidate { priority: u8::from(decl.important) * 2, specificity, order: order as u32, decl });
+            }
+        }
+    }
+    let inline_decls;
+    if let Some(inline) = el.attr("style") {
+        inline_decls = parse_inline_declarations(inline);
+        for decl in &inline_decls {
+            candidates.push(Candidate { priority: 1 + u8::from(decl.important) * 2, specificity: Specificity::INLINE, order: u32::MAX, decl });
+        }
+    }
+    candidates.sort_by_key(|c| (c.priority, c.specificity, c.order));
+
+    let mut ctx = Ctx {
+        font_size: style.font_size,
+        parent_font_size: style.font_size,
+        parent_font_weight: style.font_weight,
+        root_font_size,
+        viewport_w,
+        viewport_h,
+        current_color: style.color,
+    };
+
+    // 第一遍只算 font-size：其它属性里的 em 依赖它
+    for c in &candidates {
+        if matches!(c.decl.property.as_str(), "font-size" | "font") {
+            apply_declaration(&mut style, parent, c.decl, &ctx);
+        }
+    }
+    // 第二遍算 color：border-color 等的 currentcolor 依赖它
+    for c in &candidates {
+        if c.decl.property == "color" {
+            apply_declaration(&mut style, parent, c.decl, &ctx);
+        }
+    }
+    ctx.font_size = style.font_size;
+    ctx.current_color = style.color;
+    for c in &candidates {
+        if !matches!(c.decl.property.as_str(), "font-size" | "font" | "color") {
+            apply_declaration(&mut style, parent, c.decl, &ctx);
+        }
+    }
+
+    // 边框样式为 none 时，宽度恒为 0
+    if style.border_style.top == BorderStyle::None {
+        style.border_width.top = 0.0;
+    }
+    if style.border_style.right == BorderStyle::None {
+        style.border_width.right = 0.0;
+    }
+    if style.border_style.bottom == BorderStyle::None {
+        style.border_width.bottom = 0.0;
+    }
+    if style.border_style.left == BorderStyle::None {
+        style.border_width.left = 0.0;
+    }
+    style
+}
+
 /// 对整棵 DOM 做样式计算。
 ///
-/// 层叠顺序：普通作者规则 < 行内样式 < `!important` 规则 < `!important` 行内；
-/// 同级内按特指度、再按源码顺序。UA 样式表排在所有作者样式之前。
+/// 层叠顺序见 [`compute_one`]；先序遍历保证父元素先于子元素完成计算。
 pub fn compute_styles(dom: &Dom, author: &[Stylesheet], viewport_w: f32, viewport_h: f32) -> StyleTree {
+    // UA 样式表排在所有作者样式之前；`ua` 必须留在作用域内，`rules` 借它。
     let ua = crate::ua::ua_stylesheet();
     let mut rules: Vec<&Rule> = ua.rules.iter().collect();
     for sheet in author {
         rules.extend(sheet.rules.iter());
     }
-
     let mut styles: Vec<Option<Style>> = vec![None; dom.len()];
     let mut root_font_size = Style::INITIAL.font_size;
 
-    // 先序遍历保证父元素先于子元素完成计算
     for node in dom.descendants(dom.document()) {
-        let Some(el) = dom.element(node) else { continue };
+        if dom.element(node).is_none() {
+            continue;
+        }
         let parent: Option<Style> = dom.parent(node).and_then(|p| styles[p.index()]);
-        let mut style = Style::inherited(parent.as_ref());
-
-        let mut candidates: Vec<Candidate<'_>> = Vec::new();
-        for (order, rule) in rules.iter().enumerate() {
-            let mut best: Option<Specificity> = None;
-            for sel in &rule.selectors {
-                if sel.matches(dom, node) {
-                    let s = sel.specificity();
-                    best = Some(best.map_or(s, |b| b.max(s)));
-                }
-            }
-            if let Some(specificity) = best {
-                for decl in &rule.declarations {
-                    candidates.push(Candidate { priority: u8::from(decl.important) * 2, specificity, order: order as u32, decl });
-                }
-            }
-        }
-        let inline_decls;
-        if let Some(inline) = el.attr("style") {
-            inline_decls = parse_inline_declarations(inline);
-            for decl in &inline_decls {
-                candidates.push(Candidate { priority: 1 + u8::from(decl.important) * 2, specificity: Specificity::INLINE, order: u32::MAX, decl });
-            }
-        }
-        candidates.sort_by_key(|c| (c.priority, c.specificity, c.order));
-
-        let mut ctx = Ctx {
-            font_size: style.font_size,
-            parent_font_size: style.font_size,
-            parent_font_weight: style.font_weight,
-            root_font_size,
-            viewport_w,
-            viewport_h,
-            current_color: style.color,
-        };
-
-        // 第一遍只算 font-size：其它属性里的 em 依赖它
-        for c in &candidates {
-            if matches!(c.decl.property.as_str(), "font-size" | "font") {
-                apply_declaration(&mut style, parent.as_ref(), c.decl, &ctx);
-            }
-        }
+        let style = compute_one(dom, node, parent.as_ref(), &rules, root_font_size, viewport_w, viewport_h);
         if parent.is_none() {
             root_font_size = style.font_size;
         }
-        // 第二遍算 color：border-color 等的 currentcolor 依赖它
-        for c in &candidates {
-            if c.decl.property == "color" {
-                apply_declaration(&mut style, parent.as_ref(), c.decl, &ctx);
-            }
-        }
-        ctx.font_size = style.font_size;
-        ctx.current_color = style.color;
-        for c in &candidates {
-            if !matches!(c.decl.property.as_str(), "font-size" | "font" | "color") {
-                apply_declaration(&mut style, parent.as_ref(), c.decl, &ctx);
-            }
-        }
+        styles[node.index()] = Some(style);
+    }
+    StyleTree { styles }
+}
 
-        // 边框样式为 none 时，宽度恒为 0
-        if style.border_style.top == BorderStyle::None {
-            style.border_width.top = 0.0;
+/// 增量样式：只重算 `dirty.roots` 的子树，其余槽位从 `prev` 原样复制。
+///
+/// `author` 与视口是层叠的必要输入，不能省略。祖先选择器与继承的影响通过「把脏节点
+/// 作为子树根、重算其全部后代」覆盖；脱离新树文档的槽位一律写 `None`。
+pub fn compute_styles_dirty(
+    dom: &Dom,
+    prev: &StyleTree,
+    dirty: &DirtySet,
+    author: &[Stylesheet],
+    viewport_w: f32,
+    viewport_h: f32,
+) -> StyleTree {
+    // 视口、样式表集合、根元素与跨世系变化由调用方折成 `dirty.all`。
+    if dirty.all || prev.styles.len() > dom.len() {
+        return compute_styles(dom, author, viewport_w, viewport_h);
+    }
+    let ua = crate::ua::ua_stylesheet();
+    let mut rules: Vec<&Rule> = ua.rules.iter().collect();
+    for sheet in author {
+        rules.extend(sheet.rules.iter());
+    }
+    let mut styles: Vec<Option<Style>> = vec![None; dom.len()];
+    for (i, slot) in styles.iter_mut().enumerate().take(prev.styles.len()) {
+        *slot = prev.styles[i];
+    }
+    // 旧树里挂接、新树里已摘链的槽位不能沿用旧样式（全量计算会给它们 None）。
+    let attached: Vec<bool> = {
+        let mut flags = vec![false; dom.len()];
+        for node in dom.descendants(dom.document()) {
+            flags[node.index()] = true;
         }
-        if style.border_style.right == BorderStyle::None {
-            style.border_width.right = 0.0;
+        flags
+    };
+    for (i, flag) in attached.iter().enumerate() {
+        if !flag {
+            styles[i] = None;
         }
-        if style.border_style.bottom == BorderStyle::None {
-            style.border_width.bottom = 0.0;
-        }
-        if style.border_style.left == BorderStyle::None {
-            style.border_width.left = 0.0;
-        }
+    }
 
+    let mut root_font_size = Style::INITIAL.font_size;
+    for node in dom.descendants(dom.document()) {
+        if dom.element(node).is_none() {
+            continue;
+        }
+        let parent: Option<Style> = dom.parent(node).and_then(|p| styles[p.index()]);
+        let root_element = parent.is_none();
+        // 根元素变脏会影响 rem 与整棵树的继承起点：直接降级。
+        if root_element && dirty.covers(dom, node) {
+            return compute_styles(dom, author, viewport_w, viewport_h);
+        }
+        let style = if dirty.covers(dom, node) || styles[node.index()].is_none() {
+            compute_one(dom, node, parent.as_ref(), &rules, root_font_size, viewport_w, viewport_h)
+        } else {
+            // 未被标脏的祖先，其自身属性、祖先链、规则集与视口均未变，沿用旧值安全。
+            styles[node.index()].expect("已在上面的条件里排除 None")
+        };
+        if root_element {
+            root_font_size = style.font_size;
+        }
         styles[node.index()] = Some(style);
     }
     StyleTree { styles }
@@ -1004,6 +1084,7 @@ pub fn compute_styles(dom: &Dom, author: &[Stylesheet], viewport_w: f32, viewpor
 mod tests {
     use super::*;
     use crate::parser::parse_stylesheet;
+    use zl_dom::NodeKind;
     use zl_html::parse;
 
     /// 解析 HTML + CSS，返回文档里第一个 `.target` 元素的计算样式。
@@ -1115,5 +1196,81 @@ mod tests {
         assert_eq!(s.margin, ua_p_margin);
         assert_eq!(s.width, Length::Px(10.0));
         assert_eq!(s.height, Length::Auto);
+    }
+
+    // ---------- D02：增量样式对照 ----------
+
+    /// 对同一份 DOM 做四类变更，逐节点断言增量样式与全量样式完全相同。
+    fn assert_incremental_matches(html: &str, css: &str, mutate: impl FnOnce(&mut Dom)) {
+        let sheet = parse_stylesheet(css);
+        let sheets = std::slice::from_ref(&sheet);
+        let mut next = parse(html.as_bytes());
+        let prev_dom = next.clone();
+        let prev_styles = compute_styles(&prev_dom, sheets, 800.0, 600.0);
+        mutate(&mut next);
+        let edit = next.diff(&prev_dom);
+        let dirty = DirtySet::from_edit(&prev_dom, &next, &edit);
+        let full = compute_styles(&next, sheets, 800.0, 600.0);
+        let incremental = compute_styles_dirty(&next, &prev_styles, &dirty, sheets, 800.0, 600.0);
+        for i in 0..next.len() {
+            let id = NodeId(i as u32);
+            assert_eq!(incremental.get(id).copied(), full.get(id).copied(), "节点 {id:?} 的样式不一致");
+        }
+    }
+
+    #[test]
+    fn incremental_style_matches_ancestor_selector_change() {
+        assert_incremental_matches(
+            "<div class='a'><section><p class='target'>x</p></section></div><div class='b'><p class='target'>y</p></div>",
+            ".a .target { color: red } .b .target { color: blue }",
+            |dom| {
+                let id = dom.descendants(dom.document()).find(|&n| dom.has_class(n, "a")).unwrap();
+                dom.set_attr(id, "class", "c".into());
+            },
+        );
+    }
+
+    #[test]
+    fn incremental_style_matches_inheritance_and_units() {
+        assert_incremental_matches(
+            "<html><body><div style='font-size:20px; color:red'><p class='target' style='width:3rem; padding-left:1em; border-color:currentcolor'>x</p></div></body></html>",
+            ".target { font-weight: bold !important; line-height: 1.4 }",
+            |dom| {
+                let id = dom.descendants(dom.document()).find(|&n| dom.attr(n, "id") == Some("wrap")).unwrap_or_else(|| {
+                    dom.descendants(dom.document()).find(|&n| dom.attr(n, "style") == Some("font-size:20px; color:red")).unwrap()
+                });
+                dom.set_attr(id, "style", "font-size:32px; color:blue".into());
+            },
+        );
+    }
+
+    #[test]
+    fn incremental_style_matches_text_insert_and_detach() {
+        assert_incremental_matches("<div><p class='target'>旧</p><p>尾</p></div>", "", |dom| {
+            let id = dom.descendants(dom.document()).find(|&n| dom.text(n) == Some("旧")).unwrap();
+            dom.set_text(id, "新".into());
+        });
+        assert_incremental_matches("<div><p class='target'>旧</p><p>尾</p></div>", "", |dom| {
+            let doc = dom.document();
+            let text = dom.alloc(NodeKind::Text("插入".into()));
+            let p = dom.descendants(doc).find(|&n| dom.has_class(n, "target")).unwrap();
+            dom.append(p, text);
+        });
+        assert_incremental_matches("<div><p class='target'>旧</p><p>尾</p></div>", "", |dom| {
+            let text = dom.descendants(dom.document()).find(|&n| dom.text(n) == Some("尾")).unwrap();
+            dom.detach(text);
+        });
+    }
+
+    #[test]
+    fn incremental_style_matches_inline_important_and_rem() {
+        assert_incremental_matches(
+            "<html style='font-size:20px'><p class='target' style='color:green !important'>x</p><section><span class='target'>y</span></section></html>",
+            "p { color: red } .target { margin: 1rem; color: blue !important } span.target { color: black }",
+            |dom| {
+                let id = dom.descendants(dom.document()).find(|&n| dom.has_class(n, "target")).unwrap();
+                dom.set_attr(id, "style", "color:purple; width:2rem".into());
+            },
+        );
     }
 }

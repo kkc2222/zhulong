@@ -10,13 +10,13 @@
 //! 每个阶段的结果都可以单独导出（`dom` / `styles` / `layout`），便于把出问题的页面
 //! 在任意阶段“冻结”下来排查。
 
-use zl_css::{StyleTree, Stylesheet, compute_styles, parse_stylesheet};
-use zl_dom::{Dom, NodeId};
+use zl_css::{StyleTree, Stylesheet, compute_styles, compute_styles_dirty, parse_stylesheet};
+use zl_dom::{DirtySet, Dom, NodeId};
 use zl_geom::{Color, Rect};
 use zl_html::{element_text, parse};
-use zl_layout::{Fragment, FragmentKind, LayoutTree, layout_viewport};
-use zl_paint::{Canvas, paint_tree, paint_z};
-use zl_text::TextEngine;
+use zl_layout::{Fragment, FragmentKind, LayoutTree, layout_incremental, layout_viewport};
+use zl_paint::{Canvas, paint_tree, paint_tree_region, paint_z};
+use zl_text::{PixelSink, TextEngine};
 
 /// 视口尺寸（CSS 像素）。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -44,6 +44,12 @@ pub struct Page {
     viewport: Viewport,
     styles: StyleTree,
     layout: LayoutTree,
+    /// 上次全量／增量重排时的 DOM 变更计数；未变时 `relayout_dirty` 直接跳过。
+    last_revision: u64,
+    /// 上次重排完成时的 DOM 快照：`dom_mut()` 是原地写，必须留快照才能 diff。
+    last_dom: Dom,
+    /// `reload_stylesheets` 打出的标记：样式表集合变了就不允许复用旧样式。
+    styles_dirty: bool,
 }
 
 impl Page {
@@ -55,7 +61,16 @@ impl Page {
     /// 用已有的 DOM 构建页面。
     pub fn from_dom(dom: Dom, viewport: Viewport, text: &dyn TextEngine) -> Page {
         let stylesheets = author_stylesheets(&dom);
-        let mut page = Page { dom, stylesheets, viewport, styles: StyleTree::default(), layout: empty_layout(viewport) };
+        let mut page = Page {
+            dom,
+            stylesheets,
+            viewport,
+            styles: StyleTree::default(),
+            layout: empty_layout(viewport),
+            last_revision: u64::MAX,
+            last_dom: Dom::default(),
+            styles_dirty: true,
+        };
         page.relayout(text);
         page
     }
@@ -64,6 +79,126 @@ impl Page {
     pub fn relayout(&mut self, text: &dyn TextEngine) {
         self.styles = compute_styles(&self.dom, &self.stylesheets, self.viewport.width, self.viewport.height);
         self.layout = layout_viewport(&self.dom, &self.styles, self.viewport.width, self.viewport.height, text);
+        self.last_dom = self.dom.clone();
+        self.last_revision = self.dom.revision();
+        self.styles_dirty = false;
+    }
+
+    /// 脏增量重排，返回需要重绘的**视口坐标**矩形（相对滚动位置 0）；无变化时返回 `Rect::ZERO`。
+    ///
+    /// 视口变化只能经 [`Page::set_viewport`] 发生，那条路径已经走了全量 `relayout`；
+    /// 样式表变化经 [`Page::reload_stylesheets`] 打标记。两者都不会被空转快路径跳过。
+    /// 返回的矩形是超集：调用方先用画布底色填满它，再按同一矩形重绘。
+    pub fn relayout_dirty(&mut self, text: &dyn TextEngine) -> Rect {
+        let revision = self.dom.revision();
+        if revision == self.last_revision && !self.styles_dirty {
+            return Rect::ZERO;
+        }
+        let prev_dom = self.last_dom.clone();
+        let prev_styles = self.styles.clone();
+        let prev_layout = self.layout.clone();
+        let edit = self.dom.diff(&prev_dom);
+        let mut dirty = DirtySet::from_edit(&prev_dom, &self.dom, &edit);
+        if self.styles_dirty {
+            // 样式表集合变化：层叠顺序依赖完整规则集，不允许复用旧样式。
+            dirty = DirtySet::full();
+        }
+        self.styles = compute_styles_dirty(&self.dom, &prev_styles, &dirty, &self.stylesheets, self.viewport.width, self.viewport.height);
+        self.layout = layout_incremental(
+            &prev_layout,
+            &self.dom,
+            &self.styles,
+            &dirty,
+            self.viewport.width,
+            self.viewport.height,
+            text,
+        );
+        self.last_dom = self.dom.clone();
+        self.last_revision = revision;
+        self.styles_dirty = false;
+        self.dirty_rect_from(&prev_layout, dirty.all)
+    }
+
+    /// 滚动到新位置：整数像素平移旧画布，只重绘露出的边条与 `fixed` 子树区域。
+    ///
+    /// `prev_scroll` 必须是上一次 paint 所用的同一值；非整数偏移或半透明底色退化为全量 paint。
+    /// 返回实际重绘的视口矩形。
+    pub fn set_scroll(
+        &self,
+        canvas: &mut Canvas,
+        scroll: (f32, f32),
+        prev_scroll: (f32, f32),
+        text: &dyn TextEngine,
+        background: Color,
+    ) -> Rect {
+        let viewport = Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height);
+        let (nx, ny) = self.clamp_scroll(scroll);
+        let (px, py) = self.clamp_scroll(prev_scroll);
+        let bg = self.canvas_background(background);
+        let (fx, fy) = (px - nx, py - ny);
+        if bg.a < 1.0 || (fx - fx.round()).abs() > 0.001 || (fy - fy.round()).abs() > 0.001 {
+            self.paint(canvas, (nx, ny), text, background);
+            return viewport;
+        }
+        let (dx, dy) = (fx.round() as i32, fy.round() as i32);
+        if dx == 0 && dy == 0 {
+            return Rect::ZERO;
+        }
+        canvas.scroll_by(dx, dy);
+
+        // 待重绘的视口矩形 = 新露出的边条 ∪ fixed 的视口位置 ∪ 被 scroll_by 搬走的 fixed 旧像素。
+        let mut dirty = Rect::ZERO;
+        if dx > 0 {
+            dirty = dirty.union(Rect::new(0.0, 0.0, dx as f32, self.viewport.height));
+        } else if dx < 0 {
+            dirty = dirty.union(Rect::new(self.viewport.width + dx as f32, 0.0, (-dx) as f32, self.viewport.height));
+        }
+        if dy > 0 {
+            dirty = dirty.union(Rect::new(0.0, 0.0, self.viewport.width, dy as f32));
+        } else if dy < 0 {
+            dirty = dirty.union(Rect::new(0.0, self.viewport.height + dy as f32, self.viewport.width, (-dy) as f32));
+        }
+        // fixed 不随滚动移动：布局矩形就是它的视口位置，滚动前后都是这一块，
+        // 但 scroll_by 会把这块像素整体搬走。旧位置（平移后的幽灵矩形）也必须清掉重画。
+        let fixed = fixed_region(&self.layout);
+        if fixed.width > 0.0 && fixed.height > 0.0 {
+            dirty = dirty.union(fixed).union(fixed.translate(dx as f32, dy as f32));
+        }
+        let dirty = viewport_outside(dirty, viewport);
+        if dirty.width <= 0.0 || dirty.height <= 0.0 {
+            return Rect::ZERO;
+        }
+        // 先清整个脏区再一次性重画：避免「画了但没清」造成的字形二次合成。
+        canvas.fill_rect(dirty.x, dirty.y, dirty.width, dirty.height, bg);
+        paint_tree_region(&self.layout, text, canvas, (nx, ny), dirty.translate(nx, ny))
+    }
+
+    /// 前后布局快照的几何差 → 视口脏矩形；无法逐片段对齐时整屏覆盖。
+    fn dirty_rect_from(&self, prev: &LayoutTree, force_full: bool) -> Rect {
+        let viewport = Rect::new(0.0, 0.0, self.viewport.width, self.viewport.height);
+        if force_full {
+            return viewport;
+        }
+        let before = prev.fragments();
+        let after = self.layout.fragments();
+        if before.len() != after.len() {
+            return viewport;
+        }
+        let mut doc = Rect::ZERO;
+        for (a, b) in before.iter().zip(after.iter()) {
+            if fragment_key(a) != fragment_key(b) {
+                return viewport;
+            }
+            if format!("{a:?}") == format!("{b:?}") {
+                continue;
+            }
+            doc = doc.union(a.rect).union(a.margin_box()).union(b.rect).union(b.margin_box());
+            doc = doc.union(a.clip.unwrap_or(Rect::ZERO)).union(b.clip.unwrap_or(Rect::ZERO));
+        }
+        if doc.width <= 0.0 || doc.height <= 0.0 {
+            return Rect::ZERO;
+        }
+        viewport_outside(Rect::new(doc.x - 1.0, doc.y - 1.0, doc.width + 2.0, doc.height + 2.0), viewport)
     }
 
     /// 改变视口尺寸。宽度变化时级联依赖视口单位（vw）的样式会一起重算。
@@ -86,6 +221,7 @@ impl Page {
     /// 重新收集 `<style>` 元素与行内样式之外的作者样式。
     pub fn reload_stylesheets(&mut self) {
         self.stylesheets = author_stylesheets(&self.dom);
+        self.styles_dirty = true;
     }
 
     /// 计算样式表。
@@ -164,6 +300,36 @@ impl Page {
 
 fn clamp(v: f32, max: f32) -> f32 {
     v.clamp(0.0, max.max(0.0))
+}
+
+/// 收集所有 fixed 子树（含后代）的文档矩形。
+fn fixed_region(tree: &LayoutTree) -> Rect {
+    fn walk(fragment: &Fragment, inside_fixed: bool, out: &mut Rect) {
+        let inside_fixed = inside_fixed || fragment.style.position == zl_css::Position::Fixed;
+        if inside_fixed {
+            *out = out.union(fragment.rect);
+        }
+        for child in &fragment.children {
+            walk(child, inside_fixed, out);
+        }
+    }
+    let mut out = Rect::ZERO;
+    walk(&tree.root, false, &mut out);
+    out
+}
+
+/// 片段对齐键：同一 DOM 节点、同一片段类型、同一文本才允许比较几何。
+fn fragment_key(fragment: &Fragment) -> (Option<NodeId>, FragmentKind, &str) {
+    (fragment.node, fragment.kind, fragment.text.as_str())
+}
+
+/// 把任意矩形 clamp 到视口内；超出部分直接丢弃，不 wrap。
+fn viewport_outside(rect: Rect, viewport: Rect) -> Rect {
+    let x = rect.x.max(viewport.x);
+    let y = rect.y.max(viewport.y);
+    let right = rect.right().min(viewport.right());
+    let bottom = rect.bottom().min(viewport.bottom());
+    Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
 fn empty_layout(viewport: Viewport) -> LayoutTree {

@@ -16,9 +16,12 @@
 
 pub mod flex;
 pub mod float;
+pub mod incremental;
 pub mod margin;
 pub mod overflow;
 pub mod positioned;
+
+pub use incremental::layout_incremental;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,6 +31,8 @@ use zl_css::{Display, Length, LineHeight, Position, Style, StyleTree, TextAlign,
 use zl_dom::{Dom, NodeId};
 use zl_geom::{Edges, Rect};
 use zl_text::{FontMetrics, TextEngine};
+
+use crate::incremental::ReuseEntry;
 
 /// 片段类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +362,8 @@ struct Layouter<'a> {
     /// 已定位祖先的内边距盒（页面坐标），供绝对定位查找包含块（S6）。
     /// 布局本身是纯函数，这个表只在单次布局内部可写。
     positioned_boxes: RefCell<HashMap<NodeId, Rect>>,
+    /// 增量布局的可复用子树表；全量布局时恒为空（D03）。
+    pub(crate) reuse: HashMap<NodeId, ReuseEntry>,
 }
 
 impl<'a> Layouter<'a> {
@@ -403,6 +410,34 @@ impl<'a> Layouter<'a> {
     /// 是否在正常流之外（绝对/固定定位由父容器单独摆放）。
     fn is_out_of_flow(&self, node: NodeId) -> bool {
         self.styles.get(node).is_some_and(|s| matches!(s.position, Position::Absolute | Position::Fixed))
+    }
+
+    /// 子树能否按「流原点纯平移」复用；逐条对应架构文档 E 节的降级表。
+    fn can_reuse(&self, node: NodeId, style: &Style, content_width: f32, entry: &ReuseEntry) -> bool {
+        if entry.fragment.node != Some(node) || entry.fragment.style != *style {
+            return false;
+        }
+        if !matches!(style.display, Display::Block) {
+            return false;
+        }
+        if style.position != Position::Static || style.float != zl_css::Float::None || style.clear != zl_css::Clear::None {
+            return false;
+        }
+        if entry.fragment.clip.is_some() {
+            return false;
+        }
+        // 旧 margin 若参与过外边距合并就被原地改写，不能再塞进新一轮合并。
+        let expected_margin = style.margin.map(|m| self.resolve(m, content_width));
+        if entry.fragment.margin != expected_margin {
+            return false;
+        }
+        let padding = style.padding.map(|p| self.resolve(p, content_width).max(0.0));
+        let expected_content_w = content_width - expected_margin.sum_h() - style.border_width.sum_h() - padding.sum_h();
+        let old_content_w = entry.fragment.rect.width - entry.fragment.border.sum_h() - entry.fragment.padding.sum_h();
+        if !expected_content_w.is_finite() || (old_content_w - expected_content_w).abs() > 0.01 {
+            return false;
+        }
+        entry.flow_origin.0.is_finite() && entry.flow_origin.1.is_finite()
     }
 
     /// 布局一个块级盒子。`(x, y)` 是其外边距盒的左上角。
@@ -663,6 +698,33 @@ impl<'a> Layouter<'a> {
             if self.is_block(k) {
                 flush(&mut run, &mut cursor, &mut out, &floats);
                 let clear_before = float::clear_y(&floats, cursor, item_style.clear);
+                // 增量路径：干净子树按流原点差值整体平移，其余仍走原布局算法。
+                if let Some(entry) = self.reuse.get(&k) {
+                    if self.can_reuse(k, &item_style, width, entry) {
+                        let mut frag = entry.fragment.clone();
+                        let (dx, dy) = (x - entry.flow_origin.0, clear_before - entry.flow_origin.1);
+                        if dx != 0.0 || dy != 0.0 {
+                            translate(&mut frag, dx, dy);
+                            shift_flow(&mut frag, dx, dy);
+                        }
+                        if let Some(prev) = out.last().filter(|p| p.kind == FragmentKind::Block && p.node.is_some() && p.style.float == zl_css::Float::None) {
+                            let merged = margin::collapse(prev.margin.bottom, frag.margin.top);
+                            let target_top = prev.flow_rect.bottom() + merged;
+                            let shift = target_top - frag.flow_rect.y;
+                            if shift != 0.0 {
+                                translate(&mut frag, 0.0, shift);
+                                shift_flow(&mut frag, 0.0, shift);
+                            }
+                        }
+                        if first_top.is_none() && out.iter().all(|f| f.kind == FragmentKind::AnonymousBlock) {
+                            first_top = Some(frag.margin.top);
+                        }
+                        cursor = frag.flow_rect.bottom() + frag.margin.bottom;
+                        last_bottom = frag.margin.bottom;
+                        out.push(frag);
+                        continue;
+                    }
+                }
                 let mut frag = self.block(x, clear_before, Some(k), &item_style, item_cb, &floats);
                 // 兄弟外边距合并：把后一个盒子提到「前一个底边 + 合并值」的位置
                 if let Some(prev) = out.last().filter(|p| p.kind == FragmentKind::Block && p.node.is_some() && p.style.float == zl_css::Float::None) {
@@ -1177,6 +1239,43 @@ impl<'a> Layouter<'a> {
         }
         out
     }
+
+    /// 组装文档根片段；全量与增量共用这一段，保证两者输出逐字节同源。
+    fn document(&self) -> LayoutTree {
+        // 文档根没有自身的样式：用初始值作为包含块
+        let root_style = Style { display: Display::Block, ..Style::INITIAL };
+        let document = self.dom.document();
+        let flow = self.children(
+            Some(document),
+            &root_style,
+            self.viewport_width,
+            0.0,
+            0.0,
+            ContainingBlock { width: self.viewport_width, height: Some(self.viewport_height) },
+            &[],
+        );
+        let children = flow.fragments;
+        let height = flow.height;
+        let baseline = children.first().map_or(0.0, |c| c.baseline);
+        LayoutTree {
+            root: Fragment {
+                kind: FragmentKind::Block,
+                node: Some(document),
+                style: root_style,
+                rect: Rect::new(0.0, 0.0, self.viewport_width, height),
+                margin: zero_edges(),
+                padding: zero_edges(),
+                border: zero_edges(),
+                children,
+                text: String::new(),
+                baseline,
+                clip: None,
+                flow_rect: Rect::new(0.0, 0.0, self.viewport_width, height),
+            },
+            content_width: self.viewport_width,
+            content_height: height,
+        }
+    }
 }
 
 /// 对样式化后的文档做布局，视口宽度为 `viewport_width`。
@@ -1195,32 +1294,9 @@ pub fn layout_viewport(dom: &Dom, styles: &StyleTree, viewport_width: f32, viewp
         viewport_width,
         viewport_height,
         positioned_boxes: RefCell::new(HashMap::new()),
+        reuse: HashMap::new(),
     };
-    // 文档根没有自身的样式：用初始值作为包含块
-    let root_style = Style { display: Display::Block, ..Style::INITIAL };
-    let document = dom.document();
-    let flow = layouter.children(Some(document), &root_style, viewport_width, 0.0, 0.0, ContainingBlock { width: viewport_width, height: Some(viewport_height) }, &[]);
-    let children = flow.fragments;
-    let height = flow.height;
-    let baseline = children.first().map_or(0.0, |c| c.baseline);
-    LayoutTree {
-        root: Fragment {
-            kind: FragmentKind::Block,
-            node: Some(document),
-            style: root_style,
-            rect: Rect::new(0.0, 0.0, viewport_width, height),
-            margin: zero_edges(),
-            padding: zero_edges(),
-            border: zero_edges(),
-            children,
-            text: String::new(),
-            baseline,
-            clip: None,
-            flow_rect: Rect::new(0.0, 0.0, viewport_width, height),
-        },
-        content_width: viewport_width,
-        content_height: height,
-    }
+    layouter.document()
 }
 
 #[cfg(test)]
