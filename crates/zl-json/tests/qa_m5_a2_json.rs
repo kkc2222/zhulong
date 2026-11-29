@@ -264,3 +264,67 @@ fn 对抗畸形输入循环不产生非法值() {
         assert!(value.is_err(), "畸形输入不得解析成功：{text:?}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// 6. Round 2 回归：QA 新造的 UTF-8 边界对抗向量（不与工程师 6 条复用）
+// ---------------------------------------------------------------------------
+
+#[test]
+fn round2_新造_utf8边界对抗向量一律报错且不panic() {
+    // 每条都是 QA 本轮新造；目标覆盖 \u 后跟 1/2/3/4 字节 UTF-8 字符、
+    // hex 位夹杂多字节、高位代理后跟多字节、\u 处提前结束、超长输入偏移。
+    let cases: Vec<(&str, String)> = vec![
+        ("Post1_后跟1字节ASCII", r#""\uA""#.to_string()),
+        ("Post2_后跟2字节é_落在hex第4位", r#""\u123é""#.to_string()),
+        ("Post3_后跟3字节你_落在hex第2位", r#""\u12你""#.to_string()),
+        ("Post4_后跟3字节你_落在hex第4位", r#""\u123你""#.to_string()),
+        ("Post5_后跟4字节emoji_落在hex第2位", r#""\u1😀""#.to_string()),
+        ("Post6_后跟4字节emoji_落在hex第3位", r#""\u12😀""#.to_string()),
+        ("Post7_后跟4字节emoji_落在hex第4位", r#""\u123😀""#.to_string()),
+        ("Mix1_hex中夹2字节é", r#""\u1é2f""#.to_string()),
+        ("Mix2_hex中夹3字节你", r#""\uD你3D""#.to_string()),
+        ("Mix3_hex中夹4字节emoji", r#""\uD8😀D""#.to_string()),
+        ("Surr1_高位代理后跟2字节é", r#""\uD83Dé""#.to_string()),
+        ("Surr2_高位代理后跟3字节你", r#""\uD83D你""#.to_string()),
+        ("Surr3_高位代理后跟4字节emoji", r#""\uD83D😀""#.to_string()),
+        ("End1_字符串在u处结束", r#""\u"#.to_string()),
+        ("End2_字符串在1位hex后结束", r#""\uA"#.to_string()),
+        ("End3_字符串在3位hex后结束", r#""\uD83"#.to_string()),
+        ("Offset1_超长前缀后跟畸形u", format!("\"{}\\u你\"", "a".repeat(100_000))),
+        ("Offset2_十万中文后跟畸形u", format!("\"{}\\u12😀\"", "中".repeat(100_000))),
+        ("Offset3_嵌套数组末位畸形u", format!(r#"[{},"\u你"]"#, "1,".repeat(1000))),
+    ];
+
+    for (name, text) in &cases {
+        let result = catch_unwind(|| parse(text));
+        assert!(result.is_ok(), "{name}：不得 panic（saturating_add + [u8]::get 应当挡住）");
+        let parsed = result.unwrap();
+        assert!(parsed.is_err(), "{name}：畸形转义必须返回 Err，实际解析成功");
+        assert!(
+            matches!(parsed, Err(ParseError::Syntax { .. })),
+            "{name}：应当返回 Syntax，实际：{parsed:?}"
+        );
+    }
+}
+
+#[test]
+fn round2_修复未削弱正常路径() {
+    // 合法 \uXXXX（含小写 hex、零值）与代理对仍通过。
+    assert_eq!(parse(r#""\u0041""#).unwrap(), Value::String("A".to_string()));
+    assert_eq!(parse(r#""\u00e9""#).unwrap(), Value::String("é".to_string()));
+    assert_eq!(parse(r#""\u0000""#).unwrap(), Value::String("\0".to_string()));
+    assert_eq!(parse(r#""\uD83D\uDE00""#).unwrap(), Value::String("😀".to_string()));
+    assert_eq!(parse(r#""\u4F60\u597D""#).unwrap(), Value::String("你好".to_string()));
+
+    // 边界深度 128 仍接受、129 仍拒绝。
+    let d128 = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+    assert!(parse(&d128).is_ok(), "深度 128 应当仍接受");
+    let d129 = format!("{}0{}", "[".repeat(129), "]".repeat(129));
+    assert!(matches!(parse(&d129), Err(ParseError::DepthExceeded { .. })), "深度 129 应当仍拒绝");
+
+    // 确定性写出未变。
+    let value = parse(r#"{"乙":[1,2.5,{"丙":"你好😀"}],"甲":null}"#).unwrap();
+    assert_eq!(to_string(&value), to_string(&value));
+    assert_eq!(to_string(&Value::Int(1)), "1");
+    assert_eq!(to_string(&Value::Float(1.0)), "1.0");
+}
