@@ -29,6 +29,10 @@ use std::sync::{Arc, Mutex};
 
 use zl_principal::{Principal, PrincipalId, PrincipalKind};
 
+// 裁定 C-03 / C-19：审批种类与任务策略下沉到主体层。
+// 这里只做再导出，`check_bind` / `decide_bind` 的签名与调用方路径均不变。
+pub use zl_principal::{ApprovalKind, ElevationPolicy, TaskPolicy};
+
 use crate::context::{ContextPolicy, NetworkContext, NetworkContextId};
 
 /// 注册表操作失败的原因。
@@ -53,22 +57,6 @@ impl std::fmt::Display for RegistryError {
 }
 
 impl std::error::Error for RegistryError {}
-
-/// 需要哪一类审批。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ApprovalKind {
-    /// 使用人的网络上下文。
-    UseHumanContext,
-}
-
-impl ApprovalKind {
-    /// 审批种类的中文说明。
-    pub fn label(self) -> &'static str {
-        match self {
-            ApprovalKind::UseHumanContext => "使用人的网络上下文",
-        }
-    }
-}
 
 /// 拒绝的理由。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,42 +120,6 @@ impl BindDecision {
     /// 是不是允许。
     pub fn is_allowed(&self) -> bool {
         matches!(self, BindDecision::Allow)
-    }
-}
-
-/// 任务策略。
-///
-/// M5 的 `zl-task` 落地前，这里先定义 [`check_bind`] 需要的最小子集；
-/// 字段与架构 §5.1 的 `TaskPolicy` 对齐，将来 `zl-task` 可以直接复用。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TaskPolicy {
-    /// 允许直接使用人的网络上下文（相当于用户已经批准过）。
-    pub allow_human_context: bool,
-    /// 允许查看页面内容。
-    pub allow_look: bool,
-    /// 允许调用模型。
-    pub allow_model: bool,
-    /// 提升权限策略。
-    pub elevation: ElevationPolicy,
-}
-
-/// 权限提升策略。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ElevationPolicy {
-    /// 自动判断。
-    Auto,
-    /// 一律拒绝。
-    Deny,
-}
-
-impl Default for TaskPolicy {
-    fn default() -> TaskPolicy {
-        TaskPolicy {
-            allow_human_context: false,
-            allow_look: false,
-            allow_model: false,
-            elevation: ElevationPolicy::Auto,
-        }
     }
 }
 

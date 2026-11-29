@@ -35,6 +35,10 @@ use zl_net::http::{HttpClient, NetError, Request, Response};
 use zl_net::url::Url;
 use zl_principal::PrincipalId;
 
+// 裁定 C-02：ID 的定义下沉到主体层；这里只做再导出，
+// `zl_netctx::NetworkContextId` 这条既有路径对调用方完全不变。
+pub use zl_principal::NetworkContextId;
+
 use crate::log::{NetEvent, NetEventLog};
 use crate::store::{CacheStore, CachedResponse, CookieStore, HstsStore};
 
@@ -43,12 +47,6 @@ pub const MAX_REDIRECTS: usize = 5;
 
 /// 缓存的默认总字节上限。
 pub const DEFAULT_CACHE_BYTES: usize = 8 * 1024 * 1024;
-
-/// 网络上下文的标识。
-///
-/// 由注册表单调分配；持久化文件头要记录它，重启后**不重用**。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NetworkContextId(pub u64);
 
 /// 分区策略。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

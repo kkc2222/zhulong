@@ -18,6 +18,21 @@
 //! `PrincipalId::HUMAN`（0 号）是「人」的固定 ID，而「人」是唯一的主体，
 //! 所以 [`PrincipalRegistry::register_human`] 重复调用时视为**更新名字**，
 //! 主体数量不变。
+//!
+//! # 模块分区（裁定 C-02 / C-03 / C-19）
+//!
+//! 除了主体身份，本 crate 还承纳三类「属于主体层」的类型：
+//! [`ids`] 放网络上下文与审批的 ID、[`policy`] 放任务策略、
+//! [`approval`] 放审批种类。它们原本住在 `zl-netctx`，下沉后
+//! `zl-netctx` 改为再导出，**对外路径完全不变**，且不会产生依赖环。
+
+pub mod approval;
+pub mod ids;
+pub mod policy;
+
+pub use approval::ApprovalKind;
+pub use ids::{ApprovalId, NetworkContextId};
+pub use policy::{ElevationPolicy, TaskPolicy};
 
 use std::collections::HashMap;
 use std::fmt;
