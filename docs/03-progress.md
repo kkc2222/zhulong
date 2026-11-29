@@ -5,17 +5,17 @@
 
 | 项 | 值 |
 | --- | --- |
-| 快照日期 | 2026-11-28 |
-| 当前 HEAD | `1cd01ae` |
-| 远程 | `origin/main` 已同步到 `1cd01ae` |
-| 全量测试基线 | **1071 通过 / 0 失败 / 3 忽略**（`cargo test --workspace --offline` 运行时实测，2026-11-28 复核一致） |
-| 里程碑 | **M0–M3 完成**；M4–M9 未开工 |
+| 快照日期 | 2026-11-29 |
+| 当前 HEAD | `c29ffaa`（M4 代码）；文档提交见 `git log -1` |
+| 远程 | `origin/main` 同步至 `1d8d54a`；M4 代码与文档**尚未推送** |
+| 全量测试基线 | **1102 通过 / 0 失败 / 3 忽略**（`cargo test --workspace --offline` 运行时实测，2026-11-29；M4 前基线 1071，净增 31） |
+| 里程碑 | **M0–M4 完成**；M5–M9 未开工 |
 | 依赖 | 15 个自有 crate，**零第三方依赖**（`Cargo.lock` 里 `source =` 0 行） |
-| `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（11 处）与 `zl-platform/src/schannel.rs`（12 处，每处带 `// SAFETY:`） |
+| `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（11 处）与 `zl-platform/src/schannel.rs`（12 处，每处带 `// SAFETY:`）；M4 未新增任何 unsafe |
 
 ## 一句话结论
 
-浏览器已经能在桌面上打开窗口，**明文 `http://` 与加密 `https://` 都实测可访问公网**；网络上下文（Cookie / 缓存 / HSTS / 重定向 / 主体隔离）、GB18030 中文解码、CFF 字体解析、无窗口 headless 降级都已落地。2026-11-28 补上了 TLS 生产接线（`NetworkContext::new()` 装 `zl_net::tls::provider()`，走系统信任链），并顺带修好了公网证书链跨 TCP 段时的握手残帧丢失问题。改动**已通过工程师自测 + QA 独立对抗验证，但尚未提交**。剩余最大缺口是代理未接与本地首页外链不可点。
+浏览器已经能在桌面上打开窗口，**明文 `http://` 与加密 `https://` 都实测可访问公网**；网络上下文（Cookie / 缓存 / HSTS / 重定向 / 主体隔离）、GB18030 中文解码、CFF 字体解析、无窗口 headless 降级均已落地。2026-11-28 补上了 TLS 生产接线（`NetworkContext::new()` 装 `zl_net::tls::provider()`，走系统信任链），并顺带修好了公网证书链跨 TCP 段时的握手残帧丢失问题。**2026-11-29 完成 M4 增量渲染**（DOM 脏集 → 增量样式 → 增量布局 → 增量绘制），增量结果经 QA 独立对抗验收与全量逐节点/逐字节/逐像素相等。剩余最大缺口是**代理未接**与**GUI 外壳尚未消费增量 API**。
 
 ## 断档期间发生了什么
 
@@ -28,7 +28,9 @@
 | 中途修正 | `2ab75b8` → `2879d6f` | 中文 URL 按 RFC 3986 规范化编码；`InvalidRequest` 错误三分类；基线数字口径写死为运行时实测 |
 | M3 批次 C | `ddb54ae` → `d27c7f5` | P02 字体发现跨平台、P03 CFF/CID-keyed、P05 GB18030/GBK、P06 SChannel TLS、P07 headless 降级、P08 六规则静态护栏；P08 三处漏报经 QA 对抗验证后修复 |
 | 收尾 | `4869349` / `1cd01ae` | 批次 C 对账、基线回写、P08 探针数字口径订正 |
-| 2026-11-28 | 工作区 | 重新构建 release（旧包是 M3 之前的）；桌面启动验证；公网 HTTP 实测；**HTTPS 生产接线 + 握手残帧修复**（3 个代码文件，未提交） |
+| 2026-11-28 | 工作区 | 重新构建 release（旧包是 M3 之前的）；桌面启动验证；公网 HTTP 实测；**HTTPS 生产接线 + 握手残帧修复** |
+| 2026-11-28 | 提交 | `0d1e20c`（HTTPS 代码）、`1d8d54a`（文档：新增本页、README 同步到 M3） |
+| 2026-11-29 | M4 | 架构设计 §7.11.1（架构师）；D01–D04 实现（工程师，`c29ffaa`）；QA 独立对抗验收 Round 1 抓出 3 个 P0 → 修复 → Round 2 全绿，`ROUTE: NoOne` |
 
 **断档教训（已写进架构文档 §7.10 批次纪律）**：
 - 基线只认 `cargo test --workspace` 的运行时 `passed`/`failed`/`ignored`，不用静态 `#[test]` 计数拼。
@@ -43,7 +45,7 @@
 | `target/release/zhulong open` | 窗口出现在桌面，标题「烛龙浏览器 — 烛龙浏览器首页」，能点本地链接、后退/前进/刷新 |
 | `open http://example.com --headless --out net-test.png` | **成功**，拿到真实页面并渲染成 PNG，输出见 `outputs/net-test.png` |
 | `open https://example.com --headless` | **成功**（2026-11-28 修复后）：产出 2304963 字节 PNG，目视确认真实 Example Domain 页面；QA 独立重复 8/8、主理人复跑 1/1 均成功 |
-| `cargo test --workspace --offline` | 1071 通过 / 0 失败 / 3 忽略（3 条 ignored：窗口上屏、平台 trait 占位、P06 SChannel 握手） |
+| `cargo test --workspace --offline` | 1102 通过 / 0 失败 / 3 忽略（3 条 ignored：窗口上屏、平台 trait 占位、P06 SChannel 握手）；M4 前基线 1071，净增 31 |
 
 ## 现在能 / 现在不能
 
@@ -54,27 +56,32 @@
 - 中文路径/查询的百分号规范化编码；GB18030/GBK 解码；gzip / DEFLATE / zlib 解压
 - 从本地文件启动的窗口：本地链接可以自由跳转
 - 无图形会话时自动降级为离屏渲染（退出码 0）
+- **增量渲染（内核 API）**：DOM 脏集 → 增量样式 → 增量布局 → 增量绘制；
+  `Page::relayout_dirty()` 返回需重绘的视口矩形，`Page::set_scroll()` 只重画露出区域；
+  增量结果与全量逐节点/逐字节/逐像素相等（QA 独立对抗验收，10 例全绿）
 
 **不能（明确边界，不是「不知道」）**
 - 代理：你给的 `http://127.0.0.1:7890` 只在 `ProxyConfig` 数据结构里，HTTP 客户端 v1 明确不支持代理；实测能通是当前环境直连可达
 - 从**本地首页**点 `http(s)` 外链：因为没有网络会话，只提示「暂不支持网络，无法打开」；只有用 URL 启动的窗口才能继续点外链
-- JS、表格布局、flex reverse / `align-self`、容器内滚动、增量布局、GPU 合成、字体回退链、GPOS 整形
+- **GUI 外壳尚未消费增量 API**：外壳仍走全量 `Page::paint`，界面上看不到增量带来的提速（M4 只交付了内核能力）
+- JS、表格布局、flex reverse / `align-self`、容器内滚动、GPU 合成、字体回退链、GPOS 整形
 - Linux 真机窗口（X11 后端 P11 未实现）；本机无真实 CFF 中文字体，Noto Sans CJK / 思源黑体需国产 OS 真机验证（R31 / N21）
-- M4 增量、M5 任务内核、M6 脚本、M7 语义、M8 扩展、M9 云端——全部未开工
+- M5 任务内核、M6 脚本、M7 语义、M8 扩展、M9 云端——全部未开工
 
 ## 已知缺口按优先级
 
 | 优先级 | 缺口 | 影响 | 建议 |
 | --- | --- | --- | --- |
-| ~~高~~ **已修复** | ~~HTTPS 后端未装配~~ | 已解决：接线点在 `NetworkContext::new()`（`crates/zl-netctx/src/context.rs:307`），不是 `DocumentLoader`；附带修复 `crates/zl-platform/src/schannel.rs` 的握手残帧丢失 | 改动未提交，见下方「HTTPS 修复明细」 |
+| ~~高~~ **已修复** | ~~HTTPS 后端未装配~~ | 已解决：接线点在 `NetworkContext::new()`（`crates/zl-netctx/src/context.rs:307`），不是 `DocumentLoader`；附带修复 `crates/zl-platform/src/schannel.rs` 的握手残帧丢失 | 已提交 `0d1e20c` |
 | 高 | 代理未接 | 需要代理的环境无法上网 | HTTP 客户端实现 `ProxyConfig`，至少支持 HTTP CONNECT 隧道 |
+| 中 | **GUI 外壳未消费增量 API** | M4 能力无法在界面上兑现，交互改动仍是全量重排 | 把外壳的「内容变化」路径切到 `relayout_dirty` + `set_scroll`；快照基线需同步评审 |
 | 中 | 本地首页外链不可点 | 演示体验割裂 | 本地启动时也建一个 `Session`，或点外链时按需建会话 |
 | 中 | R31 真机验证缺口 | P03 只证明自造 CFF 字节可解析 | 需要 ≥1 台国产 OS 桌面机 + ≥1 台服务器/容器环境（N21） |
 | 中 | X11 后端未做 | Linux 桌面版无法开窗（headless 可用） | P11 独立立项，约 800–1200 行手写 FFI |
 | 低 | README 与架构文档口径滞后 | 误导后来者 | 本页 + README 已按本次整理更新；架构文档的裁定原文保留，不重写历史 |
 | 低 | QA 观察到的握手边界理论风险 | 未触发，无失败证据 | `SEC_E_INCOMPLETE_MESSAGE` 分支先 drain 完整记录再 continue；若握手消息跨多条 TLS 记录且 SSPI 要求重发先前字节，理论上有风险。遇到分片握手站点失败时优先排查此处 |
 
-## HTTPS 修复明细（2026-11-28，未提交）
+## HTTPS 修复明细（2026-11-28，已提交 `0d1e20c`）
 
 | 文件 | 改动 |
 | --- | --- |
@@ -85,6 +92,36 @@
 **为什么需要第二处修复**：接线后公网 https 仍稳定失败 `0x80090308`。诊断发现一次 TCP 读只拿到 ServerHello + 半条 Certificate 记录，旧循环 `pending.clear()` 丢掉残帧，下一轮 SSPI 收到证书中间字节而非 TLS 记录头。修复前 10 次仅 3 次成功，修复后工程师 12/12、QA 8/8、主理人 1/1 成功。
 
 **验收**：全量测试 1071 / 0 / 3 不回退；零第三方依赖（15 包、`source =` 0 行）；unsafe 仍在白名单内；公开 API 零改动；QA 对 TLS 记录边界做了 14 项断言（含畸形长度、残帧跨读、2000 条零长记录不死循环），`ROUTE: NoOne`。**非 Windows 未实机验证**——本机只装了 `x86_64-pc-windows-gnu` target，该项依据是静态源码检查 + 未改动的桩代码 + 原有测试全绿。
+
+## M4 增量渲染明细（2026-11-29，代码已提交 `c29ffaa`）
+
+| 文件 | 改动 |
+| --- | --- |
+| `crates/zl-dom/src/dirty.rs`（新增） | `DomEdit` / `DirtySet` / `Dom::diff` / `DirtySet::from_edit` / `covers` / `full`；`lineage` 世系号（同世系下标即身份，跨世系整树降级）；`parent_checked` 统一收口父指针边界 |
+| `crates/zl-dom/src/lib.rs` | `Node` 加 `PartialEq`；`Dom` 手写 `Default` 注入 `lineage`；新增 `revision()` / `lineage()` / `set_text` / `set_attr` / `remove_attr`；`alloc`/`detach`/`append`/`insert_before` 成功变更后递增 revision |
+| `crates/zl-css/src/style.rs` | 抽出私有 `compute_one`（全量与增量共用同一套三遍层叠，杜绝两套算法漂移）；新增 `compute_styles_dirty` |
+| `crates/zl-layout/src/incremental.rs`（新增） | `layout_incremental` + `ReuseEntry`；安全门内复用干净子树并平移；文档级发现非零 margin/float/flex/定位/裁剪等即整树全量 |
+| `crates/zl-paint/src/region.rs`（新增） | `paint_tree_region` 只重绘脏区；私有 `ClippedSink` 按脏区裁剪文本写入（未改 `TextEngine` 公开 trait） |
+| `crates/zl-paint/src/lib.rs` | 文本分支按 region 裁剪（此前只做相交判定，跨边界文本会被二次合成变暗）；`Canvas::scroll_by` |
+| `crates/zl-engine/src/lib.rs` | `Page::relayout_dirty()` / `Page::set_scroll()`；私有 `last_dom` / `last_revision` / `styles_dirty` 字段；18 个旧公开方法零改动 |
+| `crates/zl-engine/tests/m4_incremental.rs`（新增） | 工程师侧对照测试（B10 十页 × 四类扰动） |
+| `crates/zhulong/tests/qa_m4_incremental.rs`（新增） | **QA 独立验收套件**，10 例，裁判为全新 `Page::load` 的全量路径 |
+
+**核心难题的解法**：`Dom` 是 arena（`Vec<Node>` + `NodeId` 下标），节点增删会让旧 `NodeId` 失效，脏集无从对齐。解法是 `lineage` 世系号——同世系内槽位永不回收/重排（源码已满足的不变量），故下标即身份、可做细粒度脏集；跨世系（两次独立解析）直接 `full_rebuild=true` 全量重算，不猜跨 arena 的等价关系。
+
+**设计落地的一处必要偏差**：§7.11.1 假设可「克隆 prev_dom」，但 `Page` 原本没有旧 DOM 快照可取，不带快照时 `diff` 变成「改后的 DOM 与改后的自己比」，实测漏掉全部样式变更。工程师加了私有 `last_dom` 字段补上，公开 API 零改动。
+
+**QA Round 1 抓出并已修复的 3 个 P0**（重复 4 次失败集合稳定，非测试问题）：
+
+1. **孤儿节点 diff 越界 panic**——`alloc` 未 `append` 的孤儿 id == `prev.len()`，`Dom::parent` 裸下标越界。修复：统一走 `parent_checked`，越界按 H 节置 `all=true` 保守降级。
+2. **`set_scroll` 残留 fixed 元素鬼影**——`scroll_by` 把 fixed 像素一起搬走，但待重绘区只并入新位置，旧位置没清没补。修复：待重绘区并入「露出边条 ∪ fixed 新位置 ∪ 被搬走的旧落点」，先一次性清底色再只调一次 `paint_tree_region`。
+3. **区域外二次绘制文本致像素变暗**——文本分支漏按 region 裁剪，抗锯齿像素被画两遍。修复：私有 `ClippedSink` 按脏区裁剪写入；`paint_tree_region` 去掉「region 外扩 1px」，写入严格限制在调用方传入的 region 内。
+
+**一次夹具纪律的正面案例**：Round 2 中 QA 自己的夹具暴露不等价构造（oracle 侧只改 `<style>` 文本，mutate 侧却新增行内 `style`）。工程师**拒绝**用「实现偷偷忽略 style 属性」凑绿，按纪律报回 QA，由 QA 修正后复验——**宁可暴露问题也不让实现迁就测试**。
+
+**验收**：全量测试 1102 / 0 / 3（M4 前 1071，净增 31）；QA 独立套件 10 例，连续 4 次 10/10；B10 `render_regression` 未设 `UPDATE_SNAPSHOTS` 1/1 通过；零第三方依赖（15 包、`source =` 0 行）；零新增 unsafe；公开 API 零改动；QA `ROUTE: NoOne`。
+
+**已知边界（非缺陷）**：① `Page` 层「跨世系 `relayout_dirty`」不可达——公开 API 没有替换整棵 `Dom` 的入口，只在 D01 层验证；② 容器内滚动是既有不支持项；③ **外壳未接增量 API**（架构裁定 Q2），M4 能力目前只作为内核 API 存在。
 
 ## 文档地图
 

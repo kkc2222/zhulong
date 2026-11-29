@@ -2375,6 +2375,421 @@ flowchart LR
 >
 > **P 段（跨平台）**：P01 是所有 P 任务的根（平台层 trait 抽象）。P06 依赖 C10（`NetworkContext` 需要能装 TLS provider），P04 依赖 C02（URL 解析提供 `file://` 的解析基础），P05 挂在 C03（字符集）旁但实际由 P01 起步——P05 与 C03 是**同一条线上的两半**（C03 做 ASCII 系字符集，P05 做 GB 系）。P08 是护栏，依赖 **P01 + P02 + P06**（规则 ①⑤ 要等 P01 的新模块存在、规则 ②④ 要等 P02 把字体目录迁出 `zhulong`、豁免名单要等 P06 的 `schannel.rs` 落地）——**v1.3 追记 B：P08 从「M3 收尾」提前到批次 C**，与 P02/P03/P05/P06/P07 同批；P09（构建目标）依赖 P08（CI 里要跑护栏）；P10（基线复核）依赖 P09（要在 Linux CI 上跑）。P11 只依赖 P01，是**独立立项**的实现型里程碑。
 
+### 7.11.1 M4 增量渲染：现状核对、设计修订与任务分解（增量补写）
+
+> **编号说明**：派单要求写入「新增小节 §7.11」，但 v1.3 已把 §7.11 用作「任务依赖图」，其中的 M4 子图与 P 段图注均为历史裁定原文，不得覆盖。因此本次以 **§7.11.1**（§7.11 的子节）追加，位置就在依赖图图注之后、§8 之前；§7.4 的原任务表一行不改。
+>
+> **依据**：§7.4 M4 增量（D01–D04）、§7.5 的 E05 边界、§9.9 测试约定、§9.10 布局几何与绘制层级约定、§9.6 依赖与 `unsafe` 边界。本次**不改 PRD、不改任何 `.rs`、不改任何 `Cargo.toml`、不提交**。
+
+#### A. 现状核对（逐文件读过当前 HEAD `1d8d54a` 的源码）
+
+| 文件 | 当前真实接口 / 结构 | 与 §7.4 原签名的差异与裁定 |
+| --- | --- | --- |
+| `crates/zl-dom/src/lib.rs` | `NodeId(pub u32)` 就是 arena 下标；`Dom { nodes: Vec<Node> }` 私有；`alloc` **只追加**、从不回收槽位；`detach` 只摘链、槽位保留；`Node { parent, children, kind }` 只有 `Debug, Clone`，**没有 `PartialEq`**；没有 `revision()`；`set_text` / `set_attr` / `remove_attr` **均不存在**（`dom_mut()` 只能改结构，不能改内容） | 必须**修订**：①给 `Node` 加 `PartialEq`；②新增 `revision` 与三个内容变更方法（否则 D01 的「改文本/改属性」无法被触发、更无法被 diff 观察）；③新增 **arena 世系号 `lineage`**，用于判定两个 `Dom` 是否共享同一套下标语义（见 B）。原 `Dom::diff(&Dom)` 的调用方向明确为 `新.diff(&旧)` |
+| `crates/zl-css/src/style.rs` | `compute_styles(dom, author: &[Stylesheet], viewport_w, viewport_h) -> StyleTree`；`StyleTree { styles: Vec<Option<Style>> }` 私有、按下标索引；`Ctx` 含 `viewport_w/h`、`rem` 根字号、`currentcolor`；层叠分三遍（font-size → color → 其余） | 必须**修订**：§7.4 的 `compute_styles_dirty(dom, prev, dirty)` 少了 `author` 与视口两个必需输入，原样无法落地。定稿为 6 参（见 C）。同时把单节点计算抽成 `compute_one`，全量与增量共用，**杜绝两套算法漂移** |
+| `crates/zl-layout/src/lib.rs` | `layout(dom, styles, w, text)` 固定高 600；`layout_viewport(dom, styles, w, h, text)`；`Layouter` 持有 `RefCell<HashMap<NodeId, Rect>> positioned_boxes`；`Fragment` 有 `rect` 与 `flow_rect` 双几何、`clip` 文档坐标、`margin` **被外边距合并原地改写**（`margin.top = used_top`）；子元素有块 / 行内 / 浮动 / 脱流 / flex 五条路径 | 必须**修订**：§7.4 的 `layout_incremental(prev, dom, styles, dirty, width, text)` 少了 `viewport_height`（`vh` 与 `fixed` 需要）。定稿为 7 参（见 C）。复用必须 deflate 到「流原点纯平移 + 未参与外边距合并 + 静态定位 + 无浮动 + 无裁剪」的子树，理由见 E |
+| `crates/zl-paint/src/lib.rs` | `paint_tree(tree, text, canvas, scroll)`；内部 `paint_fragment` / `paint_children` 私有，按 `paint_z` 升序、同层树序；1 像素盒式抗锯齿；`Canvas` 的 `pixels` 私有但对子模块可见 | 可落地，但需**内部重构**：给 `paint_fragment`/`paint_children` 加一个 `region: Option<Rect>` 过滤参数（`paint_tree` 传 `None`，行为逐字节不变）；新增 `region.rs` 与 `Canvas::scroll_by`。`paint_tree_region` **不负责清底色**，清区由 `Page` 做，职责更干净 |
+| `crates/zl-engine/src/lib.rs` | `Page { dom, stylesheets, viewport, styles, layout }`；实际公开方法是 **18 个**（`load` / `from_dom` / `relayout` / `set_viewport` / `dom` / `dom_mut` / `reload_stylesheets` / `styles` / `layout` / `viewport` / `title` / `content_size` / `clamp_scroll` / `paint` / `canvas_background` / `snapshot` / `hit_test` / `link_at`），派单列的 8 个是核心子集；**没有 `set_scroll`** | 全部 18 个签名与行为保留；只**加法式**新增 `relayout_dirty`、`set_scroll` 与私有字段 `last_revision`。不引入画布/滚动字段（那是 E05 之后的边界） |
+| `Cargo.toml`（根与各 crate） | 15 个自有 crate、零第三方依赖；五个业务 crate 均 `#![forbid(unsafe_code)]` | 本设计**一个 `Cargo.toml` 都不改**：`DirtySet` 放 `zl-dom`（`zl-css` / `zl-layout` 已依赖它），`paint_tree_region` 只收 `Rect` 不收脏集（`zl-paint` 不必新增 `zl-dom` 依赖） |
+
+**其他核对到的既有事实**：`zl-html::parse` 为每次解析新建 `Dom`，按文档顺序 `alloc`；UA 样式表由 `crate::ua::ua_stylesheet()` 提供；`Selector` 的后代 / 子代组合器会沿 `dom.parent()` 回溯（祖先选择器确实影响后代匹配）；`Canvas::fill_rect` 的覆盖区间是 `floor(start)..ceil(end)`，脏区必须外扩 1 像素；`Page::paint` 用 `canvas.fill(背景)` 先铺底，`shell_canvas` 与 CLI 仍走原 `paint`，M4 不强制它们改用新 API。
+
+#### B. NodeId 稳定性：本次的核心难题与最终方案
+
+**问题**：`NodeId` 是 arena 下标，不是稳定标识。`Page::dom_mut()` 允许调用方原地 `alloc/insert_before/detach`；而内核若重新 `parse(html)`，得到的是**另一套 arena**——两套 `Dom` 里 `NodeId(7)` 可能指向完全不同的节点。若把「下标相同」当成「同一节点」直接复用样式与布局，就会把旧几何贴到新节点上，这是 M4 最容易出错的地方。
+
+**最终方案（三层，不引入 per-node stable id、不引入 generation 数组）**：
+
+1. **世系令牌 `lineage: u64`**：`Dom` 新增私有 `lineage`，`Dom::new()` 与 `Dom::default()` 从 crate 内的 `static AtomicU64`（仅用 `std::sync::atomic`，零依赖、零 `unsafe`）取一个**全新且单调递增**的值；`#[derive(Clone)]` 原样复制。`Page::relayout_dirty` 的旧快照来自 `self.dom.clone()`，因此世系必然相同；两次独立 `parse` 的世系必然不同。
+2. **同世系内「下标即身份」**：`Dom::alloc` 只追加、`detach` 只摘链，槽位**永不回收、永不重排**（现有代码已满足此不变量）。因此同一 `lineage` 内，`NodeId(k)` 在任何时刻都指向同一个节点对象；中途 `insert_before` 改变的是 `children` 向量，不是槽位下标。
+3. **不同世系 → 整树降级**：`new.diff(&prev)` 若发现 `self.lineage != prev.lineage`，直接返回 `DomEdit { full_rebuild: true, .. }`，D02 走 `compute_styles` 全量、D03 走 `layout_viewport` 全量、D04 返回整个视口脏矩形。**不试图猜测跨 arena 的等价关系。**
+
+补充护栏：`diff` 在同世系内仍逐槽位比较 `Node` 的完整内容（`parent` / `children` / `kind`），内容不一致即标脏；`revision: u64` 每次变更方法调用递增，只作为「这轮有没有动过」的快速判据（`Page` 用它把空转的 `relayout_dirty` 降为 `Rect::ZERO`），**不参与身份判定**——因为 `Clone` 会复制 `revision`，两次独立解析也可能有相同计数。
+
+**必须写进代码的语义表**（下游全靠它）：
+
+| 字段 | `NodeId` 的有效域 | 含义 |
+| --- | --- | --- |
+| `DomEdit.added` | **新** `Dom` | 新增槽位（含尚未挂树的孤儿）；下游须在新树里查 |
+| `DomEdit.text_changed` / `attr_changed` / `structure_changed` | **新** `Dom` | 内容 / 属性 / 链接关系发生变化的节点 |
+| `DomEdit.removed` | **旧** `Dom` | 被摘链的节点；新树里该槽位可能仍然存在但已是孤儿，**不得**按新树解释 |
+| `DirtySet.roots` | **新** `Dom` | 由上面四类映射而来；`removed` 会沿旧树向上找到「仍在新树中且已挂接」的祖先，找不到则 `all = true` |
+
+**不变量与未来防御**：任何日后新增的 `Dom` 操作若会删除槽位、复用槽位或整体重排，必须同时更换 `lineage`（或引入 per-node generation），否则本方案失效——这条写进 `zl-dom/src/dirty.rs` 的模块文档。
+
+#### C. 数据结构与精确接口（英文类型名、中文注释）
+
+```rust
+// ===== zl-dom/src/lib.rs（修改）=====
+#[derive(Clone)]                       // 原为 #[derive(Clone, Default)]，改为手写 Default 以注入 lineage
+pub struct Dom {
+    nodes: Vec<Node>,
+    lineage: u64,   // 世系号：Clone 复制，Dom::new/default 新分配
+    revision: u64,  // 变更计数：只做「是否动过」的快速判据
+}
+#[derive(Debug, Clone, PartialEq)]     // 新增 PartialEq，diff 逐槽位比较用
+pub struct Node { /* 字段不变 */ }
+
+impl Dom {
+    /// 世系号：两次独立解析必然不同；Clone 保持不变。
+    pub fn lineage(&self) -> u64;
+    /// 变更计数：每次 alloc/detach/append/insert_before/set_text/set_attr/remove_attr 递增。
+    pub fn revision(&self) -> u64;
+    /// 改文本；非文本节点返回 false；成功时 revision++。
+    pub fn set_text(&mut self, id: NodeId, text: String) -> bool;
+    /// 改/增属性；非元素返回 false；成功时 revision++。
+    pub fn set_attr(&mut self, id: NodeId, name: &str, value: String) -> bool;
+    /// 删属性；不存在返回 false；成功时 revision++。
+    pub fn remove_attr(&mut self, id: NodeId, name: &str) -> bool;
+    // diff 定义在 dirty.rs（同 crate 的 inherent impl），此处经 pub use 暴露
+}
+```
+
+```rust
+// ===== zl-dom/src/dirty.rs（新增，pub mod dirty + pub use）=====
+/// 一次 DOM 变更的保守描述；Vec 容纳同一节点的多重身份（如既改属性又改父指针）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DomEdit {
+    /// 新槽位（新 Dom 有效）。
+    pub added: Vec<NodeId>,
+    /// 被摘链的节点（旧 Dom 有效）。
+    pub removed: Vec<NodeId>,
+    /// 文本内容变化（新 Dom 有效）。
+    pub text_changed: Vec<NodeId>,
+    /// 属性变化（新 Dom 有效）。
+    pub attr_changed: Vec<NodeId>,
+    /// parent 或 children 变化（新 Dom 有效）；插入/删除的父节点也进这里。
+    pub structure_changed: Vec<NodeId>,
+    /// 跨世系或无法对齐：整树重算。
+    pub full_rebuild: bool,
+}
+
+/// 下游（样式/布局/绘制）共用的归一化脏集：以「子树根」为粒度。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DirtySet {
+    /// 需要连同全部后代一起重算的节点（新 Dom 有效）。
+    pub roots: Vec<NodeId>,
+    /// 整树脏。
+    pub all: bool,
+}
+
+impl Dom {
+    /// 当前树相对 prev 的差异；调用方向固定为「新.diff(&旧)」。
+    pub fn diff(&self, prev: &Dom) -> DomEdit;
+}
+impl DirtySet {
+    /// 把 DomEdit 归一化：每个脏节点（含 removed 的旧父）都成为子树根。
+    pub fn from_edit(prev: &Dom, next: &Dom, edit: &DomEdit) -> Self;
+    /// 自身或任一祖先是否为子树根。
+    pub fn covers(&self, dom: &Dom, node: NodeId) -> bool;
+    /// 整树脏。
+    pub fn full() -> Self;
+}
+```
+
+```rust
+// ===== zl-css/src/style.rs（修改，zl-css/src/lib.rs 增加 pub use）=====
+/// 增量样式：只重算 dirty.roots 的子树，其余槽位从 prev 原样复制。
+/// author 与视口是层叠的必要输入，不能省略。
+pub fn compute_styles_dirty(
+    dom: &Dom,
+    prev: &StyleTree,
+    dirty: &DirtySet,
+    author: &[Stylesheet],
+    viewport_w: f32,
+    viewport_h: f32,
+) -> StyleTree;
+
+// 模块私有：全量与增量共用的单节点计算，保持三遍顺序（font-size → color → 其余）与边框归零
+fn compute_one(
+    dom: &Dom, node: NodeId, parent: Option<&Style>,
+    rules: &[&Rule], root_font_size: f32,
+    viewport_w: f32, viewport_h: f32,
+) -> Style;
+```
+
+```rust
+// ===== zl-layout/src/incremental.rs（新增，zl-layout/src/lib.rs 增加 pub mod）=====
+/// 增量布局：结果与 layout_viewport 完全一致；只在安全门通过时复用干净子树。
+pub fn layout_incremental(
+    prev: &LayoutTree,
+    dom: &Dom,
+    styles: &StyleTree,
+    dirty: &DirtySet,
+    viewport_width: f32,
+    viewport_height: f32,
+    text: &dyn TextEngine,
+) -> LayoutTree;
+
+// pub(crate)：旧布局里可复用的子树片段与其原始流原点
+pub(crate) struct ReuseEntry {
+    pub fragment: Fragment,
+    pub flow_origin: (f32, f32),
+}
+```
+
+```rust
+// ===== zl-paint/src/region.rs（新增，zl-paint/src/lib.rs 增加 pub mod）=====
+/// 只重绘 region 与绘制结果相交的片段；region 是文档坐标，返回实际重绘的视口矩形。
+/// 不清底色：调用方先用背景色填同一矩形，随后本函数按 paint_z 顺序重绘。
+pub fn paint_tree_region(
+    tree: &LayoutTree,
+    text: &dyn TextEngine,
+    canvas: &mut Canvas,
+    scroll: (f32, f32),
+    region: Rect,
+) -> Rect;
+
+// ===== zl-paint/src/lib.rs（修改，Canvas 的加法式公开方法）=====
+impl Canvas {
+    /// 整幅画布按整数像素平移；空出的边条由调用方填底色。
+    pub fn scroll_by(&mut self, dx: i32, dy: i32);
+}
+```
+
+```rust
+// ===== zl-engine/src/lib.rs（修改，旧方法一个不动）=====
+pub struct Page {
+    dom: Dom,
+    stylesheets: Vec<Stylesheet>,
+    viewport: Viewport,
+    styles: StyleTree,
+    layout: LayoutTree,
+    last_revision: u64, // 新增私有字段；relayout 与 relayout_dirty 末尾都写回
+}
+
+impl Page {
+    /// 脏增量重排，返回需要重绘的**视口坐标**矩形；无变化时返回 Rect::ZERO。
+    pub fn relayout_dirty(&mut self, text: &dyn TextEngine) -> Rect;
+
+    /// 滚动到新位置：整数像素平移旧画布，只重绘露出的边条与 fixed 子树区域。
+    /// prev_scroll 必须是上一次 paint 所用的同一值；返回实际重绘的视口矩形。
+    pub fn set_scroll(
+        &self,
+        canvas: &mut Canvas,
+        scroll: (f32, f32),
+        prev_scroll: (f32, f32),
+        text: &dyn TextEngine,
+        background: Color,
+    ) -> Rect;
+}
+```
+
+**`Page` 字段/方法的兼容口径**：`last_revision` 是私有加法字段；18 个旧公开方法签名与行为**全部不变**；`relayout()` 继续做全量并在末尾写 `last_revision`，因此现有调用方（含 `zhulong` 的四条命令、B10/B12 快照）零改动；`set_scroll` **不要求**外壳立刻接入，M4 只提供 API 与测试（外壳改用它是独立后续项，避免动 B12 基线）。
+
+#### D. 脏集传播流程
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as 调用方
+    participant P as zl_engine::Page
+    participant D as zl_dom (Dom/DirtySet)
+    participant S as zl_css
+    participant L as zl_layout
+    participant R as zl_paint::region
+    participant CA as Canvas
+
+    C->>P: dom_mut() 改 DOM（alloc/append/detach/set_text/set_attr）
+    C->>P: relayout_dirty(text)
+    P->>P: 克隆 prev_dom；借用 prev_styles/prev_layout；读 last_revision
+    alt revision 未变且视口未变
+        P-->>C: Rect::ZERO（完全跳过）
+    else 有变更
+        P->>D: self.dom.diff(&prev_dom)
+        alt lineage 不同 / 无法对齐
+            D-->>P: DomEdit{full_rebuild=true}
+        else 同世系
+            D-->>P: DomEdit{added, removed, text_changed, attr_changed, structure_changed}
+        end
+        P->>D: DirtySet::from_edit(prev, new, edit)
+        D-->>P: DirtySet{roots, all}
+        P->>S: compute_styles_dirty(dom, prev_styles, dirty, stylesheets, w, h)
+        alt all / 根元素脏 / 视口或样式表变化
+            S->>S: 全量 compute_styles（降级）
+        else 局部
+            S->>S: 先序遍历，仅 roots 子树调用 compute_one；removed 槽位置 None
+        end
+        S-->>P: StyleTree'
+        P->>L: layout_incremental(prev_layout, dom, styles', dirty, w, h, text)
+        alt 视口变化 / 脱流 / 浮动 / 合并外边距 / flex / 裁剪 / 根或样式表变化
+            L->>L: 全量 layout_viewport，不复用（降级）
+        else 安全门通过
+            L->>L: 整链重排 + 干净子树按 flow_origin 差值 translate + shift_flow
+        end
+        L-->>P: LayoutTree'
+        P->>P: 对比前后片段几何取脏区（文档坐标）→ 减 scroll → clamp 到视口
+        P-->>C: Rect（视口坐标）
+        C->>CA: 用背景色填该矩形
+        C->>R: paint_tree_region(tree', text, canvas, scroll, 文档脏区)
+        R->>CA: 按 paint_z 升序、同层树序，只画相交片段（脏区外扩 1px）
+        CA-->>C: 脏区像素 == 全量重绘
+    end
+    C->>P: set_scroll(canvas, new_scroll, prev_scroll, text, bg)
+    P->>CA: 非整数偏移/半透明底色 → 全量 paint；否则 scroll_by + 补画露出边条与 fixed 区
+    CA-->>C: 返回实际重绘的视口矩形
+```
+
+```mermaid
+flowchart TD
+    A["调用方改 DOM"] --> B{"lineage 相同?"}
+    B -- 否 --> F["整树降级：全量样式 + 全量布局 + 整屏重绘"]
+    B -- 是 --> C{"脏节点子树根是否落在根元素 / 样式表 / 视口变化上?"}
+    C -- 是 --> F
+    C -- 否 --> D["样式重算：仅 roots 子树调用 compute_one"]
+    D --> E{"布局复用门：子树干净 + style 全等 + 静态流 + 无 float/clear/clip + 原位边距 + 内容宽不变 + 视口不变?"}
+    E -- 否 --> G["该子树不复用：正常重排"]
+    E -- 是 --> H["clone 旧片段，按 flow_origin 差值 translate + shift_flow"]
+    G --> I["合并前后片段几何差 → 文档脏区"]
+    H --> I
+    I --> J{"滚动偏移是否整数像素 且 底色不透明?"}
+    J -- 否 --> K["set_scroll 全量 paint"]
+    J -- 是 --> L["画布平移 + 只画露出区与 fixed 区"]
+```
+
+#### E. 保守策略与正确性优先（「宁可多算，不可算错」）
+
+| 触发条件 | 放弃的复用 | 降级动作 | 为什么必须这样 |
+| --- | --- | --- | --- |
+| `lineage` 不同 | 全部 | 全量样式 + 全量布局 | 跨 arena 的下标不具身份语义 |
+| 视口宽/高变化 | 样式局部、布局复用 | `compute_styles` + `layout_viewport` 全量 | `vw/vh`、`fixed`、百分比、断行全部依赖视口 |
+| 样式表集合变化（`reload_stylesheets`）、根元素（`html`）变脏 | 样式局部 | 全量样式 + 全量布局 | `rem` 依赖根字号；层叠顺序依赖完整规则集 |
+| 祖先选择器相关的属性变化（`id`/`class`/`tag`/任意属性） | 兄弟与祖先的样式 | 把该节点作为**子树根**重算全部后代 | `Selector::match_rest` 沿祖先链回溯，后代匹配结果可能整体改变 |
+| 任一可继承属性变化（color/font-size/font-weight/line-height/text-align/white-space/visibility） | 后代样式 | 子树根重算 | `Style::inherited` 把父值注入后代；`em/rem/currentcolor` 链式依赖 |
+| 节点新增/删除/重排 | 父子树之外的复用 | 父节点成为子树根；无法映射到新树则 `all=true` | `parent/children` 变了，`first_top/last_bottom`、兄弟合并的起点都变了 |
+| 脱流（`absolute`/`fixed`）、`float`/`clear`、`overflow` 裁剪、`z-index` 变化 | 该片段及其跨子树影响 | 相关子树不复用；必要时整链重排 | `positioned_boxes` 按祖先查、浮动跨兄弟传递、`clip` 是文档坐标交集、绘制/命中共用 `paint_z`（§9.10） |
+| 外边距合并参与节点 | 该子树 | 不复用 | `Fragment.margin` 被合并**原地改写**成 `used_top/used_bottom`；把它塞进新一轮合并会二次合并 |
+| flex 容器 / flex item | 该子树 | 不复用 | `flex_axis` 可能取容器自身高度；grow/shrink 跨兄弟耦合 |
+| 复用子树的 `style` 与新 `styles.get(node)` 不等 | 该子树 | 不复用 | 继承来的颜色/字号变化会污染旧片段的绘制与子文本度量 |
+| 复用子树内容宽变化 | 该子树 | 不复用 | 断行、百分比、固有宽都随内容宽改变，纯平移不成立 |
+| 根背景变化 / 底色 alpha < 1 / 滚动非整数像素 | 画布平移 | `Page::paint` 全量重画 | 半透明合成与亚像素平移无法用整像素搬运复现 |
+| 脏区无法有界（前后片段无法按 `(node, kind, text)` 对齐） | 局部重绘 | 返回整个视口脏矩形 | 覆盖优先于性能 |
+
+**为什么在这些约束下「增量 == 全量」**：
+
+1. **脏集是超集**：`diff` 比较的是 `Node` 的完整 `PartialEq`，任一字段不同即进脏表；再把这些节点连同其旧父映射成子树根。因此真实变化集合 ⊆ 重算集合，不存在「漏算」。
+2. **样式只有一套算法**：全量与增量都调用同一个 `compute_one`，三遍顺序、`Ctx` 组装、边框归零完全相同；先序遍历保证父样式先就绪；未被标脏的祖先其自身输入（自身属性、自身祖先、规则集、视口）均未变，沿用旧值安全；子树根的全部后代都重算，祖先选择器与继承的影响被覆盖。
+3. **布局只复用「等价 + 纯平移」片段**：复用条件逐条排除了几何耦合（脱流、浮动、合并、flex、裁剪、宽度变化、样式变化）；复用片段是旧片段的 `clone` 加同一个 `(dx, dy)`，`rect`、`flow_rect`、`baseline`、`clip`、子树一起平移（§9.10 第 1、3 条），因此 `dump()` 中每个坐标与全量一致。不满足条件的走原 `Layouter` 路径，那本来就是全量算法。
+4. **绘制是同一遍历的窗口过滤**：`paint_tree_region` 用与 `paint_children` 完全相同的 `(paint_z, 树序)` 排序，只是把不相交片段跳过；脏区在文档坐标外扩 1 像素覆盖盒式抗锯齿；先按底色清空再按序重绘，等价于全量绘制在该窗口内的结果；窗口外像素未被写入，因此整幅画布 == 全量重绘。
+
+#### F. 文件清单（精确相对路径）
+
+| 路径 | 状态 | 职责 |
+| --- | --- | --- |
+| `crates/zl-dom/src/lib.rs` | 修改 | `Node: PartialEq`；`Dom` 手写 `Default` + `lineage`/`revision`；三个内容变更方法；`pub mod dirty` + `pub use` |
+| `crates/zl-dom/src/dirty.rs` | **新增** | `DomEdit`、`DirtySet`、`Dom::diff`、`DirtySet::from_edit/covers/full`；模块文档写明 arena 不变量 |
+| `crates/zl-css/src/style.rs` | 修改 | 抽出私有 `compute_one`；`compute_styles` 改为调用它；新增 `compute_styles_dirty` |
+| `crates/zl-css/src/lib.rs` | 修改 | `pub use style::compute_styles_dirty` |
+| `crates/zl-layout/src/lib.rs` | 修改 | `pub mod incremental`；`Layouter` 增加 `pub(crate) reuse` 字段；在子片段分派点查复用表；`compute_styles`/`layout_viewport` 对外行为不变 |
+| `crates/zl-layout/src/incremental.rs` | **新增** | `layout_incremental`、安全门、`ReuseEntry` 表构建与平移复用 |
+| `crates/zl-paint/src/lib.rs` | 修改 | `pub mod region`；`paint_fragment/paint_children` 加内部 `region` 参数；`Canvas::scroll_by` |
+| `crates/zl-paint/src/region.rs` | **新增** | `paint_tree_region`、脏区相交判定、fixed 子树区域计算 |
+| `crates/zl-engine/src/lib.rs` | 修改 | `Page::relayout_dirty` / `set_scroll`、`last_revision`、脏矩形合并；18 个旧方法零改动 |
+| `crates/zl-dom/tests/qa_m4_diff.rs`（工程师单测可放 `dirty.rs` 的 `#[cfg(test)]`） | **新增** | D01 四类变更的脏集断言、跨世系降级断言 |
+| `crates/zhulong/tests/qa_m4_incremental.rs` | **新增（QA 侧）** | 独立验收，见 I；工程师不得用本文件自证 |
+
+**不改**：根 `Cargo.toml` 与各 crate `Cargo.toml`（无新依赖）、`docs/02-architecture.md` 的 §7.4/§7.5/§7.11 原文、任何既有测试与示例、`output/` 与 `outputs/`（验证产物，保持未跟踪）。
+
+#### G. 有序任务列表（按依赖顺序，工程师照此实现）
+
+**T01 — D01：脏集基础设施（对应 T01 的「项目基础设施」角色：新模块 + 入口导出 + 共享类型，全部在本任务一次做完）**
+- 文件：`crates/zl-dom/src/lib.rs`、`crates/zl-dom/src/dirty.rs`、`crates/zl-dom/src/dirty.rs` 的 `#[cfg(test)]` 单测。
+- 做：`Node` 加 `PartialEq`；手写 `Dom::default()` 注入 `lineage`（`AtomicU64`）与 `revision = 0`；`Dom::new()` 走 `default()`；`alloc/detach/append/insert_before` 递增 `revision`；新增 `set_text/set_attr/remove_attr`；实现 `DomEdit`/`DirtySet`/`diff`/`from_edit`/`covers`/`full`；`lib.rs` 导出并写模块文档（arena append-only 不变量）。
+- 验收：`next = prev.clone()` 后分别插入节点、删除（detach）节点、`set_text`、`set_attr` 四类操作，断言四类集合各自符合预期且 `structure_changed` 含父节点；两次独立 `Dom::new()` 的 diff 断言 `full_rebuild == true`；`revision()` 每次变更 +1；`cargo test -p zl-dom` 全绿且 `#![forbid(unsafe_code)]` 不破。
+- 依赖：无。优先级：P0。
+
+**T02 — D02：增量样式**
+- 文件：`crates/zl-css/src/style.rs`、`crates/zl-css/src/lib.rs`、`crates/zl-css/src/style.rs` 的 `#[cfg(test)]` 对照测试。
+- 做：从 `compute_styles` 抽出 `compute_one`（含两遍 font-size/color 与其余、边框归零、UA+作者规则组装）；实现 `compute_styles_dirty`：`prev.styles.clone()` 后 `resize(dom.len(), None)`，先序遍历只算 `dirty.covers()` 为真的元素，`removed` 槽位写 `None`；`dirty.all` / 根元素脏 / 长度无法对齐时全量。导出新函数。
+- 验收：对 `zl-css` 现有全部单测页面（含 `.a .target`、`.a > p`、`[data-x]`、继承、`rem`、`currentcolor`、`!important`、行内样式）以及 QA 给的祖先选择器页，逐节点断言 `Style` 全字段相等（增量 == 全量）；`cargo test -p zl-css` 全绿。
+- 依赖：T01。优先级：P0。
+
+**T03 — D03：增量布局**
+- 文件：`crates/zl-layout/src/incremental.rs`（新增）、`crates/zl-layout/src/lib.rs`、`crates/zl-layout/tests/` 的增量对照测试。
+- 做：实现 `layout_incremental` 与安全门；在 `Layouter` 加 `reuse` 表，仅在 `children()` 分派块级 / `atomic` 子片段时查表；复用条件逐项落地（子树干净、`frag.style == *styles.get(node)`、`position == Static`、`float == None`、`clip.is_none()`、无脱流后代、旧 `margin` 等于按内容宽重解析的 style 边距、`old.flow_rect.width ≈ 内容宽`、视口不变）；复用时 `clone` + `translate(dx,dy)` + `shift_flow(dx,dy)`；门不过时直接 `layout_viewport`。
+- 验收：以 B10 十页为页面集，对每页做「单文本变更 / 单属性变更 / 插入 / 删除」四类扰动，断言增量 `LayoutTree::dump()` 与 `layout_viewport` 逐字节相等、`content_width/height` 相等；再对 M2 的 margin/float/clear/flex/overflow/absolute/fixed/inline-block 页各造一例断言相等（允许降级）；`cargo test -p zl-layout` 与 B10 快照全绿（**不得**用 `UPDATE_SNAPSHOTS` 消化差异）。
+- 依赖：T02、§7.4 的 B10（已落地）。优先级：P0。
+
+**T04 — D04：增量绘制与滚动**
+- 文件：`crates/zl-paint/src/region.rs`（新增）、`crates/zl-paint/src/lib.rs`、`crates/zl-engine/src/lib.rs`、`crates/zhulong/tests/qa_m4_incremental.rs` 由 QA 填写（工程师只提供被测 API）。
+- 做：`paint_tree_region` + `paint_fragment/paint_children` 的 region 过滤（1px 外扩）；`Canvas::scroll_by`；`Page::relayout_dirty` 全链路与脏矩形合并（前后片段按 `(node, kind, text)` 对齐，取 rect ∪ margin_box ∪ clip；无法对齐 → 整视口）；`Page::set_scroll` 的整数平移 + 露出边条/fixed 区重绘 + 半透明/亚像素全量降级；`last_revision` 快路径。
+- 验收：B10 十页各四类变更后，`page.snapshot()` 的 `rgba8()` 与「用等价 HTML 重新 `Page::load` 后 `snapshot()`」逐字节相等；滚动整数/非整数各一例、带 `fixed` 与 `overflow` 页各一例像素一致；18 个旧 `Page` 方法与 `zhulong` 四条命令输出基线不变；`cargo test --workspace` 全绿（基线 1071 通过 / 0 失败 / 3 忽略，只增不减）。
+- 依赖：T03。优先级：P0。
+
+> 任务粒度说明：四个任务分别对应 D01–D04，每任务覆盖 3 个及以上相关文件；T01 承担「基础设施一次做完」的角色（新增模块 + 共享类型 + 导出），避免配置/骨架分散。QA 的独立验收是团队另一个任务（Task #3），不在工程师的 T01–T04 内。
+
+**任务依赖图（增量段，嵌入 §7.11 总图的 M4 子图语义，不改变原图）**
+
+```mermaid
+flowchart LR
+    T01["T01 / D01 脏集基础设施"] --> T02["T02 / D02 增量样式"]
+    T02 --> T03["T03 / D03 增量布局"]
+    T03 --> T04["T04 / D04 增量绘制与滚动"]
+    B10["B10 回归页面集（已落地）"] --> T03
+    B10 --> T04
+```
+
+#### H. 共享约定（跨文件必须遵守；不另立口径）
+
+- **沿用 §9.10 四条**：`flow_rect` 与 `rect` 分离、`paint_z` 是绘制/命中的唯一层级键、裁剪盒一律文档坐标、`scroll` 只是绘制/命中的视图变换而非重新布局。M4 的平移必须同时调 `translate` 与 `shift_flow`，不得只改 `rect`。
+- **沿用 §9.9**：回归固定夹具字体 `tiny.ttf`；像素比较在跨机编码器不一致时改为 `Canvas::rgba8()` 逐像素，布局差异一律算回归；不得用 `UPDATE_SNAPSHOTS` 掩盖增量差异；人工展示图与快照图不混用。
+- **沿用 §9.6**：零第三方依赖（不改任何 `Cargo.toml`，`cargo tree -e normal` 仍为空）；五个业务 crate 继续 `#![forbid(unsafe_code)]`；真实 `unsafe` 白名单仍只有 `zl-platform/src/win32.rs` 与 `schannel.rs`。
+- **本轮新增的四条口径**：
+  1. `NodeId` 身份只在**同一 `lineage`** 内成立；`DomEdit.removed` 的 id 只在旧树中有效；`DirtySet.roots` 只在新树中有效。
+  2. 所有 `StyleTree` / `LayoutTree` 仍是**不可变快照**：`relayout_dirty` 先克隆旧树再写新树，任何阶段不得就地修改旧快照。
+  3. 脏矩形在 `Page` 与调用方之间一律用**视口坐标**；在 `Page → zl_paint` 之间一律用**文档坐标**；转换只做「减 scroll + clamp」，与 `clamp_scroll`（§9.10 第 4 条）同源。
+  4. 脏区外扩 **1 像素**后做相交测试（抗锯齿盒式滤波器宽度），超出画布的部分 clamp，不 wrap。
+
+#### I. 测试策略（QA 独立验证「增量 == 全量」，禁止自证）
+
+**裁判（oracle）定义**：对同一份 HTML，走**全新** `Page::load`（全量 `compute_styles` + `layout_viewport` + `paint`）得到的 `Style` / `LayoutTree::dump()` / `Canvas::rgba8()` 是唯一标准。增量侧的结果只能与这个独立全量结果比；**不得**拿工程师提供的辅助函数、内部 gate 的返回值或工程师构造的页面当标准，也不得用 `UPDATE_SNAPSHOTS=1` 更新基线来消化差异。
+
+QA 在 `crates/zhulong/tests/qa_m4_incremental.rs` 独立实现：
+
+1. **变更驱动表（QA 自造）**：对 B10 十页（`index` / `demo` / `hello` / `cjk` / `m2-margin` / `m2-position` / `m2-float` / `m2-flex` / `m2-overflow` / `m2-inline`）每页生成四类扰动——插入元素、`detach` 元素、`set_text`、`set_attr`（含 `class`/`id` 与继承属性 `font-size`/`color`）。每例先 `Page::load(原始 HTML)`，通过 `dom_mut()` 改动，调 `relayout_dirty`，再与 `Page::load(等价的改动后 HTML)` 全量结果比 DOM `{:?}`、逐节点 `Style::eq`、`dump()`、`rgba8()`。
+2. **CSS 祖先选择器专页（QA 自造 HTML/CSS）**：`.a .target`、`.a > .target`、`[data-x] span`、`#id .t`、`font-size`/`color` 继承、`rem`、`currentcolor`、`!important` 与行内样式；分别改祖先属性与改后代文本，断言增量与全量样式逐节点相等。这是 D02 的必测项，防止「只重算被改节点本身」的错误实现蒙混过关。
+3. **M2 复杂特性矩阵（QA 自造）**：兄弟/父子外边距合并、`float` 绕排与 `clear`、`flex` 主轴与 `align-items`、`overflow:hidden/scroll` 裁剪、`absolute`/`fixed`（含 `z-index`）、`inline-block` 垂直对齐、CJK 断行与标点禁则；每类至少一例变更落在受影响子树内、一例落在子树外（验证「未脏子树复用」不破坏兄弟几何）。
+4. **滚动与脏区**：同一页面分别用 `(0.0, 40.0)`（整数）与 `(0.0, 40.5)`（亚像素）调 `set_scroll`，并与全量 `paint` 逐像素比；带 `position: fixed` 与 `overflow` 的页各一例；断言 `relayout_dirty` 返回的脏矩形**覆盖**所有实际发生变化的像素（可用「增量画布与全量画布的差异像素集合 ⊆ 返回矩形」机械判定）。
+5. **降级路径（负面测试）**：两次独立解析的 DOM 对齐后必须走全量（可用「结果与全量一致且未复用」间接验证）；`revision()` 未变时 `relayout_dirty` 返回 `Rect::ZERO` 且画布不变；`reload_stylesheets` 后不许复用旧样式。
+6. **回归防线**：`cargo test --workspace` 全绿；`cargo test -p zhulong --test render_regression` 在不更新基线的情况下通过；`check-platform` / `check-deps` 不因本轮改动失败。
+
+QA 报缺陷时写清「哪一页、哪一类变更、哪个阶段（样式/布局/绘制）、差异的几何或像素坐标」，便于按 E 节的降级表定位，而不是把差异当成快照更新理由。
+
+#### J. 待明确事项（附建议默认值）
+
+| # | 问题 | 建议默认（不回复即按此执行） |
+| --- | --- | --- |
+| Q1 | M4 的性能目标是否量化（例如「单次文本变更布局耗时 ≤ 全量的 50%」）？ | 本轮**不设性能硬指标**：验收只看正确性；保守降级导致某些变更退化为全量属预期（对应 R11 的缓解是渐进的） |
+| Q2 | 是否要把 `BrowserShell` 改为用 `relayout_dirty`/`set_scroll`？ | **不接**：外壳保持 `Page::paint` 原路径，B10/B12 快照零改动；API 先落地并由 QA 独立验，外壳接入另开一项 |
+| Q3 | 是否实现「块级子树」级复用（而非干净子树 + 纯平移门）？ | M4 **只做 E 节安全门内的平移复用**；更激进的复用需先解决「合并后 `margin` 被原地改写」「`positioned_boxes` 跨子树」「float 跨兄弟」三项，属后续优化 |
+| Q4 | `revision` 未变时是否允许完全跳过？ | 允许（返回 `Rect::ZERO`），但仅当视口与样式表也未变；`relayout()` 全量路径照样执行，保证旧调用语义 |
+| Q5 | 跨世系 diff 是否要尝试用「结构指纹」找回同一节点？ | **不做**：先满足「宁可多算，不可算错」；结构指纹留到确有性能需求且 QA 能证明等价时再议 |
+
+#### K. 落地追记（2026-11-29，M4 结项）
+
+D01–D04 已全部实现并通过 QA 独立对抗验收，代码提交 `c29ffaa`。**J 节的五个默认选择按主理人拍板全部照默认执行**（不设性能硬指标、外壳不接、不做激进块级复用、允许 revision 快路径、不做结构指纹）。
+
+**实现落点与 §7.11.1 的两处偏差**（均为加法式或保守化，未改任何公开签名）：
+
+1. **`Page` 新增私有字段 `last_dom: Dom` 与 `styles_dirty: bool`**——§7.11.1 C 节假设可「克隆 prev_dom」，但 `Page` 原本只有被 `dom_mut()` 原地写的 `dom`，没有旧 DOM 快照可取。不带快照时 `diff` 变成「改后的 DOM 与改后的自己比」，实测漏掉全部样式变更。`relayout()` 与 `relayout_dirty()` 末尾均刷新快照，`diff` 方向为「新对旧」。**这是设计落地的必要补丁**，不触碰 E05（`StyledDocument` 拆分属 M5）。
+2. **复用门比 E 节更保守**——文档级发现任一非零 margin / float / clear / flex / inline-block / 定位 / 裁剪 / z-index / vertical-align / hidden 即整树全量；节点级再查子树干净、样式全等、静态定位、无裁剪、margin 未参与合并、内容宽不变。符合 Q1/Q3「宁可多算不可算错」。
+
+**QA 对抗验收（`crates/zhulong/tests/qa_m4_incremental.rs`，10 例）**：裁判全部为 `Page::load(等价改动后完整 HTML)` 的全量路径，QA 自造 6 组页面（祖先选择器+继承+float+margin 合并 / fixed+z-index+flex+overflow 裁剪+relative / CJK 断行+inline-block+float-clear / 干净子树真实复用路径 / 祖先选择器专页 / 三处远距变更+滚动页），每页四类扰动，逐节点比 `Style`、`LayoutTree::dump()` 逐字节、`rgba8()` 逐像素，并机械判定「变化像素 ⊆ 返回脏矩形」。
+
+**Round 1 抓出并已修复的 3 个 P0 源码缺陷**（重复 4 次失败集合稳定，非测试问题）：
+
+| 缺陷 | 位置 | 根因 | 修复 |
+| --- | --- | --- | --- |
+| 孤儿节点 diff 越界 panic | `zl-dom/src/dirty.rs` `map_to_next` | `Dom::parent` 是裸 `self.nodes[id.index()]`；`alloc` 未 `append` 的孤儿 id == `prev.len()` 直接越界 | 新增 `parent_checked` 统一收口所有父指针访问的边界判断；越界返回 `None` 由 `from_edit` 按 H 节置 `all=true` 保守降级 |
+| `set_scroll` 残留 fixed 元素鬼影 | `zl-engine/src/lib.rs` | `scroll_by` 把 fixed 像素一起搬走，但待重绘区只并入 fixed 的**新**位置，旧位置既没填底色也没重绘 | 待重绘区改为「露出边条 ∪ `fixed_region()` ∪ `fixed.translate(dx,dy)`（被搬走的旧像素落点）」；先一次性清整个脏区底色再只调一次 `paint_tree_region`，避免「画了但没清」造成字形二次合成 |
+| 区域外二次绘制文本致像素变暗 | `zl-paint/src/lib.rs` 文本分支 + `region.rs` | 文本分支只做相交判定，绘制时用 `rect ∩ clip` 而未与 `region` 取交（非文本分支在同函数正确做了）；跨脏区边界的文本在调用方未清底色处被再画一遍，抗锯齿二次合成变暗 | 新增私有 `ClippedSink<'a>` 实现 `PixelSink`，`fill_rect` 与 `blit_mask` 均按脏区裁剪；文本经它绘制，**未改 `TextEngine` 公开 trait**；`paint_tree_region` 去掉「region 外扩 1px」，写入严格限制在调用方传入的 region 内 |
+
+**夹具纪律的又一次验证**：Round 2 中 QA 自己的 `PAGE_SIMPLE` 夹具暴露一处不等价构造（oracle 侧只改 `<style>` 文本，mutate 侧却给 `#c1` 新增行内 `style`，两边描述的不是同一个改动）——工程师**拒绝**用「实现偷偷忽略 style 属性」来凑绿，按纪律把夹具问题报回 QA，由 QA 自行修正后复验。此例再次印证：**写规则的人和测规则的人若是同一人同一套样例，「全绿」只证明自洽、证明不了覆盖**。
+
+**结项数据**：全量 `cargo test --workspace --offline` 运行时实测 **1102 通过 / 0 失败 / 3 忽略**（88 个 test target；M4 前基线 1071，净增 31）；B10 `render_regression` 未设 `UPDATE_SNAPSHOTS` 1/1 通过；`Cargo.lock` 15 包 / `source =` 0 行；`git diff -- '*.rs'` 新增 unsafe 0 行；公开 API（`Page` 18 个旧方法 + `TextEngine`/`PixelSink`/`Dom`/`StyleTree`/`LayoutTree`）零改动。
+
+**已知边界（非缺陷）**：① `Page` 层「跨世系 `relayout_dirty`」不可达——公开 API 没有替换整棵 `Dom` 的入口，该路径只在 D01 层验证（两次独立 `parse` 必 `full_rebuild == true`，Clone 同世系不降级）；② 容器内滚动是既有明确不支持项，本轮只验证页面滚动经过裁剪容器后与全量逐像素一致；③ 外壳未接 `relayout_dirty`/`set_scroll`（Q2 裁定），M4 的能力目前只作为内核 API 存在，尚未被 GUI 消费。
+
 ---
 
 ## 8. 依赖包列表

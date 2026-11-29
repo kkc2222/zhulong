@@ -3,10 +3,11 @@
 一个用 Rust 从零编写的浏览器渲染内核。目标是**用更少的复杂度做出更安全、更容易看懂的内核**，
 而不是在现有内核上打补丁。
 
-> 当前状态：**M3「网络 + 网络上下文」已完成**（M0–M3 全部落地）。完整渲染流水线、
+> 当前状态：**M4「增量」已完成**（M0–M4 全部落地）。完整渲染流水线、
 > 带工具栏与历史栈的最小浏览器窗口、自研 TrueType/CFF 文本引擎、HTTP/1.1 客户端与
 > 按主体隔离的网络上下文（Cookie / 缓存 / HSTS / 重定向）、GB18030/GBK 解码、
-> Windows SChannel TLS 后端、无窗口 headless 降级、跨平台静态护栏均已实现。
+> Windows SChannel TLS 后端、无窗口 headless 降级、跨平台静态护栏，以及
+> **增量渲染**（DOM 脏集 → 增量样式 → 增量布局 → 增量绘制）均已实现。
 > **`http://` 与 `https://` 均已实测可访问公网**（HTTPS 走 Windows SChannel 系统信任链）；
 > 非 Windows 平台继续明确报 `Unsupported`。当前进度与断档对账见 [docs/03-progress.md](docs/03-progress.md)。
 
@@ -44,7 +45,7 @@ target/release/zhulong layout examples/demo.html --width 800
 运行测试：`cargo test --workspace --offline`（含 3 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 1071 通过 / 0 失败 / 3 忽略（运行时实测，2026-11-28；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 1102 通过 / 0 失败 / 3 忽略（运行时实测，2026-11-29；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -144,6 +145,12 @@ URL ──► zl-kernel（文档加载器：file: 与 http:）──► zl-netct
   含真实字体常用的 `FDSelect` format 3）与 Type 2 CharString 解析，`zl-text` 公开 API 不变；
   本机没有真实 CFF 中文字体，只验证了按规范构造的字节可解析（R31）
 - **页面**：视口变化重排、滚动、整篇截图、命中测试、链接拾取、根元素背景铺满画布
+- **增量渲染**：DOM 脏集（`DomEdit` / `DirtySet` / `diff`，`lineage` 世系号解决 arena 的
+  `NodeId` 稳定性）、增量样式（只重算脏子树，祖先选择器触发保守重算）、增量布局
+  （安全门内复用干净子树并平移）、增量绘制（只重绘脏区 + 滚动平移画布）；
+  `Page::relayout_dirty()` 返回需重绘的视口矩形，`Page::set_scroll()` 只重画露出区域；
+  增量结果与全量**逐节点 / 逐字节 / 逐像素相等**（QA 独立对抗验收）。
+  **GUI 外壳目前仍走全量 `Page::paint`，尚未消费增量 API**
 - **网络**：URL 解析与百分号规范化编码（中文路径/查询可直接用）、MIME 与字符集
   （自研 GB18030/GBK 解码）、请求头、Cookie（RFC 6265）、自研 DEFLATE/gzip/zlib 解码、
   HTTP/1.1 客户端；TLS 已在生产路径装配（Windows SChannel 走系统信任链，
@@ -212,7 +219,9 @@ URL ──► zl-kernel（文档加载器：file: 与 http:）──► zl-netct
   多层 flex 的交叉轴覆盖（`align-self`）、真正的滚动条拖拽与横向滚动交互。
 - `overflow: auto/scroll` 只画滚动条占位，不提供拖动与滚动容器内的独立滚动；页面级滚动由窗口负责。
 - `display: inline-flex` 的交叉轴对齐按容器统一处理，不读取单个 item 的覆盖值。
-- 没有增量布局与 GPU 合成：每次变化都全量重排，整帧软件光栅化（对当前规模的页面在 10ms 量级）。
+- 增量渲染的**内核 API 已完成**（脏集 → 增量样式 → 增量布局 → 增量绘制），增量结果经 QA
+  独立对抗验收与全量**逐节点/逐字节/逐像素相等**；但 **GUI 外壳目前仍走全量 `Page::paint`**，
+  所以界面上还看不到增量带来的提速；GPU 合成仍无，整帧软件光栅化（对当前规模的页面在 10ms 量级）。
 - 目前只实现了 Windows 窗口层；其他平台只有占位实现（见[平台支持现状](#平台支持现状)）。
 
 ## 路线图
@@ -223,7 +232,10 @@ URL ──► zl-kernel（文档加载器：file: 与 http:）──► zl-netct
   网络上下文与内核接入、CFF 字体、SChannel TLS 后端、headless 降级、跨平台护栏；
   批次 A/B/C 全部交付，基线 1071 / 0 / 3，HTTPS 生产接线与握手残帧修复同日完成。
   **缺口**：代理未接（见 `docs/03-progress.md`）
-- **M4 增量**（未开工）：脏区重排、部分光栅化、合成
+- **M4 增量**（已完成，2026-11-29）：DOM 脏集（`DomEdit`/`DirtySet`/`diff`）、增量样式、
+  增量布局（安全门内复用干净子树）、增量绘制（局部重绘 + 滚动平移）；
+  全量测试 1102 / 0 / 3，QA 独立对抗验收 `ROUTE: NoOne`。
+  **缺口**：GUI 外壳尚未消费增量 API（仍走全量 `Page::paint`），增量能力暂为内核 API
 - **M5 任务内核**（未开工）：Task 模型、权限与审批、调度与配额
 - **M6 脚本**（未开工）：在独立进程里运行的解释器，通过消息与页面交互（需批准第三方 JS 引擎）
 - **M7 语义**（未开工）：Semantic 模式、语义快照、知识库
