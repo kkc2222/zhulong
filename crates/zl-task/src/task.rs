@@ -187,6 +187,8 @@ pub struct Task {
     pub priority: i32,
     /// 是否处于一步之中（C-14）。
     pub step_in_progress: bool,
+    /// 内核注入的单调纳秒绝对值（D-06）。默认 0 = 尚未注入（D-07 构造期合法）。
+    pub clock_ns: u64,
     /// 文档条目。
     pub documents: Vec<DocumentEntry>,
     /// 时间线。
@@ -223,6 +225,7 @@ impl Task {
             policy: spec.policy,
             priority: spec.priority,
             step_in_progress: false,
+            clock_ns: 0,
             documents: Vec::new(),
             timeline: Timeline::new(spec.timeline_policy),
             parent: None,
@@ -242,6 +245,14 @@ impl Task {
     /// 创建校验失败的原因；`None` 表示任务创建成功。
     pub fn rejection_reason(&self) -> Option<&FailReason> {
         self.rejection_reason.as_ref()
+    }
+
+    /// 注入内核单调时间（D-06）：`zl-kernel` 在每次 `apply` / `switch_mode` 前调用。
+    ///
+    /// `ns` 是 `Clock::monotonic_ns()` 的**绝对值**（D-05）；`Task` 本身不依赖
+    /// `Clock` trait。默认 0 表示内核尚未注入（D-07 构造期合法）。
+    pub fn set_clock_ns(&mut self, ns: u64) {
+        self.clock_ns = ns;
     }
 
     /// 任务的渲染级别上限，由 `mode` 派生，不是独立字段（C-23）。
@@ -268,9 +279,8 @@ impl Task {
         data.insert("from", Value::String(format!("{from:?}")));
         data.insert("to", Value::String(format!("{to:?}")));
         data.insert("trigger", Value::String(format!("{trigger:?}")));
-        // A6 骨架阶段没有注入时钟：用事件数作单调时间源，保证可复现。
-        // A8 接上内核时钟后改为相对创建的单调纳秒。
-        let monotonic = self.timeline.len() as u64;
+        // D-05 / D-06：用内核注入的绝对单调纳秒；构造期未注入时为 0（D-07 合法）。
+        let monotonic = self.clock_ns;
         self.timeline.push(TimelineKind::StateChange, data, monotonic, None);
         Ok(to)
     }
@@ -287,7 +297,7 @@ impl Task {
         data.insert("from", Value::String(from.label().to_string()));
         data.insert("to", Value::String(to.label().to_string()));
         data.insert("by", Value::Int(by.get() as i64));
-        let monotonic = self.timeline.len() as u64;
+        let monotonic = self.clock_ns;
         self.timeline.push(TimelineKind::ModeChanged, data, monotonic, None);
         Ok(to)
     }
@@ -459,5 +469,37 @@ mod tests {
         }
         .to_string();
         assert!(error.contains("墙钟时间"), "配额项名必须出现：{error}");
+    }
+
+    /// D-04 ① / ②：事件时间是注入的绝对单调纳秒，不是事件序号。
+    #[test]
+    fn 时间源是注入的绝对单调纳秒而非事件序号() {
+        let mut task = task();
+        // 模拟 FixedClock::new(1_700_000_000_000)：monotonic_ns = 1.7e18。
+        const BASE_NS: u64 = 1_700_000_000_000 * 1_000_000;
+        task.set_clock_ns(BASE_NS);
+        task.apply(&Trigger::Submit).expect("Created → Queued");
+        let first = task.timeline.events().last().expect("应当有事件").t_mono_ns;
+        assert!(first > 1_000_000_000_000_000, "绝对值应 > 10^15，实际 {first}");
+
+        // 模拟 FixedClock::advance(7)：7 毫秒 → 7_000_000 ns。
+        task.set_clock_ns(BASE_NS + 7_000_000);
+        task.apply(&Trigger::Schedule).expect("Queued → Running");
+        let second = task.timeline.events().last().expect("应当有事件").t_mono_ns;
+        assert_eq!(second - first, 7_000_000, "advance(7ms) 的差必须是 7_000_000 ns");
+        assert_ne!(second - first, 1, "绝不可以是事件序号差 1");
+    }
+
+    /// D-07：构造期 `Goal::Natural` 的拒绝事件时间为 0，合法且可复现。
+    #[test]
+    fn 构造期拒绝事件时间为零且合法() {
+        let spec = TaskSpec { goal: Goal::Natural, ..TaskSpec::default() };
+        let a = Task::from_spec(TaskId(7), spec.clone());
+        let b = Task::from_spec(TaskId(7), spec);
+        assert_eq!(a.state, TaskState::Rejected);
+        let first_a = &a.timeline.events()[0];
+        let first_b = &b.timeline.events()[0];
+        assert_eq!(first_a.t_mono_ns, 0, "构造期未注入时钟，0 合法（D-07）");
+        assert_eq!(first_a.t_mono_ns, first_b.t_mono_ns, "构造期时间恒定可复现");
     }
 }

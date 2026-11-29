@@ -277,6 +277,60 @@ impl Dom {
     pub fn ancestors(&self, id: NodeId) -> Ancestors<'_> {
         Ancestors { dom: self, next: self.parent(id) }
     }
+
+    /// 导出为 `zl-json::Value`（裁定 C-21：序列化器放在数据所在的 crate）。
+    ///
+    /// **不导出 `lineage`**：它来自全局原子计数器，两次独立解析同一 HTML 会得到
+    /// 不同的值，写进产物会破坏「冻结输入逐字节一致」。节点按 arena 下标顺序
+    /// 输出，属性保持插入序。
+    pub fn to_json(&self) -> zl_json::Value {
+        use zl_json::Value;
+        let mut root = Value::object();
+        let mut nodes = Vec::with_capacity(self.nodes.len());
+        for (index, node) in self.nodes.iter().enumerate() {
+            let mut entry = Value::object();
+            entry.insert("id", Value::Int(index as i64));
+            match &node.kind {
+                NodeKind::Document => {
+                    entry.insert("kind", Value::String("Document".to_string()));
+                }
+                NodeKind::Element(element) => {
+                    entry.insert("kind", Value::String("Element".to_string()));
+                    entry.insert("tag", Value::String(element.tag.clone()));
+                    let attrs: Vec<Value> = element
+                        .attrs
+                        .iter()
+                        .map(|(name, value)| {
+                            let mut attr = Value::object();
+                            attr.insert("name", Value::String(name.clone()));
+                            attr.insert("value", Value::String(value.clone()));
+                            attr
+                        })
+                        .collect();
+                    entry.insert("attrs", Value::Array(attrs));
+                }
+                NodeKind::Text(text) => {
+                    entry.insert("kind", Value::String("Text".to_string()));
+                    entry.insert("text", Value::String(text.clone()));
+                }
+                NodeKind::Comment(text) => {
+                    entry.insert("kind", Value::String("Comment".to_string()));
+                    entry.insert("text", Value::String(text.clone()));
+                }
+            }
+            match node.parent {
+                Some(parent) => entry.insert("parent", Value::Int(i64::from(parent.0))),
+                None => entry.insert("parent", Value::Null),
+            }
+            entry.insert(
+                "children",
+                Value::Array(node.children.iter().map(|child| Value::Int(i64::from(child.0))).collect()),
+            );
+            nodes.push(entry);
+        }
+        root.insert("nodes", Value::Array(nodes));
+        root
+    }
 }
 
 /// [`Dom::descendants`] 的迭代器。
@@ -385,5 +439,23 @@ mod tests {
         dom.detach(b);
         assert_eq!(dom.children(doc), &[a, c]);
         assert_eq!(dom.parent(b), None);
+    }
+
+    #[test]
+    fn to_json_不含全局世系号且两次同构树字节相同() {
+        fn build() -> Dom {
+            let mut dom = Dom::new();
+            let doc = dom.document();
+            let a = dom.alloc(NodeKind::Element(Element { tag: "p".into(), attrs: vec![("id".into(), "x".into())] }));
+            let t = dom.alloc(NodeKind::Text("你好".into()));
+            dom.append(doc, a);
+            dom.append(a, t);
+            dom
+        }
+        let first = zl_json::to_string(&build().to_json());
+        let second = zl_json::to_string(&build().to_json());
+        assert_eq!(first, second, "两次独立解析必须逐字节相同，不能含 lineage");
+        assert!(!first.contains("lineage"));
+        assert!(first.contains("你好"));
     }
 }

@@ -283,6 +283,146 @@ impl StyleTree {
     }
 }
 
+// ---- 导出序列化（裁定 C-21：序列化器放在数据所在的 crate）----
+
+/// 把 `f32` 转成 `f64` 最短往返字符串值，避免 `f32` 的十进制噪声。
+fn json_float(value: f32) -> zl_json::Value {
+    zl_json::Value::Float(f64::from(value))
+}
+
+/// 把长度写成 JSON：`auto` 为 `"auto"`，`px(v)` / `percent(v)` 为带标签的对象。
+fn json_length(length: Length) -> zl_json::Value {
+    use zl_json::Value;
+    match length {
+        Length::Auto => Value::String("auto".to_string()),
+        Length::Px(value) => {
+            let mut obj = Value::object();
+            obj.insert("px", json_float(value));
+            obj
+        }
+        Length::Percent(value) => {
+            let mut obj = Value::object();
+            obj.insert("percent", json_float(value));
+            obj
+        }
+    }
+}
+
+/// 把四边值写成固定键序（top/right/bottom/left）的对象。
+fn json_edges<T, F>(edges: &Edges<T>, mut convert: F) -> zl_json::Value
+where
+    F: FnMut(T) -> zl_json::Value,
+    T: Copy,
+{
+    use zl_json::Value;
+    let mut obj = Value::object();
+    obj.insert("top", convert(edges.top));
+    obj.insert("right", convert(edges.right));
+    obj.insert("bottom", convert(edges.bottom));
+    obj.insert("left", convert(edges.left));
+    obj
+}
+
+/// 把颜色写成固定键序（r/g/b/a）的对象。
+fn json_color(color: Color) -> zl_json::Value {
+    use zl_json::Value;
+    let mut obj = Value::object();
+    obj.insert("r", json_float(color.r));
+    obj.insert("g", json_float(color.g));
+    obj.insert("b", json_float(color.b));
+    obj.insert("a", json_float(color.a));
+    obj
+}
+
+impl Style {
+    /// 把计算样式导出为 `zl_json::Value`（键序固定，布局坐标用 `f32 → f64` 展开）。
+    pub fn to_json(&self) -> zl_json::Value {
+        use zl_json::Value;
+        let mut out = Value::object();
+        out.insert("display", Value::String(format!("{:?}", self.display)));
+        out.insert("color", json_color(self.color));
+        out.insert("background", json_color(self.background));
+        out.insert("font_size", json_float(self.font_size));
+        out.insert("font_weight", Value::Int(i64::from(self.font_weight)));
+        out.insert(
+            "line_height",
+            match self.line_height {
+                LineHeight::Normal => Value::String("normal".to_string()),
+                LineHeight::Number(value) => {
+                    let mut obj = Value::object();
+                    obj.insert("number", json_float(value));
+                    obj
+                }
+                LineHeight::Px(value) => {
+                    let mut obj = Value::object();
+                    obj.insert("px", json_float(value));
+                    obj
+                }
+            },
+        );
+        out.insert("width", json_length(self.width));
+        out.insert("height", json_length(self.height));
+        out.insert("min_width", json_length(self.min_width));
+        out.insert("max_width", json_length(self.max_width));
+        out.insert("min_height", json_length(self.min_height));
+        out.insert("max_height", json_length(self.max_height));
+        out.insert("margin", json_edges(&self.margin, json_length));
+        out.insert("padding", json_edges(&self.padding, json_length));
+        out.insert("border_width", json_edges(&self.border_width, json_float));
+        out.insert(
+            "border_style",
+            json_edges(&self.border_style, |style| Value::String(format!("{style:?}"))),
+        );
+        out.insert("border_color", json_edges(&self.border_color, json_color));
+        out.insert("text_align", Value::String(format!("{:?}", self.text_align)));
+        out.insert("white_space", Value::String(format!("{:?}", self.white_space)));
+        out.insert("position", Value::String(format!("{:?}", self.position)));
+        out.insert("insets", json_edges(&self.insets, json_length));
+        out.insert("z_index", Value::Int(i64::from(self.z_index)));
+        out.insert("vertical_align", Value::String(format!("{:?}", self.vertical_align)));
+        out.insert("visibility", Value::String(format!("{:?}", self.visibility)));
+        out.insert("float", Value::String(format!("{:?}", self.float)));
+        out.insert("clear", Value::String(format!("{:?}", self.clear)));
+        out.insert("overflow", Value::String(format!("{:?}", self.overflow)));
+        out.insert("flex_direction", Value::String(format!("{:?}", self.flex_direction)));
+        out.insert("flex_wrap", Value::String(format!("{:?}", self.flex_wrap)));
+        out.insert("flex_grow", json_float(self.flex_grow));
+        out.insert("flex_shrink", json_float(self.flex_shrink));
+        out.insert("flex_basis", json_length(self.flex_basis));
+        out.insert("justify_content", Value::String(format!("{:?}", self.justify_content)));
+        out.insert("align_items", Value::String(format!("{:?}", self.align_items)));
+        out.insert("gap", json_float(self.gap));
+        out
+    }
+}
+
+impl StyleTree {
+    /// 导出样式树为 `zl_json::Value`（按 `dom` 的节点下标顺序，非元素节点为 `null`）。
+    ///
+    /// `dom` 参数用于确定导出节点的数量与顺序；不导出任何全局可变状态，
+    /// 因此冻结输入下两次导出逐字节相同。
+    pub fn to_json(&self, dom: &Dom) -> zl_json::Value {
+        use zl_json::Value;
+        let mut out = Value::object();
+        let mut entries = Vec::with_capacity(dom.len());
+        for index in 0..dom.len() {
+            let node = NodeId(index as u32);
+            let style = self.styles.get(index).and_then(|slot| slot.as_ref());
+            let mut entry = Value::object();
+            entry.insert("node", Value::Int(index as i64));
+            match style {
+                Some(style) => entry.insert("style", style.to_json()),
+                None => entry.insert("style", Value::Null),
+            }
+            // `node` 变量用于让 dom 参数参与遍历语义（保留以便未来输出节点 tag）。
+            let _ = node;
+            entries.push(entry);
+        }
+        out.insert("styles", Value::Array(entries));
+        out
+    }
+}
+
 /// 计算样式时需要的外部信息。
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Ctx {
@@ -1272,5 +1412,32 @@ mod tests {
                 dom.set_attr(id, "style", "color:purple; width:2rem".into());
             },
         );
+    }
+
+    #[test]
+    fn style_to_json_键序固定且同输入字节相同() {
+        let a = Style::INITIAL.to_json();
+        let b = Style::INITIAL.to_json();
+        assert_eq!(zl_json::to_string(&a), zl_json::to_string(&b));
+        assert_eq!(a.get("display"), Some(&zl_json::Value::String("Inline".to_string())));
+        assert!(a.get("margin").is_some());
+        assert!(a.get("flex_grow").is_some());
+    }
+
+    #[test]
+    fn style_tree_to_json_按节点顺序且非元素为null() {
+        let (dom, styles) = super::tests::sample_style_tree();
+        let json = styles.to_json(&dom);
+        let entries = json.get("styles").and_then(zl_json::Value::as_array).expect("styles 数组");
+        assert_eq!(entries.len(), dom.len());
+        assert_eq!(entries[0].get("node"), Some(&zl_json::Value::Int(0)));
+        assert_eq!(entries[0].get("style"), Some(&zl_json::Value::Null), "文档根不产生样式");
+    }
+
+    /// 构造一个最小样式树供导出测试使用。
+    fn sample_style_tree() -> (Dom, StyleTree) {
+        let dom = zl_html::parse("<html><p>hi</p></html>".as_bytes());
+        let styles = compute_styles(&dom, &[], 800.0, 600.0);
+        (dom, styles)
     }
 }

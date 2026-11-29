@@ -1299,6 +1299,79 @@ pub fn layout_viewport(dom: &Dom, styles: &StyleTree, viewport_width: f32, viewp
     layouter.document()
 }
 
+// ---- 导出序列化（裁定 C-21：序列化器放在数据所在的 crate）----
+
+/// 把 `f32` 坐标写成 `f64` 最短往返值，避免 `f32` 的十进制噪声。
+fn json_float(value: f32) -> zl_json::Value {
+    zl_json::Value::Float(f64::from(value))
+}
+
+/// 把矩形写成固定键序（x/y/width/height）的对象。
+fn json_rect(rect: Rect) -> zl_json::Value {
+    use zl_json::Value;
+    let mut out = Value::object();
+    out.insert("x", json_float(rect.x));
+    out.insert("y", json_float(rect.y));
+    out.insert("width", json_float(rect.width));
+    out.insert("height", json_float(rect.height));
+    out
+}
+
+/// 把四边值写成固定键序（top/right/bottom/left）的对象。
+fn json_edges(edges: Edges<f32>) -> zl_json::Value {
+    use zl_json::Value;
+    let mut out = Value::object();
+    out.insert("top", json_float(edges.top));
+    out.insert("right", json_float(edges.right));
+    out.insert("bottom", json_float(edges.bottom));
+    out.insert("left", json_float(edges.left));
+    out
+}
+
+impl Fragment {
+    /// 把一个片段（含子树）导出为 `zl_json::Value`，键序固定。
+    fn to_json_value(&self) -> zl_json::Value {
+        use zl_json::Value;
+        let mut out = Value::object();
+        out.insert("kind", Value::String(format!("{:?}", self.kind)));
+        match self.node {
+            Some(node) => out.insert("node", Value::Int(i64::from(node.0))),
+            None => out.insert("node", Value::Null),
+        }
+        out.insert("rect", json_rect(self.rect));
+        out.insert("flow_rect", json_rect(self.flow_rect));
+        out.insert("margin", json_edges(self.margin));
+        out.insert("padding", json_edges(self.padding));
+        out.insert("border", json_edges(self.border));
+        out.insert("baseline", json_float(self.baseline));
+        out.insert("text", Value::String(self.text.clone()));
+        match self.clip {
+            Some(clip) => out.insert("clip", json_rect(clip)),
+            None => out.insert("clip", Value::Null),
+        }
+        out.insert(
+            "children",
+            Value::Array(self.children.iter().map(Fragment::to_json_value).collect()),
+        );
+        out
+    }
+}
+
+impl LayoutTree {
+    /// 把布局树导出为 `zl_json::Value`（裁定 C-21）。
+    ///
+    /// 只导出不可变的布局结果，不含任何 HashMap / RefCell 中间状态，
+    /// 因此冻结输入下两次导出逐字节相同。
+    pub fn to_json(&self) -> zl_json::Value {
+        use zl_json::Value;
+        let mut out = Value::object();
+        out.insert("content_width", json_float(self.content_width));
+        out.insert("content_height", json_float(self.content_height));
+        out.insert("root", self.root.to_json_value());
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1314,6 +1387,21 @@ mod tests {
 
     fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 0.05
+    }
+
+    #[test]
+    fn to_json_同输入逐字节相同且坐标用f64展开() {
+        let a = layout_html("<div style='width: 200px'><p>hi</p></div>", 800.0);
+        let b = layout_html("<div style='width: 200px'><p>hi</p></div>", 800.0);
+        let ja = zl_json::to_string(&a.to_json());
+        let jb = zl_json::to_string(&b.to_json());
+        assert_eq!(ja, jb, "冻结输入下布局导出必须逐字节相同");
+        let value = a.to_json();
+        assert!(value.get("content_width").is_some());
+        assert!(value.get("content_height").is_some());
+        assert!(value.get("root").is_some());
+        // 布局坐标必须是 Float（f64 最短往返），不是 Int。
+        assert!(matches!(value.get("content_width"), Some(zl_json::Value::Float(_))));
     }
 
     #[test]

@@ -15,6 +15,16 @@ impl fmt::Display for TaskId {
     }
 }
 
+impl TaskId {
+    /// 跨 crate 引用任务的唯一方式：转成 `TaskRef`（形如 `"T-7"`）。
+    ///
+    /// `zl-principal` 不得依赖 `zl-task`（会成环），因此权限判定的入参用
+    /// 字符串引用而不是 `TaskId`。这是为「无环」付的代价（§8 裁定）。
+    pub fn as_ref(&self) -> zl_principal::TaskRef {
+        zl_principal::TaskRef(format!("T-{}", self.0))
+    }
+}
+
 /// 文档 ID（每个 Task 内单调，从 1 开始）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DocId(pub u32);

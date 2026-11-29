@@ -1,8 +1,11 @@
-//! 时间线的最小骨架（A6）。
+//! 时间线：事件、导出与产物累积（A6 骨架 + A8 补全）。
 //!
-//! 这里只提供**事件类型与追加/查询能力**，让 `Task::apply` 能在每次状态改变时留痕。
-//! `export()` 与产物累积策略的完整实现属于 A8，本轮不做。
-//! `TimelineKind` 用显式 `u16` 编号，只增不复用（§9.4）。
+//! `TimelineKind` 用显式 `u16` 编号，只增不复用（§9.4）。时间线只存**可复现**
+//! 的数据：`t_mono_ns` 是内核注入的绝对单调纳秒（D-05），`wall_ms` 在 M5 恒为
+//! `None`（§8.4）；因此冻结时钟下同一输入的事件时间逐条相等（D-04 ③）。
+//!
+//! 产物累积遵循 [`TimelinePolicy`]：字节数超过 `max_artifact_bytes` 后，
+//! 后续产物只记摘要不存内容。
 
 use zl_json::Value;
 
@@ -32,7 +35,7 @@ pub enum TimelineKind {
     ApprovalDecided = 8,
     // 编号 9 / 10 保留给 M7 的升级与回退事件。裁定 C-16 要求 M5 的类型系统
     // 里**没有**升级变体，所以这里留空号而不是定义 `Elevated` / `Demoted`；
-    // 「只增不复用」的编号约定因此不受影响。
+    // 「只增不复用」的编号约定因此不受影响（D-03）。
     /// 配额检查。
     QuotaChecked = 11,
     /// 任务结束。
@@ -41,19 +44,47 @@ pub enum TimelineKind {
     NetEvent = 13,
 }
 
+impl TimelineKind {
+    /// 事件类型的稳定字符串名（导出用），与变体名逐字一致。
+    pub fn name(self) -> &'static str {
+        match self {
+            TimelineKind::StateChange => "StateChange",
+            TimelineKind::Scheduled => "Scheduled",
+            TimelineKind::StepStarted => "StepStarted",
+            TimelineKind::StepFinished => "StepFinished",
+            TimelineKind::Artifact => "Artifact",
+            TimelineKind::ModeChanged => "ModeChanged",
+            TimelineKind::ApprovalRequested => "ApprovalRequested",
+            TimelineKind::ApprovalDecided => "ApprovalDecided",
+            TimelineKind::QuotaChecked => "QuotaChecked",
+            TimelineKind::Finished => "Finished",
+            TimelineKind::NetEvent => "NetEvent",
+        }
+    }
+}
+
 /// 时间线事件。
 #[derive(Debug, Clone, PartialEq)]
 pub struct TimelineEvent {
     /// 递增序号。
     pub seq: u64,
-    /// 相对 Task 创建的单调纳秒（可复现）。
+    /// `Clock::monotonic_ns()` 的**绝对单调纳秒**（D-05，非相对创建）。
     pub t_mono_ns: u64,
-    /// 墙钟毫秒；冻结时钟下为 `None`（不可复现）。
+    /// 墙钟毫秒；**M5 恒为 `None`**（导出格式 v1 的预留位）。
     pub wall_ms: Option<u64>,
     /// 事件类型。
     pub kind: TimelineKind,
     /// 事件数据（JSON 形态）。
     pub data: Value,
+}
+
+/// 产物是否可以保留内容，还是因超限只记摘要。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactDisposition {
+    /// 未超限：保留完整内容。
+    Keep,
+    /// 已超限：只记摘要，不存内容。
+    SummaryOnly,
 }
 
 /// 时间线。
@@ -63,7 +94,7 @@ pub struct Timeline {
     events: Vec<TimelineEvent>,
     /// 产物保留策略。
     policy: TimelinePolicy,
-    /// 已累计的产物字节数（A8 消费）。
+    /// 已累计的产物字节数。
     artifact_bytes: u64,
 }
 
@@ -110,6 +141,21 @@ impl Timeline {
     pub fn artifact_bytes(&self) -> u64 {
         self.artifact_bytes
     }
+
+    /// 记录一个即将写入的产物字节数，返回其内容处置方式。
+    ///
+    /// 累计字节数超过 `max_artifact_bytes` 且策略要求丢弃时，返回
+    /// [`ArtifactDisposition::SummaryOnly`]；否则返回 [`ArtifactDisposition::Keep`]。
+    /// 判定是**纯的累计**：同一序列调用两次得到相同结论。
+    pub fn note_artifact(&mut self, bytes: u64) -> ArtifactDisposition {
+        self.artifact_bytes = self.artifact_bytes.saturating_add(bytes);
+        if self.policy.drop_payload_when_exceeded && self.artifact_bytes > self.policy.max_artifact_bytes {
+            ArtifactDisposition::SummaryOnly
+        } else {
+            ArtifactDisposition::Keep
+        }
+    }
+
 }
 
 #[cfg(test)]
@@ -136,7 +182,6 @@ mod tests {
         assert_eq!(TimelineKind::ApprovalDecided as u16, 8);
         assert_eq!(TimelineKind::QuotaChecked as u16, 11, "9 / 10 是保留空号");
         assert_eq!(TimelineKind::NetEvent as u16, 13);
-        // 编译期事实：C-16 要求 M5 没有升级类变体，这里防回归。
         let names = [
             TimelineKind::StateChange,
             TimelineKind::Scheduled,
@@ -153,5 +198,46 @@ mod tests {
         let dump = format!("{names:?}");
         assert!(!dump.contains("Elevated") && !dump.contains("Demoted"));
         assert_eq!(names.len(), 11, "M5 只有 11 个时间线事件类型");
+    }
+
+    #[test]
+    fn 导出为固定键序的数组且冻结时间逐条相等() {
+        let mut a = Timeline::default();
+        let mut b = Timeline::default();
+        for timeline in [&mut a, &mut b] {
+            let mut data = Value::object();
+            data.insert("from", Value::String("Created".to_string()));
+            data.insert("to", Value::String("Queued".to_string()));
+            timeline.push(TimelineKind::StateChange, data, 1_700_000_000_000_000_000, None);
+        }
+        let ja = zl_json::to_string(&a.export());
+        let jb = zl_json::to_string(&b.export());
+        assert_eq!(ja, jb, "同一冻结输入导出必须逐条相等（D-04 ③）");
+        let parsed: Vec<Value> = match a.export() {
+            Value::Array(v) => v,
+            _ => panic!("导出必须是数组"),
+        };
+        let entry = &parsed[0];
+        assert_eq!(entry.get("seq"), Some(&Value::Int(0)));
+        assert_eq!(entry.get("t_mono_ns"), Some(&Value::Int(1_700_000_000_000_000_000)));
+        assert_eq!(entry.get("wall_ms"), Some(&Value::Null));
+        assert_eq!(entry.get("kind"), Some(&Value::String("StateChange".to_string())));
+    }
+
+    #[test]
+    fn 产物超限时只记摘要() {
+        let policy = TimelinePolicy { max_artifact_bytes: 100, drop_payload_when_exceeded: true };
+        let mut timeline = Timeline::new(policy);
+        assert_eq!(timeline.note_artifact(60), ArtifactDisposition::Keep);
+        assert_eq!(timeline.note_artifact(40), ArtifactDisposition::Keep, "恰好等于上限仍保留");
+        assert_eq!(timeline.note_artifact(1), ArtifactDisposition::SummaryOnly, "越过上限只记摘要");
+        assert_eq!(timeline.artifact_bytes(), 101);
+    }
+
+    #[test]
+    fn 不丢弃策略下超限仍保留内容() {
+        let policy = TimelinePolicy { max_artifact_bytes: 10, drop_payload_when_exceeded: false };
+        let mut timeline = Timeline::new(policy);
+        assert_eq!(timeline.note_artifact(1000), ArtifactDisposition::Keep);
     }
 }

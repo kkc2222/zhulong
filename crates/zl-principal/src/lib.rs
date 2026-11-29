@@ -30,8 +30,14 @@ pub mod approval;
 pub mod ids;
 pub mod policy;
 
-pub use approval::ApprovalKind;
+pub use approval::{
+    ApprovalError, ApprovalKind, ApprovalLog, ApprovalOutcome, ApprovalRecord, ApprovalRequest,
+    Denied, verify_approval,
+};
 pub use ids::{ApprovalId, NetworkContextId};
+pub use policy::{
+    decide, ActionRequest, Capability, Decision, DenyReason, Grant, Scope, TaskRef,
+};
 pub use policy::{ElevationPolicy, TaskPolicy};
 
 use std::collections::HashMap;

@@ -22,11 +22,15 @@ dependencies = [
  "zl-dom",
  "zl-geom",
  "zl-html",
+ "zl-json",
 ]
 
 [[package]]
 name = "zl-dom"
 version = "0.1.0"
+dependencies = [
+ "zl-json",
+]
 
 [[package]]
 name = "zl-engine"
@@ -78,6 +82,7 @@ dependencies = [
  "zl-dom",
  "zl-geom",
  "zl-html",
+ "zl-json",
  "zl-text",
 ]
 
