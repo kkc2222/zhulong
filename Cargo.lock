@@ -121,6 +121,16 @@ name = "zl-principal"
 version = "0.1.0"
 
 [[package]]
+name = "zl-task"
+version = "0.1.0"
+dependencies = [
+ "zl-engine",
+ "zl-json",
+ "zl-principal",
+ "zl-text",
+]
+
+[[package]]
 name = "zl-text"
 version = "0.1.0"
 dependencies = [

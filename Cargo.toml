@@ -17,6 +17,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 zl-json = { path = "crates/zl-json" }
+zl-task = { path = "crates/zl-task" }
 zl-geom = { path = "crates/zl-geom" }
 zl-dom = { path = "crates/zl-dom" }
 zl-html = { path = "crates/zl-html" }
