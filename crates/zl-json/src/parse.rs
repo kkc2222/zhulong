@@ -209,14 +209,18 @@ impl<'a> Parser<'a> {
     /// 读取恰好四位十六进制数字。
     fn parse_hex4(&mut self) -> Result<u16, ParseError> {
         let start = self.pos;
-        let end = start + 4;
-        if end > self.text.len() {
+        let end = start.saturating_add(4);
+        // 先按**字节**取区间并校验：`start + 4` 可能落在多字节 UTF-8 字符内部，
+        // 直接切 &str 会 panic；`[u8]::get` 越界只返回 None。
+        let Some(bytes) = self.text.as_bytes().get(start..end) else {
             return Err(self.error_at(start, "\\u 转义需要四位十六进制数字"));
-        }
-        let digits = &self.text[start..end];
-        if !digits.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        };
+        if !bytes.iter().all(|byte| byte.is_ascii_hexdigit()) {
             return Err(self.error_at(start, "\\u 转义含有非十六进制字符"));
         }
+        // 四位 ASCII 十六进制各占一个字节，`start` 又是解析器维持的字符边界，
+        // 因此到这里切 `&str` 一定不会 panic。
+        let digits = &self.text[start..end];
         self.pos = end;
         u16::from_str_radix(digits, 16)
             .map_err(|_| self.error_at(start, "\\u 转义数值非法"))

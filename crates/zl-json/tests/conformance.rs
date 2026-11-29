@@ -300,3 +300,47 @@ fn 解析错误实现标准错误特征() {
     fn assert_error<T: std::error::Error + Send + Sync>() {}
     assert_error::<ParseError>();
 }
+
+// ---------------- 畸形 \\u 转义的 UTF-8 边界回归 ----------------
+
+/// 用 `catch_unwind` 显式锁住「畸形输入返回 Err 而不是 panic」。
+fn 不崩溃解析(text: &str) -> Result<Value, ParseError> {
+    std::panic::catch_unwind(|| parse(text)).expect("解析畸形输入不应 panic")
+}
+
+#[test]
+fn u_转义后紧跟两字节字符返回错误不崩溃() {
+    // é 占 2 字节，`start + 4` 会落进后面的字符内部。
+    assert!(matches!(不崩溃解析("\"\\ué你\""), Err(ParseError::Syntax { .. })));
+}
+
+#[test]
+fn u_转义后紧跟三字节字符返回错误不崩溃() {
+    // QA 的复现输入：`\u` 后直接跟中文。
+    assert!(matches!(不崩溃解析("\"\\u你你好\""), Err(ParseError::Syntax { .. })));
+}
+
+#[test]
+fn u_转义后紧跟四字节字符返回错误不崩溃() {
+    // 一位合法十六进制后出现 4 字节 emoji，`start + 4` 落在 emoji 内部。
+    assert!(matches!(不崩溃解析("\"\\ua🌏x\""), Err(ParseError::Syntax { .. })));
+}
+
+#[test]
+fn u_转义后字符串提前结束返回错误不崩溃() {
+    assert!(matches!(不崩溃解析("\"\\u\""), Err(ParseError::Syntax { .. })));
+    assert!(matches!(不崩溃解析("\"\\u1\""), Err(ParseError::Syntax { .. })));
+    assert!(matches!(不崩溃解析("\"\\u123\""), Err(ParseError::Syntax { .. })));
+}
+
+#[test]
+fn 高位代理后跟多字节字符返回错误不崩溃() {
+    assert!(matches!(不崩溃解析("\"\\uD83D你\""), Err(ParseError::Syntax { .. })));
+    assert!(matches!(不崩溃解析("\"\\uD83D🌏\""), Err(ParseError::Syntax { .. })));
+}
+
+#[test]
+fn 合法代理对仍可正常解析() {
+    // 回归修复没有削弱正常路径。
+    assert_eq!(不崩溃解析("\"\\uD83D\\uDE00\"").unwrap(), Value::String("\u{1F600}".to_string()));
+}
