@@ -57,6 +57,10 @@ name = "zl-inflate"
 version = "0.1.0"
 
 [[package]]
+name = "zl-json"
+version = "0.1.0"
+
+[[package]]
 name = "zl-kernel"
 version = "0.1.0"
 dependencies = [

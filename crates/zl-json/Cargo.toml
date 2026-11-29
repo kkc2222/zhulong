@@ -1,0 +1,12 @@
+[package]
+name = "zl-json"
+description = "Zhulong 浏览器内核 - 零依赖自研 JSON 编解码（确定性写出）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true
