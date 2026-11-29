@@ -294,6 +294,43 @@ mod backend {
         Ok(status)
     }
 
+    /// 再读一段握手数据追加到 `pending`；对端提前关闭视为错误。
+    fn read_handshake_bytes(
+        tcp: &mut TcpStream,
+        pending: &mut Vec<u8>,
+    ) -> Result<(), PlatformError> {
+        let mut chunk = [0u8; HANDSHAKE_CHUNK];
+        let count = tcp.read(&mut chunk).map_err(|e| PlatformError::Io(e.to_string()))?;
+        if count == 0 {
+            return Err(PlatformError::Io("TLS 握手期间连接被对端关闭".to_string()));
+        }
+        pending.extend_from_slice(&chunk[..count]);
+        Ok(())
+    }
+
+    /// 取出 `pending` 中所有完整的 TLS 记录，没收全的尾部留在原处。
+    ///
+    /// 一次 TCP 读常常只拿到半条证书记录；ISC 只接受完整记录，喂半条会被
+    /// 判成非法 token。记录头固定 5 字节（类型 1 + 版本 2 + 长度 2），
+    /// 长度不含头。
+    fn take_complete_records(pending: &mut Vec<u8>) -> Vec<u8> {
+        let mut end = 0usize;
+        while end + 5 <= pending.len() {
+            let payload = u16::from_be_bytes([pending[end + 3], pending[end + 4]]) as usize;
+            let record_end = end + 5 + payload;
+            if record_end > pending.len() {
+                break;
+            }
+            end = record_end;
+        }
+        if end == 0 {
+            return Vec::new();
+        }
+        let complete = pending[..end].to_vec();
+        pending.drain(..end);
+        complete
+    }
+
     /// 完成握手的加密流；明文与密文各自暂存，避免 `Read` 只返回半条记录。
     pub struct SchannelStream {
         tcp: TcpStream,
@@ -641,24 +678,33 @@ mod backend {
             let mut context = SecHandle { lower: 0, upper: 0 };
             let mut pending: Vec<u8> = Vec::new();
             let mut output: Vec<u8> = Vec::new();
+            let mut first = true;
             loop {
-                let input = if pending.is_empty() { None } else { Some(pending.as_slice()) };
-                let status = handshake_step(&mut credential, &mut context, &target, input, &mut output)?;
+                let input = if first {
+                    // 第一步没有服务器输入：让 SSPI 产出 ClientHello。
+                    first = false;
+                    None
+                } else {
+                    // 只喂完整记录；残帧留在 pending 里，读够后下一次再拼。
+                    loop {
+                        let complete = take_complete_records(&mut pending);
+                        if !complete.is_empty() {
+                            break Some(complete);
+                        }
+                        read_handshake_bytes(&mut tcp, &mut pending)?;
+                    }
+                };
+                let status = handshake_step(
+                    &mut credential, &mut context, &target, input.as_deref(), &mut output,
+                )?;
                 if !output.is_empty() {
                     tcp.write_all(&output).map_err(|e| PlatformError::Io(e.to_string()))?;
                     output.clear();
                 }
                 match status {
                     SEC_E_OK => break,
-                    SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE => {
-                        pending.clear();
-                        let mut chunk = [0u8; HANDSHAKE_CHUNK];
-                        let count = tcp.read(&mut chunk).map_err(|e| PlatformError::Io(e.to_string()))?;
-                        if count == 0 {
-                            return Err(PlatformError::Io("TLS 握手期间连接被对端关闭".to_string()));
-                        }
-                        pending.extend_from_slice(&chunk[..count]);
-                    }
+                    SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE
+                    | SEC_E_INCOMPLETE_MESSAGE => continue,
                     other => return Err(status_error(other, "TLS 握手")),
                 }
             }

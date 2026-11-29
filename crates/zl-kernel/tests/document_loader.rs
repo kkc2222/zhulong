@@ -116,10 +116,18 @@ fn 不支持的协议会被拒绝() {
 
 #[test]
 fn https_会被认成暂不支持而不是失败() {
-    // 内核还没有 TLS：这是能力边界，不是网络故障，两者的提示必须分开。
+    // 错误分类护栏：没有 TLS 后端是能力边界（Unsupported），不是网络故障
+    // （Network），两者提示必须分开。生产上下文现在默认已装上平台 TLS 后端，
+    // 这里显式换回一个无后端的客户端，专门校验这条边界——既不依赖真实网络，
+    // 也不依赖当前平台是否具备 SChannel。
     let mut kernel = Kernel::new();
     let human = kernel.human();
     let context = kernel.create_context(&human, "默认").expect("应当能创建上下文");
+    let shared = kernel.context(context).expect("应当能取到上下文");
+    {
+        let mut guard = shared.lock().expect("锁不该中毒");
+        guard.set_client(zl_net::http::HttpClient::new());
+    }
     let error = kernel.load(context, "https://example.com/").unwrap_err();
     assert!(matches!(error, LoadError::Unsupported { .. }), "实际是：{error}");
     assert!(error.to_string().contains("暂不支持"), "{error}");

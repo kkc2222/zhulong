@@ -300,7 +300,11 @@ impl NetworkContext {
             log: NetEventLog::default(),
             traffic: TrafficStats::default(),
             clock: Arc::new(SystemClock),
-            client: HttpClient::new(),
+            // 生产请求走的就是这个 client：显式装上平台默认的 TLS 后端
+            // （Windows 为 SChannel，按系统信任链校验服务器证书），否则 https
+            // 一律报 Unsupported。这里显式注入，不改变 HttpClient::new()
+            // 默认「无后端」的语义；非 Windows 上后端是恒返回 Unsupported 的桩。
+            client: HttpClient::new().set_tls_provider(zl_net::tls::provider()),
             final_urls: HashMap::new(),
             destroyed: false,
         }
