@@ -116,8 +116,14 @@ fn run() -> Result<(), String> {
         }
         "render" => render(&location, &options, &choice),
         "dom" => {
-            let page = load_local(&location, width, height, choice.engine.as_ref())?;
-            println!("{:?}", page.dom());
+            // E05：DOM 只依赖解析与样式，走 L0 路径即可；布局不触碰 DOM，
+            // 因此输出与原先经 Page 的路径逐字节一致，但不付布局与绘制的代价。
+            let Location::File(path) = &location else {
+                return Err(format!("这个命令暂不支持 URL（只支持本地文件）：{}", location.display()));
+            };
+            let bytes = std::fs::read(path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
+            let styled = zl_engine::StyledDocument::load(&bytes, zhulong::viewport(width, height));
+            println!("{:?}", styled.dom());
             Ok(())
         }
         "layout" => {
