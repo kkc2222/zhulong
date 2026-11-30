@@ -11,6 +11,15 @@ zl-netctx.workspace = true
 zl-principal.workspace = true
 zl-platform.workspace = true
 
+# 仅测试用（QA 独立验收 A8/A9/A10 的集成向量）。**不进入生产依赖图**：
+# zl-kernel 的生产依赖仍然是上面 4 项，zl-task 的生产依赖仍然是 4 项。
+[dev-dependencies]
+zl-task.workspace = true
+zl-paint.workspace = true
+zl-dom.workspace = true
+zl-geom.workspace = true
+zl-json.workspace = true
+
 # 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 [lints]
 workspace = true

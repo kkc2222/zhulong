@@ -68,10 +68,15 @@ version = "0.1.0"
 name = "zl-kernel"
 version = "0.1.0"
 dependencies = [
+ "zl-dom",
+ "zl-geom",
+ "zl-json",
  "zl-net",
  "zl-netctx",
+ "zl-paint",
  "zl-platform",
  "zl-principal",
+ "zl-task",
 ]
 
 [[package]]
