@@ -23,13 +23,14 @@ pub mod styled;
 // 产物类型再导出：下游只依赖 zl-engine 就能拿到全部快照类型，无需再拽进整条渲染栈。
 pub use zl_css::{Style, StyleTree};
 pub use zl_dom::{Dom, NodeId, NodeKind};
+// 产物句柄的几何类型也在这里统一再导出：下游只依赖 zl-engine 即可描述产物（C-04）。
+pub use zl_geom::{Color, Rect};
 pub use zl_layout::{Fragment, FragmentKind, LayoutTree};
 pub use zl_paint::Canvas;
 
 pub use paint::{content_size, hit_test, paint_styled};
 pub use styled::StyledDocument;
 
-use zl_geom::{Color, Rect};
 use zl_layout::layout_incremental;
 use zl_paint::paint_tree_region;
 use zl_text::{PixelSink, TextEngine};

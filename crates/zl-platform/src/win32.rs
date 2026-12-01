@@ -14,9 +14,11 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
+use std::process::{Child, Command};
 use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
+use super::quota::{Job, JobLimits, ProcessMemory, QuotaBackend};
 use super::traits::{EventSource, PlatformError, WindowBackend};
 use super::{Cursor, Event, Key};
 use zl_paint::Canvas;
@@ -142,6 +144,88 @@ struct BitmapInfo {
     colors: [u32; 1],
 }
 
+/// `FILETIME`：自 1601-01-01 起的 100 纳秒 tick 数。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct FileTime {
+    low: u32,
+    high: u32,
+}
+
+impl FileTime {
+    /// 转为 100 纳秒 tick 数。
+    fn ticks(self) -> u64 {
+        (u64::from(self.high) << 32) | u64::from(self.low)
+    }
+}
+
+/// `IO_COUNTERS`（作业扩展限额结构的一部分）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+/// `JOBOBJECT_BASIC_LIMIT_INFORMATION`。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct JobBasicLimit {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    per_process_priority_class: i32,
+    scheduling_class: i32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    limit_flags: u32,
+    ui_restrictions: u32,
+}
+
+/// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`（信息类 9）。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct JobExtendedLimit {
+    basic: JobBasicLimit,
+    io: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory: usize,
+    peak_job_memory: usize,
+}
+
+/// `PROCESS_MEMORY_COUNTERS`。
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+struct ProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_nonpaged_pool_usage: usize,
+    quota_nonpaged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`。
+const JOB_LIMIT_KILL_ON_CLOSE: u32 = 0x0000_2000;
+/// `JOB_OBJECT_LIMIT_JOB_MEMORY`。
+const JOB_LIMIT_JOB_MEMORY: u32 = 0x0000_0200;
+/// `JOB_OBJECT_LIMIT_JOB_TIME`。
+const JOB_LIMIT_JOB_TIME: u32 = 0x0000_0004;
+/// `JobObjectExtendedLimitInformation`。
+const JOB_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+/// `PROCESS_SET_QUOTA | PROCESS_TERMINATE`。
+const PROCESS_QUOTA_TERMINATE_ACCESS: u32 = 0x0100 | 0x0002;
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(class: *const WndClassEx) -> u16;
@@ -180,6 +264,37 @@ extern "system" {
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> Handle;
     fn GetLastError() -> u32;
+    fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
+    fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, length: u32) -> i32;
+    fn QueryInformationJobObject(
+        job: Handle,
+        class: i32,
+        info: *mut c_void,
+        length: u32,
+        needed: *mut u32,
+    ) -> i32;
+    fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+    fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+    fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> Handle;
+    fn GetCurrentThread() -> Handle;
+    fn GetCurrentProcess() -> Handle;
+    fn GetThreadTimes(
+        thread: Handle,
+        created: *mut FileTime,
+        exited: *mut FileTime,
+        kernel: *mut FileTime,
+        user: *mut FileTime,
+    ) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
+}
+
+#[link(name = "psapi")]
+extern "system" {
+    fn GetProcessMemoryInfo(
+        process: Handle,
+        counters: *mut ProcessMemoryCounters,
+        length: u32,
+    ) -> i32;
 }
 
 /// 窗口过程可以读到的那部分状态。它被 [`Window`] 独占持有，窗口过程通过
@@ -592,5 +707,281 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
             }
             _ => DefWindowProcW(window, code, w, l),
         }
+    }
+}
+
+/// Win32 配额后端（L3 实现，受 unsafe 白名单保护）。
+pub struct Win32Quota;
+
+/// 后端单例，供 `quota_backend()` 返回 `'static` 引用。
+pub const QUOTA_BACKEND: Win32Quota = Win32Quota;
+
+impl QuotaBackend for Win32Quota {
+    fn thread_cpu_time(&self) -> Option<Duration> {
+        let mut created = FileTime::default();
+        let mut exited = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        // SAFETY: `GetCurrentThread` 返回伪句柄，无需关闭；四个输出参数都是本函数栈上的
+        // 有效 `FileTime`，`GetThreadTimes` 只在成功时写入它们。
+        let ok = unsafe {
+            GetThreadTimes(
+                GetCurrentThread(),
+                &mut created,
+                &mut exited,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let ticks = kernel.ticks().saturating_add(user.ticks());
+        Some(Duration::from_nanos(ticks.saturating_mul(100)))
+    }
+
+    fn process_memory(&self) -> Option<ProcessMemory> {
+        let mut counters = ProcessMemoryCounters::default();
+        counters.cb = size_of::<ProcessMemoryCounters>() as u32;
+        // SAFETY: `GetCurrentProcess` 返回伪句柄，无需关闭；计数器是栈上的有效缓冲区，
+        // `cb` 已设为结构大小；`GetProcessMemoryInfo` 只在该缓冲区内写入。
+        let ok = unsafe {
+            GetProcessMemoryInfo(
+                GetCurrentProcess(),
+                &mut counters,
+                counters.cb,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        Some(ProcessMemory {
+            working_set: counters.working_set_size as u64,
+            private_bytes: counters.pagefile_usage as u64,
+        })
+    }
+
+    fn create_job(&self, limits: JobLimits) -> Result<Box<dyn Job>, PlatformError> {
+        // SAFETY: `CreateJobObjectW` 的两个参数都为空（默认安全描述符、无名作业），
+        // 不访问调用方内存；返回的句柄由 `Win32Job` 独占并在 `Drop` 中关闭。
+        let handle = unsafe { CreateJobObjectW(null_mut(), null()) };
+        if handle.is_null() {
+            return Err(PlatformError::Io("创建 Job Object 失败".to_string()));
+        }
+        let mut info = JobExtendedLimit::default();
+        info.basic.limit_flags = 0;
+        if limits.kill_on_job_close {
+            info.basic.limit_flags |= JOB_LIMIT_KILL_ON_CLOSE;
+        }
+        if let Some(bytes) = limits.max_memory_bytes {
+            info.job_memory_limit = bytes as usize;
+            info.basic.limit_flags |= JOB_LIMIT_JOB_MEMORY;
+        }
+        if let Some(cpu) = limits.max_cpu_time {
+            // Win32 的作业 CPU 限额单位是 100 纳秒。
+            info.basic.per_job_user_time_limit = (cpu.as_nanos() / 100) as i64;
+            info.basic.limit_flags |= JOB_LIMIT_JOB_TIME;
+        }
+        // SAFETY: `handle` 是本函数刚创建的有效作业句柄；`info` 是栈上的有效结构，
+        // 长度参数与 `size_of` 一致，系统只按该结构签名写入/读取。
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JOB_EXTENDED_LIMIT_INFORMATION,
+                &info as *const JobExtendedLimit as *const c_void,
+                size_of::<JobExtendedLimit>() as u32,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `handle` 是本函数创建的作业句柄，尚未交给其它所有者；设置失败后
+            // 必须关闭，避免句柄泄漏。
+            unsafe {
+                CloseHandle(handle);
+            }
+            return Err(PlatformError::Io("设置 Job Object 限额失败".to_string()));
+        }
+        Ok(Box::new(Win32Job { handle, kill_on_close: limits.kill_on_job_close }))
+    }
+}
+
+/// Win32 作业句柄。
+pub struct Win32Job {
+    /// 内核对象句柄。
+    handle: Handle,
+    /// 关句柄时是否连带终止作业内进程。
+    kill_on_close: bool,
+}
+
+// SAFETY: 句柄由本类型独占持有，所有使用都经过 `&self` / `&mut self` 的独占借用；
+// 关闭只发生在 `Drop` 里，不会与其它线程上的使用并发。
+unsafe impl Send for Win32Job {}
+
+impl Job for Win32Job {
+    fn terminate(&mut self) -> Result<(), PlatformError> {
+        // SAFETY: `self.handle` 在本类型存活期间有效；`TerminateJobObject` 只作用于
+        // 这个作业里的进程，退出码 1 是普通失败码。
+        let ok = unsafe { TerminateJobObject(self.handle, 1) };
+        if ok == 0 {
+            Err(PlatformError::Io("终止 Job Object 失败".to_string()))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn peak_memory(&self) -> Option<u64> {
+        let mut info = JobExtendedLimit::default();
+        // SAFETY: `self.handle` 有效；`info` 是栈上的有效结构，长度与 `size_of` 一致；
+        // 查询只写入该结构，不读取调用方传入的其它地址。
+        let ok = unsafe {
+            QueryInformationJobObject(
+                self.handle,
+                JOB_EXTENDED_LIMIT_INFORMATION,
+                &mut info as *mut JobExtendedLimit as *mut c_void,
+                size_of::<JobExtendedLimit>() as u32,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            None
+        } else {
+            Some(info.peak_job_memory as u64)
+        }
+    }
+
+    fn spawn(&mut self, command: &mut Command) -> Result<Child, PlatformError> {
+        let child = command.spawn().map_err(|error| {
+            PlatformError::Io(format!("拉起子进程失败：{error}"))
+        })?;
+        // SAFETY: `child.id()` 是本进程内真实存在的进程号；返回的进程句柄由局部变量
+        // 独占，挂载完成后立即用 `CloseHandle` 关闭，不泄漏给其它所有者。
+        let process = unsafe {
+            OpenProcess(PROCESS_QUOTA_TERMINATE_ACCESS, 0, child.id())
+        };
+        if process.is_null() {
+            let mut child = child;
+            let _ = child.kill();
+            return Err(PlatformError::Io("打开子进程句柄失败".to_string()));
+        }
+        // SAFETY: `self.handle` 与 `process` 都是本函数持有的有效句柄，函数只读取
+        // 它们的值并把进程登记进作业，不会解引用任何指针。
+        let ok = unsafe { AssignProcessToJobObject(self.handle, process) };
+        // SAFETY: `GetLastError` 无参数、只读线程局部错误码，且不写任何内存。
+        let code = if ok == 0 { unsafe { GetLastError() } } else { 0 };
+        // SAFETY: `process` 是本函数刚打开且尚未转移所有权的句柄，无论挂载成功与否
+        // 都必须关闭。
+        unsafe {
+            CloseHandle(process);
+        }
+        if ok == 0 {
+            let mut child = child;
+            let _ = child.kill();
+            return Err(PlatformError::Io(format!(
+                "把子进程放进 Job Object 失败（错误码 {code}）"
+            )));
+        }
+        Ok(child)
+    }
+}
+
+impl Drop for Win32Job {
+    fn drop(&mut self) {
+        if self.kill_on_close {
+            // SAFETY: `self.handle` 在 `Drop` 开始时仍然有效；终止作业是幂等的，
+            // 之后紧跟着关闭同一个句柄。
+            unsafe {
+                TerminateJobObject(self.handle, 1);
+            }
+        }
+        // SAFETY: `self.handle` 由本类型独占，关闭之后不会再被使用。
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    use std::time::Duration as TestDuration;
+
+    /// 嵌套作业宿主拒绝再次挂载时返回的错误码。
+    const ERROR_ACCESS_DENIED: u32 = 5;
+
+    /// 子进程分支助手：只有父进程设置了环境变量时才真的睡 30 秒。
+    ///
+    /// 父测试用 `--exact` 只跑这一个测试，避免递归拉起整份测试二进制。
+    #[test]
+    fn __quota_子进程睡眠助手__() {
+        if std::env::var_os("ZL_QUOTA_CHILD").is_none() {
+            return;
+        }
+        std::thread::sleep(TestDuration::from_secs(30));
+    }
+
+    #[test]
+    fn 忙循环后线程_cpu_时间单调不减且大于零() {
+        let first = QUOTA_BACKEND.thread_cpu_time().expect("Windows 应当提供线程 CPU 时间");
+        let mut sum: u64 = 0;
+        for index in 0..10_000_000u64 {
+            sum = sum.wrapping_add(index.rotate_left(7));
+        }
+        assert!(sum != 0 || sum == 0, "编译器不得消除忙循环");
+        let second = QUOTA_BACKEND.thread_cpu_time().expect("Windows 应当提供线程 CPU 时间");
+        assert!(second >= first, "CPU 时间不能倒退：{first:?} → {second:?}");
+        assert!(second > TestDuration::ZERO, "忙循环后 CPU 时间必须大于零");
+    }
+
+    #[test]
+    fn 进程内存估算可读() {
+        let memory = QUOTA_BACKEND.process_memory().expect("Windows 应当提供进程内存估算");
+        assert!(memory.working_set > 0);
+    }
+
+    #[test]
+    fn win32_后端可以创建并丢弃作业对象() {
+        let job = QUOTA_BACKEND.create_job(JobLimits::default()).expect("应当能创建作业");
+        drop(job);
+    }
+
+    #[test]
+    fn 空作业可以安全终止多次() {
+        let mut job = QUOTA_BACKEND.create_job(JobLimits::default()).expect("应当能创建作业");
+        assert!(job.terminate().is_ok());
+        assert!(job.terminate().is_ok(), "终止空作业应当幂等");
+    }
+
+    #[test]
+    fn 作业终止后子进程在一秒内退出() {
+        let mut job = QUOTA_BACKEND.create_job(JobLimits::default()).expect("应当能创建作业");
+        let executable = std::env::current_exe().expect("需要当前测试程序路径");
+        let mut command = Command::new(executable);
+        command
+            .env("ZL_QUOTA_CHILD", "1")
+            .args([
+                "--exact",
+                "win32::quota_tests::__quota_子进程睡眠助手__",
+                "--nocapture",
+            ]);
+        let mut child = match job.spawn(&mut command) {
+            Ok(child) => child,
+            Err(PlatformError::Io(message)) if message.contains(&format!("错误码 {ERROR_ACCESS_DENIED}")) => {
+                // 架构 §8.8：环境不满足时跳过而不是失败。测试运行器本身被放进
+                // 禁止嵌套的 Job 时，Windows 会拒绝再次挂载子进程。
+                println!("当前作业宿主禁止嵌套 Job，跳过子进程终止用例：{message}");
+                return;
+            }
+            Err(error) => panic!("应当能挂载子进程：{error}"),
+        };
+        assert!(child.try_wait().expect("应当能查询子进程状态").is_none(), "子进程应当在睡眠中");
+        job.terminate().expect("应当能终止作业");
+        let mut exited = false;
+        for _ in 0..100 {
+            if child.try_wait().expect("应当能查询子进程状态").is_some() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(TestDuration::from_millis(10));
+        }
+        assert!(exited, "终止后 1 秒内子进程必须退出");
     }
 }

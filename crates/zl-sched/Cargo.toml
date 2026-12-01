@@ -1,0 +1,22 @@
+[package]
+name = "zl-sched"
+description = "Zhulong 浏览器内核：任务调度（就绪队列 / 配额判定 / 步执行器）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-task.workspace = true
+zl-principal.workspace = true
+zl-platform.workspace = true
+zl-json.workspace = true
+zl-text.workspace = true
+
+# 仅用于 E13 验收：复用全项目唯一的 `Clock`，避免测试里再造一个同名 trait。
+# 生产代码不依赖它，因此不构成 L4 → L3 的反向依赖。
+[dev-dependencies]
+zl-netctx.workspace = true
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true

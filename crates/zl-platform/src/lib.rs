@@ -24,12 +24,16 @@ use zl_paint::Canvas;
 
 pub mod font;
 pub mod path;
+pub mod quota;
 pub mod schannel;
 pub mod traits;
+pub mod window_set;
 
 pub use font::{FontLocator, SystemFontLocator};
 pub use path::{data_dir, file_url_to_path, path_to_file_url, FileUrlParts, PathError};
+pub use quota::{Job, JobLimits, JobObject, ProcessMemory, QuotaBackend, UnsupportedQuota};
 pub use traits::{EventQueue, EventSink, EventSource, PlatformError, WindowBackend};
+pub use window_set::WindowSet;
 
 /// 鼠标指针形状。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +189,21 @@ fn open_platform_window(
     #[cfg(not(windows))]
     {
         stub::Window::open(title, width, height).map(|window| Box::new(window) as Box<dyn WindowBackend>)
+    }
+}
+
+/// 按平台挑一个配额后端。
+///
+/// **这是配额能力的唯一平台分支点**，与 [`open_platform_window`] 同构：
+/// 安全抽象层 [`quota`] 只认 trait，不认具体系统 API。
+pub(crate) fn quota_backend() -> &'static dyn QuotaBackend {
+    #[cfg(windows)]
+    {
+        &win32::QUOTA_BACKEND
+    }
+    #[cfg(not(windows))]
+    {
+        &quota::UNSUPPORTED_QUOTA
     }
 }
 

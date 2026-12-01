@@ -131,6 +131,18 @@ name = "zl-principal"
 version = "0.1.0"
 
 [[package]]
+name = "zl-sched"
+version = "0.1.0"
+dependencies = [
+ "zl-json",
+ "zl-netctx",
+ "zl-platform",
+ "zl-principal",
+ "zl-task",
+ "zl-text",
+]
+
+[[package]]
 name = "zl-task"
 version = "0.1.0"
 dependencies = [

@@ -15,6 +15,7 @@
 
 pub mod action;
 pub mod budget;
+pub mod document;
 pub mod export;
 pub mod id;
 pub mod level;
@@ -25,6 +26,7 @@ pub mod timeline;
 
 pub use action::{classify, Action, ActionClass};
 pub use budget::{Budget, QuotaKind, Usage};
+pub use document::{Document, DocumentError, GeometryView, LevelChange};
 pub use export::{export_task, Artifact, ArtifactKind, ExportError, ExportFile, TaskExport};
 pub use id::{DocId, IdAllocator, TaskId};
 pub use level::{ElevationReason, Mode, RenderLevel};
