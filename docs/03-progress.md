@@ -9,7 +9,7 @@
 | 当前 HEAD | `fefba3c`（M5 批次 A 修编译错误）；文档提交见 `git log -1` |
 | 远程 | `origin/main` 落后 **11 个提交**（`2bf03e0`~`fefba3c`，尚未推送）；M4 代码亦未推送 |
 | 全量测试基线 | **1482 通过 / 0 失败 / 3 忽略**（`cargo test --workspace --offline` 运行时实测，2026-12-02 主理人独立求和，与工程师自报一致；M4 基线 1102，净增 380） |
-| 里程碑 | **M0–M4 完成**；**M5 批次 A（E01–E10）代码齐、QA Round 2 回归中**；批次 B/C 与 M6–M9 未开工 |
+| 里程碑 | **M0–M4 完成**；**M5 批次 A（E01–E10）已结项**（QA Round 2 `ROUTE: NoOne`）；批次 B（E10–E13）开发中；批次 C 与 M6–M9 未开工 |
 | 依赖 | 15 个自有 crate，**零第三方依赖**（`Cargo.lock` 里 `source =` 0 行） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（11 处）与 `zl-platform/src/schannel.rs`（12 处，每处带 `// SAFETY:`）；M4 未新增任何 unsafe |
 
@@ -147,7 +147,7 @@
 | 编译 | `cargo test --workspace --offline --no-run` 零错误（`fefba3c` 修复 429 残留后） |
 | 依赖 | `Cargo.lock` 17 包、`source =` **0 行**：零第三方依赖成立 |
 | `unsafe` | 仍仅 `zl-platform/src/{win32,schannel}.rs` 白名单内，未新增 |
-| 终验缺陷 | D-1（时间刻度 7_000→7_000_000 ns）、D-2（恒真式→真覆盖验证）、护栏过强三项已修；QA Round 2 归回待判 |
+| 终验缺陷 | D-1（时间刻度 7_000→7_000_000 ns）、D-2（恒真式→真覆盖验证）、护栏过强三项已修；**QA Round 2 判 `ROUTE: NoOne`，批次 A 结项**（判定基于代码审阅 + 三方实测，未做变异实测，详见 `docs/06-m5-batch-a-signoff.md`） |
 | 关键缺口 | 审批人鉴权须由内核在 `ApprovalLog::decide()` 前完成（批次 C 补）；任务终止/内存只有阶段边界保证（R-M5-1/2） |
 
 **429 断档处置教训**：连续中断后用「只读核查 `git diff`/`git status` → 精确恢复成员 → 不覆盖工作区」处理，未丢失任何在途改动。中断前成员已写入的修改经逐文件 diff 判断去留，其中两个半成品（函数边界残留、字面量溢出）由工程师精确修复并提交 `fefba3c`。**教训重申**：基线只认运行时实测；任何成员自报都需独立复核后才写进本页。
