@@ -49,7 +49,7 @@ target/release/zhulong layout examples/demo.html --width 800
 运行测试：`cargo test --workspace --offline`（含 3 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 1482 通过 / 0 失败 / 3 忽略（运行时实测，2026-12-02 主理人独立求和；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 1575 通过 / 0 失败 / 3 忽略（运行时实测，2026-12-02 主理人精确求和；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -240,11 +240,13 @@ URL ──► zl-kernel（文档加载器：file: 与 http:）──► zl-netct
   增量布局（安全门内复用干净子树）、增量绘制（局部重绘 + 滚动平移）；
   全量测试 1102 / 0 / 3，QA 独立对抗验收 `ROUTE: NoOne`。
   **缺口**：GUI 外壳尚未消费增量 API（仍走全量 `Page::paint`），增量能力暂为内核 API
-- **M5 任务内核**（进行中，批次 A 代码已齐、QA 独立回归中）：
-  自研零依赖 JSON 编解码、Task 状态机与步/动作、时间线导出（格式 v1）、主体权限矩阵与审批流、
-  引擎两层化（`StyledDocument`）；**批次 B/C 未开工**（Document / 就绪队列 / 配额计量 /
-  步执行器 / Kernel 与 Headless / 多窗口 / CLI task / 任务中心 / 模式切换）。
-  设计见 `docs/05-m5-design.md`（v1.3），批次 A 结论见 `docs/06-m5-batch-a-signoff.md`。
+- **M5 任务内核**（进行中，批次 A/B 已结项、批次 C 未开工）：
+  - 批次 A（已结项）：自研零依赖 JSON 编解码、Task 状态机与步/动作、时间线导出（格式 v1）、
+    主体权限矩阵与审批流、引擎两层化（`StyledDocument`）。
+  - 批次 B（已结项）：任务 Document（Semantic 可跳过布局）、就绪队列（优先级 + 不抢占）、
+    配额计量（平台测量 + 调度判定、Win32 Job Object）、步执行器（每阶段检查点、超限转 Failed）。
+  - 批次 C（未开工）：Kernel 与 Headless / 多窗口 / CLI task / 任务中心 / 模式切换。
+  设计见 `docs/05-m5-design.md`（v1.3 + D-14），批次 A 结论见 `docs/06-m5-batch-a-signoff.md`。
   **已知缺口**：审批人鉴权需由内核在 `decide()` 前完成（批次 C 补）；任务终止与内存只有阶段边界保证。
 - **M6 脚本**（未开工）：在独立进程里运行的解释器，通过消息与页面交互（需批准第三方 JS 引擎）
 - **M7 语义**（未开工）：Semantic 模式、语义快照、知识库

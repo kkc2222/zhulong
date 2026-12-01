@@ -6,10 +6,10 @@
 | 项 | 值 |
 | --- | --- |
 | 快照日期 | 2026-12-02 |
-| 当前 HEAD | `fefba3c`（M5 批次 A 修编译错误）；文档提交见 `git log -1` |
-| 远程 | `origin/main` 落后 **11 个提交**（`2bf03e0`~`fefba3c`，尚未推送）；M4 代码亦未推送 |
-| 全量测试基线 | **1482 通过 / 0 失败 / 3 忽略**（`cargo test --workspace --offline` 运行时实测，2026-12-02 主理人独立求和，与工程师自报一致；M4 基线 1102，净增 380） |
-| 里程碑 | **M0–M4 完成**；**M5 批次 A（E01–E10）已结项**（QA Round 2 `ROUTE: NoOne`）；批次 B（E10–E13）开发中；批次 C 与 M6–M9 未开工 |
+| 当前 HEAD | `49a9dcf`（M5 批次 B QA 独立验收）；文档提交见 `git log -1` |
+| 远程 | `origin/main` 同步至 `49a9dcf`（M5 批次 A/B 全部推送） |
+| 全量测试基线 | **1575 通过 / 0 失败 / 3 忽略**（`cargo test --workspace --offline` 运行时实测，2026-12-02 主理人 awk 精确求和；批次 A 1482 → 批次 B 代码 1538 → QA 独立 37 例 1575；M4 基线 1102） |
+| 里程碑 | **M0–M4 完成**；**M5 批次 A、B 均已结项**（QA `ROUTE: NoOne`）；批次 C（E14–E18）未开工；M6–M9 未开工 |
 | 依赖 | 15 个自有 crate，**零第三方依赖**（`Cargo.lock` 里 `source =` 0 行） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（11 处）与 `zl-platform/src/schannel.rs`（12 处，每处带 `// SAFETY:`）；M4 未新增任何 unsafe |
 
@@ -66,7 +66,7 @@
 - **GUI 外壳尚未消费增量 API**：外壳仍走全量 `Page::paint`，界面上看不到增量带来的提速（M4 只交付了内核能力）
 - JS、表格布局、flex reverse / `align-self`、容器内滚动、GPU 合成、字体回退链、GPOS 整形
 - Linux 真机窗口（X11 后端 P11 未实现）；本机无真实 CFF 中文字体，Noto Sans CJK / 思源黑体需国产 OS 真机验证（R31 / N21）
-- **M5 批次 B/C 未开工**（Document / 就绪队列 / 配额计量 / 步执行器 / Kernel 与 Headless / 多窗口 / CLI task / 任务中心 / 模式切换）；批次 A 代码已齐、QA 独立回归中
+- **M5 批次 C 未开工**（Kernel 与 Headless / 多窗口 / CLI task / 任务中心 / 模式切换）；批次 A/B 已结项（Document / 就绪队列 / 配额计量 / 步执行器已落地并通过 QA 独立验收）
 - M6 脚本、M7 语义、M8 扩展、M9 云端——未开工
 
 ## 已知缺口按优先级
@@ -151,6 +151,21 @@
 | 关键缺口 | 审批人鉴权须由内核在 `ApprovalLog::decide()` 前完成（批次 C 补）；任务终止/内存只有阶段边界保证（R-M5-1/2） |
 
 **429 断档处置教训**：连续中断后用「只读核查 `git diff`/`git status` → 精确恢复成员 → 不覆盖工作区」处理，未丢失任何在途改动。中断前成员已写入的修改经逐文件 diff 判断去留，其中两个半成品（函数边界残留、字面量溢出）由工程师精确修复并提交 `fefba3c`。**教训重申**：基线只认运行时实测；任何成员自报都需独立复核后才写进本页。
+
+## M5 批次 B 落地实测（2026-12-02）
+
+| 项 | 实测值 |
+| --- | --- |
+| 代码提交 | `9d6b57c`（14 文件 / 2003 行）、`4a16b23`（2 测试文件 / 274 行）、`d816349`（注释） |
+| QA 独立验收提交 | `49a9dcf`（3 测试文件 / 858 行 / 37 例），判 `ROUTE: NoOne` |
+| 全量基线 | 1482 → 1538（批次 B 代码，+56）→ **1575**（+QA 37 例），0 失败 / 3 忽略，主理人 awk 精确求和与 QA 一致 |
+| 落地能力 | E10 Document（Semantic 无布局、`ensure_layout` 逐节点等全量、demote 先出产物、elevate 只升不降）、E11 就绪队列（priority desc + seq asc、不抢占、并发峰值）、E12 配额计量（平台测量/调度判定分工、Win32 Job Object、降级路径）、E13 步执行器（D-14 `StepContext` 泛型、每阶段 checkpoint、真实单调时钟验收） |
+| 护栏 | `cargo test -p zl-platform --test cross_platform` 13/13；`IMPL_WHITELIST` 一字未改；`quota.rs` 零 unsafe、零平台 cfg |
+| 红线 | `Cargo.lock` 18 包 / `source =` 0 行；unsafe 仅 `win32.rs`(25) / `schannel.rs`(12)，每处带 `// SAFETY:` |
+
+**D-14 裁定**（批次 B 开工前，主理人）：`execute_step` 原签名 `&mut KernelState`（L5 `zl-kernel`、批次 C 才存在）与 `zl-sched`（L4）形成反向依赖。改为泛型 `execute_step<S: StepContext>` + `StepContext` trait 由 `zl-sched` 定义，`SchedError` 也在 `zl-sched`；`zl-kernel` 批次 C 实现该 trait。**教训**：派工前先检查签名里的类型在不在允许依赖的 crate 里——设计草稿里的前向引用是坑。
+
+**本批验收口径**：QA-4 做了**变异实测**（自造 37 例独立向量，非复用工程师样例），比批次 A 的代码审阅口径更硬。一处并发假象已排除：QA 首次全量时主理人 cargo 进程同时跑，固定临时目录被并发清理致 1 例瞬态失败；单独重跑 + 两次干净全量均 0 失败，且该文件不在批次 B 提交内。**B-3 子进程终止的完整路径在本机因宿主禁止嵌套 Job 跳过**，QA 用公开 API 独立复现返回值核实跳过诚实（`AssignProcessToJobObject` 返回 `ERROR_ACCESS_DENIED(5)`，非掩盖实现缺陷）；Win32 实现本身完整。
 
 ## 下一步建议
 
