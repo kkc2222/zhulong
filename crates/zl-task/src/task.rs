@@ -488,6 +488,9 @@ mod tests {
         let second = task.timeline.events().last().expect("应当有事件").t_mono_ns;
         assert_eq!(second - first, 7_000_000, "advance(7ms) 的差必须是 7_000_000 ns");
         assert_ne!(second - first, 1, "绝不可以是事件序号差 1");
+        assert_ne!(second - first, 7_000, "也不可以是 7_000 ns（微秒量级，说明刻度用错）");
+        // 由**真实 FixedClock** 驱动的端到端向量见
+        // crates/zl-kernel/tests/qa_m5_a10_clock_to_task.rs（D-06：zl-task 不得依赖 zl-netctx）。
     }
 
     /// D-07：构造期 `Goal::Natural` 的拒绝事件时间为 0，合法且可复现。

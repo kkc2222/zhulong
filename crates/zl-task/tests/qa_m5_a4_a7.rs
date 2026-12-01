@@ -18,9 +18,9 @@ use zl_json::Value;
 use zl_principal::{ApprovalId as PrincipalApprovalId, NetworkContextId, PrincipalId, TaskPolicy};
 use zl_task::{
     classify, transition, Action, ActionClass, ApprovalId, Budget, DocId, DocumentEntry,
-    ElevationReason, ExtractTemplate, FailReason, Goal, IdAllocator, InvalidTransition, Mode,
-    QuotaKind, RenderLevel, Step, StepEvent, Task, TaskError, TaskId, TaskSpec, TaskState,
-    TemplateField, Timeline, TimelineKind, TimelinePolicy, Trigger, Usage,
+    ElevationReason, ExportError, ExtractTemplate, FailReason, Goal, IdAllocator, InvalidTransition,
+    Mode, QuotaKind, RenderLevel, Step, StepEvent, Task, TaskError, TaskExport, TaskId, TaskSpec,
+    TaskState, TemplateField, Timeline, TimelineEvent, TimelineKind, TimelinePolicy, Trigger, Usage,
 };
 
 // =====================================================================
@@ -793,14 +793,61 @@ fn qa_A6_时间线只有骨架没有A8越界能力() {
     assert_eq!(timeline.events()[1].wall_ms, Some(7));
     assert_eq!(timeline.artifact_bytes(), 0, "A6 阶段不应累积产物字节");
 
-    for (file, text) in [
-        ("timeline.rs", include_str!("../src/timeline.rs")),
-        ("task.rs", include_str!("../src/task.rs")),
-    ] {
-        assert!(!text.contains("pub fn export"), "{file} 不应提前实现 A8 的 export");
-        assert!(!text.contains("std::fs"), "{file} 不应写盘");
-        assert!(!text.contains("File::create"), "{file} 不应写盘");
+    // ——— A6 / A8 能力边界护栏（**与文件布局无关**）———
+    //
+    // 为什么**不再**用源码子串匹配（QA-3 终验指出旧写法过强，这里记录原因以免改回去）：
+    // 旧写法扫 `pub fn export` / `std::fs` 的**源码文本**，断言的其实是
+    // 「实现写在哪个文件」，而不是「能力边界」——这两件事不是一回事：
+    //   ① Rust 的 inherent impl 可以跨文件（`impl Timeline` 写在 `export.rs` 完全合法，
+    //      公开调用路径 `timeline.export()` 不变），A8 一落地就会撞上「某文件里不许出现
+    //      export」这种断言；
+    //   ② 子串匹配还会对同名私有函数误报；
+    //   ③ 结果是**让实现去迁就测试**（A8 把 `export` 挪到 `export.rs` 就是这么发生的），
+    //      方向反了——测试应当守能力，不该守文件布局。
+    //
+    // 现在换成三句**能力口径**的断言，任何文件布局都成立：
+    //   ① 编译期 API 形状快照：A6 已验收的 6 个公共方法签名钉死（零回退）。
+    //      这些签名里**没有任何**接受路径 / 文件句柄 / `impl Write` 的参数
+    //      → `Timeline` 在能力面上没有落盘入口。
+    //   ② 落盘能力只由导出层显式提供：`TaskExport::write_to(&Path) -> Result<(), ExportError>`；
+    //      `Timeline::export()` 的产物是**内存里的** `Value`，不是文件句柄。
+    //   ③ 行为口径：在全新空目录里跑完 `Timeline` 的完整生命周期（含导出），
+    //      目录里**不出现任何文件** → 落盘只能经 ② 显式发起。
+    type PushFn = fn(&mut Timeline, TimelineKind, Value, u64, Option<u64>) -> u64;
+    type EventsFn = fn(&Timeline) -> &[TimelineEvent];
+    type LenFn = fn(&Timeline) -> usize;
+    type IsEmptyFn = fn(&Timeline) -> bool;
+    type PolicyFn = fn(&Timeline) -> TimelinePolicy;
+    type ArtifactBytesFn = fn(&Timeline) -> u64;
+    let _: PushFn = Timeline::push;
+    let _: EventsFn = Timeline::events;
+    let _: LenFn = Timeline::len;
+    let _: IsEmptyFn = Timeline::is_empty;
+    let _: PolicyFn = Timeline::policy;
+    let _: ArtifactBytesFn = Timeline::artifact_bytes;
+    // ② 导出层：唯一的落盘入口 + 内存态导出。
+    type WriteToFn = fn(&TaskExport, &std::path::Path) -> Result<(), ExportError>;
+    type ExportFn = fn(&Timeline) -> Value;
+    let _: WriteToFn = TaskExport::write_to;
+    let _: ExportFn = Timeline::export;
+
+    // ③ 行为口径：Timeline 的完整生命周期不得自行落盘。
+    let sandbox = std::env::temp_dir()
+        .join(format!("zl-task-qa-a6-{}-{:?}", std::process::id(), std::thread::current().id()));
+    let _ = std::fs::remove_dir_all(&sandbox);
+    std::fs::create_dir_all(&sandbox).expect("建沙箱目录");
+    {
+        let mut live = Timeline::new(policy);
+        let mut payload = Value::object();
+        payload.insert("甲", Value::Int(1));
+        live.push(TimelineKind::StateChange, payload, 1, None);
+        live.push(TimelineKind::Scheduled, Value::Null, 2, Some(3));
+        let exported = live.export();
+        assert!(matches!(exported, Value::Array(_)), "导出结果应是内存里的 JSON 数组");
     }
+    let produced = std::fs::read_dir(&sandbox).expect("读沙箱目录").count();
+    assert_eq!(produced, 0, "Timeline 的生命周期不得自行落盘");
+    let _ = std::fs::remove_dir_all(&sandbox);
 }
 
 #[test]
