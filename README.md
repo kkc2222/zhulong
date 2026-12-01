@@ -3,13 +3,17 @@
 一个用 Rust 从零编写的浏览器渲染内核。目标是**用更少的复杂度做出更安全、更容易看懂的内核**，
 而不是在现有内核上打补丁。
 
-> 当前状态：**M4「增量」已完成**（M0–M4 全部落地）。完整渲染流水线、
-> 带工具栏与历史栈的最小浏览器窗口、自研 TrueType/CFF 文本引擎、HTTP/1.1 客户端与
-> 按主体隔离的网络上下文（Cookie / 缓存 / HSTS / 重定向）、GB18030/GBK 解码、
+> 当前状态：**M0–M4 全部完成；M5「任务内核」批次 A（E01–E10）代码已齐、QA 独立回归中**。
+> 完整渲染流水线、带工具栏与历史栈的最小浏览器窗口、自研 TrueType/CFF 文本引擎、
+> HTTP/1.1 客户端与按主体隔离的网络上下文（Cookie / 缓存 / HSTS / 重定向）、GB18030/GBK 解码、
 > Windows SChannel TLS 后端、无窗口 headless 降级、跨平台静态护栏，以及
 > **增量渲染**（DOM 脏集 → 增量样式 → 增量布局 → 增量绘制）均已实现。
 > **`http://` 与 `https://` 均已实测可访问公网**（HTTPS 走 Windows SChannel 系统信任链）；
-> 非 Windows 平台继续明确报 `Unsupported`。当前进度与断档对账见 [docs/03-progress.md](docs/03-progress.md)。
+> 非 Windows 平台继续明确报 `Unsupported`。
+> M5 批次 A 已落地自研零依赖 JSON（`zl-json`）、任务状态机与权限/审批骨架（`zl-task` / `zl-principal`）、
+> 引擎两层化（`StyledDocument`）；批次 B/C（Document / 调度 / Kernel / CLI / 任务中心）尚未开工。
+> 当前进度、实测与遗留问题见 [docs/03-progress.md](docs/03-progress.md) 与
+> [docs/07-m0-m5-open-issues.md](docs/07-m0-m5-open-issues.md)。
 
 ## 快速开始
 
@@ -45,7 +49,7 @@ target/release/zhulong layout examples/demo.html --width 800
 运行测试：`cargo test --workspace --offline`（含 3 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 1102 通过 / 0 失败 / 3 忽略（运行时实测，2026-11-29；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 1482 通过 / 0 失败 / 3 忽略（运行时实测，2026-12-02 主理人独立求和；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -236,7 +240,12 @@ URL ──► zl-kernel（文档加载器：file: 与 http:）──► zl-netct
   增量布局（安全门内复用干净子树）、增量绘制（局部重绘 + 滚动平移）；
   全量测试 1102 / 0 / 3，QA 独立对抗验收 `ROUTE: NoOne`。
   **缺口**：GUI 外壳尚未消费增量 API（仍走全量 `Page::paint`），增量能力暂为内核 API
-- **M5 任务内核**（未开工）：Task 模型、权限与审批、调度与配额
+- **M5 任务内核**（进行中，批次 A 代码已齐、QA 独立回归中）：
+  自研零依赖 JSON 编解码、Task 状态机与步/动作、时间线导出（格式 v1）、主体权限矩阵与审批流、
+  引擎两层化（`StyledDocument`）；**批次 B/C 未开工**（Document / 就绪队列 / 配额计量 /
+  步执行器 / Kernel 与 Headless / 多窗口 / CLI task / 任务中心 / 模式切换）。
+  设计见 `docs/05-m5-design.md`（v1.3），批次 A 结论见 `docs/06-m5-batch-a-signoff.md`。
+  **已知缺口**：审批人鉴权需由内核在 `decide()` 前完成（批次 C 补）；任务终止与内存只有阶段边界保证。
 - **M6 脚本**（未开工）：在独立进程里运行的解释器，通过消息与页面交互（需批准第三方 JS 引擎）
 - **M7 语义**（未开工）：Semantic 模式、语义快照、知识库
 - **M8 扩展**（未开工）：本地 API、MCP、Wasm 组件（需批准 Wasm 运行时）
