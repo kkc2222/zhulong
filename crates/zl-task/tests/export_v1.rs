@@ -12,9 +12,11 @@ use zl_task::{
 
 fn sample_task() -> Task {
     let mut task = Task::from_spec(TaskId(1), TaskSpec::default());
+    // 基准：1_700_000_000_000 毫秒 → 1_700_000_000_000_000_000 纳秒。
     task.set_clock_ns(1_700_000_000_000_000_000);
     let _ = task.apply(&Trigger::Submit);
-    task.set_clock_ns(1_700_000_000_000_007_000);
+    // 推进 7 毫秒 → 基准 + 7_000_000 纳秒（7 毫秒 = 7×10^6 纳秒，不是 7×10^3）。
+    task.set_clock_ns(1_700_000_000_000_000_000u64 + 7_000_000);
     let _ = task.apply(&Trigger::Schedule);
     task.attach_document(DocumentEntry { doc_id: DocId(1), url: "https://example.com/".to_string() })
         .expect("挂文档成功");
@@ -73,8 +75,18 @@ fn manifest_usage与task_usage逐字段相等() {
 
 #[test]
 fn D04_三条时间源断言() {
-    // ① 绝对值 > 10^15；② advance(7ms) 差 = 7_000_000 ns（这里以注入值模拟）；
+    // ① 绝对值 > 10^15；② advance(7ms) 差 = 7_000_000 ns（7 毫秒 = 7×10^6 纳秒）；
     // ③ 同冻结输入两次导出事件逐条相等。
+    //
+    // **刻度口径**：`FixedClock::advance(millis)` 让 `monotonic_ns` 增加
+    // `millis * 1_000_000`（见 zl-netctx/src/context.rs），因此 `advance(7)`
+    // 的增量是 **7_000_000 ns**，不是 7_000 ns。这里注入的值按同一口径取：
+    // 基准 1_700_000_000_000 毫秒 → 1_700_000_000_000_000_000 纳秒；
+    // 再推进 7 毫秒 → 1_700_000_000_007_000_000 纳秒（基准 + 7_000_000）。
+    //
+    // 由**真实 `FixedClock`** 驱动的端到端向量放在
+    // `crates/zl-kernel/tests/qa_m5_a10_clock_to_task.rs`（D-06 要求
+    // `zl-task` 不得依赖 `zl-netctx`，端到端向量只能放在更上层）。
     let task = sample_task();
     let export = export_task(&task, 1, 0, &[]);
     let events = export.manifest.get("events").and_then(Value::as_array).expect("事件数组");
@@ -82,8 +94,9 @@ fn D04_三条时间源断言() {
     let first = events[0].get("t_mono_ns").and_then(Value::as_i64).expect("ns");
     let second = events[1].get("t_mono_ns").and_then(Value::as_i64).expect("ns");
     assert!(first > 1_000_000_000_000_000, "绝对值必须 > 10^15，实际 {first}");
-    assert_eq!(second - first, 7_000, "advance(7ms) 差必须是 7_000 ns（D-04 ②）");
+    assert_eq!(second - first, 7_000_000, "advance(7ms) 差必须是 7_000_000 ns（D-04 ②）");
     assert_ne!(second - first, 1, "不可以是事件序号差 1");
+    assert_ne!(second - first, 7_000, "也不可以是 7_000 ns（那是微秒量级，说明刻度用错）");
 
     let again = export_task(&task, 1, 0, &[]);
     let events2 = again.manifest.get("events").and_then(Value::as_array).expect("事件数组");

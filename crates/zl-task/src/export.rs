@@ -336,9 +336,11 @@ mod tests {
 
     fn sample_task() -> Task {
         let mut task = Task::from_spec(TaskId(1), TaskSpec::default());
+        // 基准：1_700_000_000_000 毫秒 → 1_700_000_000_000_000_000 纳秒。
         task.set_clock_ns(1_700_000_000_000_000_000);
         let _ = task.apply(&Trigger::Submit);
-        task.set_clock_ns(1_700_000_000_000_007_000);
+        // 推进 7 毫秒 → 基准 + 7_000_000 纳秒（7 毫秒 = 7×10^6 纳秒，不是 7×10^3）。
+        task.set_clock_ns(1_700_000_000_000_000_000u64 + 7_000_000);
         let _ = task.apply(&Trigger::Schedule);
         task.attach_document(DocumentEntry { doc_id: DocId(1), url: "https://example.com/".to_string() })
             .expect("挂文档应当成功");
@@ -457,12 +459,12 @@ mod tests {
         let array = events.as_array().expect("事件数组");
         assert_eq!(array.len(), 2);
         assert_eq!(array[0].get("t_mono_ns"), Some(&Value::Int(1_700_000_000_000_000_000)));
-        assert_eq!(array[1].get("t_mono_ns"), Some(&Value::Int(1_700_000_000_000_007_000)));
+        assert_eq!(array[1].get("t_mono_ns"), Some(&Value::Int(1_700_000_000_000_000_000i64 + 7_000_000)));
         assert_eq!(
             array[1].get("t_mono_ns").and_then(Value::as_i64).expect("ns")
                 - array[0].get("t_mono_ns").and_then(Value::as_i64).expect("ns"),
-            7_000,
-            "advance(7ms) 的差必须是 7000 ns（D-04 ②）"
+            7_000_000,
+            "advance(7ms) 的差必须是 7_000_000 ns（D-04 ②）"
         );
         let _ = Goal::Driven;
     }

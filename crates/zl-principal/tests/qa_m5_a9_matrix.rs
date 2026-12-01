@@ -326,11 +326,74 @@ fn decide只有三态且NeedApproval必带审批种类() {
 
 #[test]
 fn 覆盖矩阵表断言33比33() {
-    // 11 行 × 3 主体，每个格子在上方都有独立测试；这里断言计数。
-    let rows = 11usize;
-    let principals = 3usize;
-    assert_eq!(rows * principals, 33, "覆盖矩阵必须 33/33，无「未覆盖」格");
-    let _ = approval_bearing_cells();
+    // 真覆盖验证：从本文件源码解析出每个逐格测试的「行号 × 主体」，填入
+    // 11×3 网格，断言每格恰好命中一次、无重复无遗漏、无越界行号。
+    // 这不是 `11 * 3 == 33` 的算术恒真式——少写任何一个逐格测试都会红。
+    let source = include_str!("qa_m5_a9_matrix.rs");
+    let mut grid = [[0usize; 3]; 11];
+    let mut rest = source;
+    while let Some(position) = rest.find("fn r") {
+        rest = &rest[position + 4..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let row: usize = digits.parse().expect("行号是数字");
+        let tail = &rest[digits.len()..];
+        let subject = if tail.starts_with("_人_") {
+            0
+        } else if tail.starts_with("_AI_") {
+            1
+        } else if tail.starts_with("_程序_") {
+            2
+        } else {
+            rest = tail;
+            continue;
+        };
+        assert!((1..=11).contains(&row), "出现越界行号 {row}");
+        grid[row - 1][subject] += 1;
+        rest = tail;
+    }
+    for row in 0..11 {
+        for subject in 0..3 {
+            assert_eq!(
+                grid[row][subject],
+                1,
+                "行 {} / 主体 {} 应当恰好被覆盖一次，实际 {} 次",
+                row + 1,
+                subject,
+                grid[row][subject]
+            );
+        }
+    }
+    let total: usize = grid.iter().map(|line| line.iter().sum::<usize>()).sum();
+    assert_eq!(total, 33, "覆盖矩阵必须 33/33，无「未覆盖」格");
+}
+
+#[test]
+fn 覆盖矩阵表_本文件确实有33个逐格测试() {
+    // 静态自检：本文件里 `fn rN_` 形式的逐格测试必须恰好 33 个，
+    // 行号 1..=11 每个出现 3 次（人 / AI / 程序各一）。
+    // 这一条让「33/33」不再是自说自话的空表——少了任何一个逐格测试都会红。
+    let source = include_str!("qa_m5_a9_matrix.rs");
+    let mut counts = std::collections::BTreeMap::new();
+    let mut rest = source;
+    while let Some(position) = rest.find("fn r") {
+        rest = &rest[position + 4..];
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let index: u32 = digits.parse().expect("行号是数字");
+        *counts.entry(index).or_insert(0usize) += 1;
+        rest = &rest[digits.len()..];
+    }
+    let total: usize = counts.values().sum();
+    assert_eq!(total, 33, "本文件应当有 33 个逐格测试，实际 {total}（分布 {counts:?}）");
+    for row in 1..=11u32 {
+        assert_eq!(counts.get(&row).copied(), Some(3), "行 {row} 应当有 3 个逐格测试（人/AI/程序），实际 {:?}", counts.get(&row));
+    }
+    assert!(!counts.keys().any(|row| *row > 11), "不得出现第 12 行及以后的行号");
 }
 
 /// 所有「必须审批」格子的期望种类，供覆盖矩阵交叉核对。
