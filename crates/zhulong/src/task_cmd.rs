@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use zl_json::Value;
 use zl_kernel::{Kernel, TaskSpec};
-use zl_principal::{Capability, Grant, PrincipalKind, Scope, TaskPolicy};
+use zl_principal::{Capability, Grant, PrincipalId, PrincipalKind, Scope, TaskPolicy};
 use zl_task::{Action, Goal, Mode, Step, TaskState};
 
 /// 无子命令时打印的用法。
@@ -259,16 +259,30 @@ fn export(rest: &[String]) -> Result<(), String> {
     let id = parse_id(&text)?;
     let record = find_record(id)?;
     let mut kernel = Kernel::new();
-    let who = zl_principal::PrincipalId::HUMAN;
+    let who = restore_principal(&mut kernel, &record);
     let task_id = kernel
         .create_task(who, TaskSpec {
             name: record.name.clone(),
             goal: record.goal.clone(),
             mode: record.mode,
+            principal: who,
             ..TaskSpec::default()
         })
         .map_err(|error| format!("任务 T-{id}：{error}"))?;
-    let bundle = kernel.export_task(task_id).map_err(|error| format!("任务 T-{id}：{error}"))?;
+    let mut bundle = kernel.export_task(task_id).map_err(|error| format!("任务 T-{id}：{error}"))?;
+    // 内核 task_id 在每条 CLI 命令里都从 1 起；用户看到的是持久化的 T-编号。
+    // 只覆写清单里的身份字段，导出格式 v1 的其它结构与键序保持不变。
+    replace_int_field(&mut bundle.manifest, "task_id", id as i64);
+    if let Value::Object(entries) = &mut bundle.manifest {
+        if let Some((_, task)) = entries.iter_mut().find(|(name, _)| name == "task") {
+            replace_int_field(task, "id", id as i64);
+        }
+    }
+    // `write_to` 写出的是 files[] 里的字节，不是 manifest 字段；两者必须同步。
+    let manifest_bytes = zl_json::to_vec(&bundle.manifest);
+    if let Some(file) = bundle.files.iter_mut().find(|file| file.path == "manifest.json") {
+        file.bytes = manifest_bytes;
+    }
     let start = bundle.manifest.get("kernel_start_id").and_then(Value::as_i64).unwrap_or(1);
     let directory = option(rest, "--out")
         .map(PathBuf::from)
@@ -293,12 +307,13 @@ fn run_task(rest: &[String]) -> Result<(), String> {
         None => vec![Step { seq: 1, actions: vec![Action::Look], template: None }],
     };
     let mut kernel = Kernel::new();
-    let who = zl_principal::PrincipalId::HUMAN;
+    let who = restore_principal(&mut kernel, &record);
     let task_id = kernel
         .create_task(who, TaskSpec {
             name: record.name.clone(),
             goal: record.goal.clone(),
             mode: record.mode,
+            principal: who,
             ..TaskSpec::default()
         })
         .map_err(|error| format!("任务 T-{id}：{error}"))?;
@@ -336,6 +351,29 @@ fn find_record(id: u64) -> Result<TaskRecord, String> {
         .into_iter()
         .find(|record| record.id == id)
         .ok_or_else(|| format!("任务 T-{id}：没有找到这个任务"))
+}
+
+/// 按持久化记录还原任务主体。
+///
+/// CLI 是跨进程的，导出 / 执行时会新建临时内核；记录里的 `principal` 是命令行
+/// 传入的主体编号，必须重新登记成程序主体并授予它创建任务的显式能力，
+/// 否则重建出的 TaskSpec 会错误地落回人主体。
+fn restore_principal(kernel: &mut Kernel, record: &TaskRecord) -> PrincipalId {
+    if record.principal == 0 {
+        return PrincipalId::HUMAN;
+    }
+    let who = kernel.create_principal(PrincipalKind::Program, &format!("程序主体{}", record.principal));
+    kernel.grant(who, Grant { caps: vec![Capability::CreateTask], scope: Scope::OwnTask });
+    who
+}
+
+/// 覆写 JSON 对象里的一个整数字段，保持键序且不产生重复键（导出格式 v1 不变）。
+fn replace_int_field(value: &mut Value, key: &str, number: i64) {
+    if let Value::Object(entries) = value {
+        if let Some((_, slot)) = entries.iter_mut().find(|(name, _)| name == key) {
+            *slot = Value::Int(number);
+        }
+    }
 }
 
 fn mode_text(mode: Mode) -> &'static str {
