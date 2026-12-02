@@ -310,6 +310,80 @@ fn taskcenter无桌面也能退出零() {
     assert!(text.contains("离屏") || text.contains("窗口"), "{text}");
 }
 
+/// 自造向量：导出第二条任务时，清单身份必须是用户可见的 T-2，而不是临时内核的 T-1。
+#[test]
+fn 导出第二条任务时清单编号与CLI编号一致() {
+    let sandbox = Sandbox::new("export-cli-id");
+    create(&sandbox, "甲号导出向量", "gui");
+    create(&sandbox, "乙号导出向量", "headless");
+    let out = sandbox.path("exports/T-2-1");
+    let args = strings(&["task", "export", "T-2", "--out", out.to_str().unwrap()]);
+    let text = ok(&run(&args, &sandbox));
+    assert!(text.contains("T-2"), "{text}");
+    assert!(out.to_string_lossy().contains("T-2"));
+
+    let raw = fs::read_to_string(out.join("manifest.json")).expect("应当写出 manifest.json");
+    let manifest = zl_json::parse(&raw).expect("manifest 应当是合法 JSON");
+    assert_eq!(manifest.get("task_id").and_then(zl_json::Value::as_i64), Some(2), "{raw}");
+    let task = manifest.get("task").expect("清单应当含 task 对象");
+    assert_eq!(task.get("id").and_then(zl_json::Value::as_i64), Some(2), "{raw}");
+    // 覆写必须就地改值，不能靠 append 制造重复键。
+    assert_eq!(
+        manifest.as_object().unwrap().iter().filter(|(key, _)| key == "task_id").count(),
+        1
+    );
+    assert_eq!(task.as_object().unwrap().iter().filter(|(key, _)| key == "id").count(), 1);
+}
+
+/// 自造向量：命令行主体的身份要穿过导出重建，不能落回人主体。
+#[test]
+fn 程序主体任务导出清单保留主体身份() {
+    let sandbox = Sandbox::new("export-principal");
+    let args = strings(&[
+        "task", "create", "程序导出向量", "--principal", "2", "--mode", "headless",
+    ]);
+    ok(&run(&args, &sandbox));
+    let out = sandbox.path("export-principal-out");
+    let export = strings(&["task", "export", "T-1", "--out", out.to_str().unwrap()]);
+    ok(&run(&export, &sandbox));
+    let raw = fs::read_to_string(out.join("manifest.json")).unwrap();
+    let manifest = zl_json::parse(&raw).unwrap();
+    let task = manifest.get("task").unwrap();
+    let principal_id = task
+        .get("principal")
+        .and_then(|principal| principal.get("id"))
+        .and_then(zl_json::Value::as_i64)
+        .expect("清单应当含主体编号");
+    assert_ne!(principal_id, 0, "程序任务不能导出成人主体：{raw}");
+
+    let store = fs::read_to_string(sandbox.data().join("m5-tasks.json")).unwrap();
+    let records = zl_json::parse(&store).unwrap();
+    let first = records.as_array().unwrap().first().unwrap();
+    assert_eq!(first.get("principal").and_then(zl_json::Value::as_i64), Some(2));
+}
+
+/// 自造向量：执行程序任务后，持久化记录里的主体编号不得被改写。
+#[test]
+fn 程序主体任务执行后记录主体不变() {
+    let sandbox = Sandbox::new("run-principal");
+    let create_args = strings(&[
+        "task", "create", "程序执行向量", "--principal", "2", "--mode", "headless",
+    ]);
+    let text = ok(&run(&create_args, &sandbox));
+    assert!(text.contains("T-1"), "{text}");
+    let steps = sandbox.path("steps.json");
+    fs::write(&steps, r#"[{"seq":1,"actions":[{"kind":"look"}]}]"#).unwrap();
+    let run_args = strings(&["task", "run", "T-1", "--step-file", steps.to_str().unwrap()]);
+    let output = ok(&run(&run_args, &sandbox));
+    assert!(output.contains("执行了 1 步"), "{output}");
+
+    let store = fs::read_to_string(sandbox.data().join("m5-tasks.json")).unwrap();
+    let records = zl_json::parse(&store).unwrap();
+    let first = records.as_array().unwrap().first().unwrap();
+    assert_eq!(first.get("principal").and_then(zl_json::Value::as_i64), Some(2), "{store}");
+    assert!(first.get("state").and_then(zl_json::Value::as_str) == Some("运行中"), "{store}");
+}
+
 /// 自造向量：连续创建两条不同名任务，验证持久化编号单调且与内核 task_id 解耦。
 #[test]
 fn 连续创建任务时持久化编号单调递增() {
