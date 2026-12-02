@@ -309,3 +309,46 @@ fn taskcenter无桌面也能退出零() {
     let text = ok(&output);
     assert!(text.contains("离屏") || text.contains("窗口"), "{text}");
 }
+
+/// 自造向量：连续创建两条不同名任务，验证持久化编号单调且与内核 task_id 解耦。
+#[test]
+fn 连续创建任务时持久化编号单调递增() {
+    let sandbox = Sandbox::new("task-id-monotonic");
+    let first_args = strings(&[
+        "task", "create", "甲号向量任务", "--mode", "gui", "--goal", "script", "--principal", "2",
+    ]);
+    let second_args = strings(&[
+        "task", "create", "乙号向量任务", "--mode", "headless", "--goal", "script", "--principal", "2",
+    ]);
+    let first_text = ok(&run(&first_args, &sandbox));
+    let second_text = ok(&run(&second_args, &sandbox));
+    assert!(first_text.contains("任务 T-1"), "{first_text}");
+    assert!(second_text.contains("任务 T-2"), "{second_text}");
+
+    let store = sandbox.data().join("m5-tasks.json");
+    let raw = fs::read_to_string(&store).expect("应当写出任务记录");
+    let value = zl_json::parse(&raw).expect("任务记录应当是合法 JSON");
+    let records = value.as_array().expect("任务记录顶层应当是数组");
+    let ids: Vec<i64> = records
+        .iter()
+        .map(|record| record.get("id").and_then(zl_json::Value::as_i64).expect("每条记录都要有编号"))
+        .collect();
+    assert_eq!(ids, vec![1, 2], "连续创建的持久化编号必须单调且互不重复：{raw}");
+
+    let list = ok(&run(&strings(&["task", "list"]), &sandbox));
+    assert!(list.contains("T-1"), "{list}");
+    assert!(list.contains("T-2"), "{list}");
+    assert!(list.contains("甲号向量任务"), "{list}");
+    assert!(list.contains("乙号向量任务"), "{list}");
+
+    let show = ok(&run(&strings(&["task", "show", "T-2"]), &sandbox));
+    assert!(show.contains("乙号向量任务"), "{show}");
+    assert!(!show.contains("甲号向量任务"), "{show}");
+
+    let cancelled = ok(&run(&strings(&["task", "cancel", "T-2"]), &sandbox));
+    assert!(cancelled.contains("T-2"), "{cancelled}");
+    let first_after = ok(&run(&strings(&["task", "show", "T-1"]), &sandbox));
+    let second_after = ok(&run(&strings(&["task", "show", "T-2"]), &sandbox));
+    assert!(!first_after.contains("已取消"), "取消 T-2 不得改动 T-1：{first_after}");
+    assert!(second_after.contains("已取消"), "T-2 应当被取消：{second_after}");
+}
