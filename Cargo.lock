@@ -9,9 +9,13 @@ dependencies = [
  "zl-css",
  "zl-engine",
  "zl-geom",
+ "zl-json",
  "zl-kernel",
  "zl-paint",
  "zl-platform",
+ "zl-principal",
+ "zl-task",
+ "zl-taskcenter",
  "zl-text",
 ]
 
@@ -69,6 +73,7 @@ name = "zl-kernel"
 version = "0.1.0"
 dependencies = [
  "zl-dom",
+ "zl-engine",
  "zl-geom",
  "zl-json",
  "zl-net",
@@ -76,7 +81,9 @@ dependencies = [
  "zl-paint",
  "zl-platform",
  "zl-principal",
+ "zl-sched",
  "zl-task",
+ "zl-text",
 ]
 
 [[package]]
@@ -149,6 +156,22 @@ dependencies = [
  "zl-engine",
  "zl-json",
  "zl-principal",
+ "zl-text",
+]
+
+[[package]]
+name = "zl-taskcenter"
+version = "0.1.0"
+dependencies = [
+ "zl-dom",
+ "zl-engine",
+ "zl-geom",
+ "zl-json",
+ "zl-kernel",
+ "zl-paint",
+ "zl-platform",
+ "zl-principal",
+ "zl-task",
  "zl-text",
 ]
 

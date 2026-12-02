@@ -1,36 +1,42 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! Zhulong（烛龙）内核雏形。
+//! Zhulong（烛龙）内核雏形 + M5 任务内核。
 //!
-//! 这一层是「内核层」的最里圈：它不画窗口、不解析 HTML，只回答三个问题——
-//!
-//! - **谁在用**：主体表（[`kernel::Kernel`] 里的主体表）；
-//! - **用什么身份访问网络**：上下文表（网络上下文注册表）；
-//! - **怎么把一个地址变成一份文档**：[`loader::DocumentLoader`]。
+//! 这一层是「内核层」的最里圈：它回答三个老问题——谁在用、用什么身份访问
+//! 网络、怎么把一个地址变成一份文档；M5 起还回答一个新问题——**任务怎么跑**。
 //!
 //! # 分层
 //!
 //! ```text
 //! zl-kernel（内核层）
-//!   ├── zl-netctx（存储层：Cookie / 缓存 / HSTS、上下文、注册表）
-//!   ├── zl-net（纯函数层：URL / MIME / 字符集 / HTTP 客户端）
-//!   ├── zl-principal（主体身份）
+//!   ├── zl-sched / zl-task（L4：步执行器与任务模型）
+//!   ├── zl-engine / zl-text（渲染产物与文本引擎）
+//!   ├── zl-netctx / zl-net（存储层与纯函数网络层）
+//!   ├── zl-principal（主体身份、权限与审批）
 //!   └── zl-platform（平台抽象层：路径与 file: URL 的转换）
 //! ```
 //!
 //! 平台差异一律由 [`zl_platform`] 承担；本 crate 里**不出现**任何
 //! `cfg(target_os = …)` 分支，也不直接读平台环境变量。
 
+pub mod events;
+pub mod headless;
 pub mod kernel;
 pub mod loader;
 
-pub use kernel::Kernel;
+pub use events::KernelEvent;
+pub use headless::{HeadlessOutcome, HeadlessRenderer, VisualRequest};
+pub use kernel::{Kernel, KernelConfig, KernelError, TaskFilter, TaskSummary, TaskView};
 pub use loader::{resolve_url, DocumentLoader, LoadError, LoadedDocument};
+
+// 任务内核的常用类型从数据层原样转出，上层不必为了拿一个类型就多依赖一个 crate。
+pub use zl_sched::{SchedError, StepContext, StepReport};
+pub use zl_task::{
+    export_task, Action, DocId, Document, DocumentEntry, FailReason, Goal, Mode, NodeRef, Step,
+    StepEvent, Task, TaskExport, TaskId, TaskSpec, TaskState, TimelineKind, Trigger, Usage,
+};
 
 // 时钟只有一个定义（在存储层 `zl-netctx`），内核层**原样转出**，
 // 这样 `zl_kernel::Clock` 仍然可用，但全仓只有一份 trait 与实现。
-//
-// 网络上下文 id 由 `zl-netctx` 定义，内核层原样转出，
-// 这样上层不必为了拿一个 id 就直接依赖存储层。
 pub use zl_netctx::{Clock, FixedClock, NetworkContextId, SystemClock};

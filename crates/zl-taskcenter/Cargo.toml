@@ -1,0 +1,21 @@
+[package]
+name = "zl-taskcenter"
+description = "Zhulong 浏览器内核 - 任务中心（Rust 控制器模型，无脚本）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-kernel.workspace = true
+zl-task.workspace = true
+zl-principal.workspace = true
+zl-engine.workspace = true
+zl-dom.workspace = true
+zl-geom.workspace = true
+zl-text.workspace = true
+zl-paint.workspace = true
+zl-platform.workspace = true
+zl-json.workspace = true
+
+[lints]
+workspace = true

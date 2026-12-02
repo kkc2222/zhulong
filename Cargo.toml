@@ -33,6 +33,7 @@ zl-net = { path = "crates/zl-net" }
 zl-principal = { path = "crates/zl-principal" }
 zl-netctx = { path = "crates/zl-netctx" }
 zl-kernel = { path = "crates/zl-kernel" }
+zl-taskcenter = { path = "crates/zl-taskcenter" }
 
 [profile.release]
 lto = "thin"

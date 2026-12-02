@@ -33,7 +33,7 @@ pub use font::{FontLocator, SystemFontLocator};
 pub use path::{data_dir, file_url_to_path, path_to_file_url, FileUrlParts, PathError};
 pub use quota::{Job, JobLimits, JobObject, ProcessMemory, QuotaBackend, UnsupportedQuota};
 pub use traits::{EventQueue, EventSink, EventSource, PlatformError, WindowBackend};
-pub use window_set::WindowSet;
+pub use window_set::{WindowKey, WindowSet};
 
 /// 鼠标指针形状。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

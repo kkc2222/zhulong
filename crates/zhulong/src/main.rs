@@ -1,5 +1,8 @@
 //! `zhulong` 命令行工具。
 
+mod task_cmd;
+mod taskcenter_app;
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
@@ -71,8 +74,15 @@ fn run() -> Result<(), String> {
         print!("{USAGE}");
         return Ok(());
     }
-    if !["open", "render", "dom", "layout"].contains(&command.as_str()) {
+    if !["open", "render", "dom", "layout", "task", "taskcenter"].contains(&command.as_str()) {
         return Err(format!("未知命令 {command}"));
+    }
+    // 新命令使用自己的参数体系；四条老命令的解析路径一字未改（T-02）。
+    if command == "task" {
+        return task_cmd::run(rest);
+    }
+    if command == "taskcenter" {
+        return taskcenter_app::run(rest);
     }
     let options = parse_args(command, rest)?;
     let location = match options.target.clone() {

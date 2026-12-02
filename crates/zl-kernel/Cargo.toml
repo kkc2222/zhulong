@@ -1,6 +1,6 @@
 [package]
 name = "zl-kernel"
-description = "Zhulong 浏览器内核 - 内核雏形：主体表、上下文表与文档加载器"
+description = "Zhulong 浏览器内核 - 任务内核、主体表、上下文表与文档加载器"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,15 +10,18 @@ zl-net.workspace = true
 zl-netctx.workspace = true
 zl-principal.workspace = true
 zl-platform.workspace = true
-
-# 仅测试用（QA 独立验收 A8/A9/A10 的集成向量）。**不进入生产依赖图**：
-# zl-kernel 的生产依赖仍然是上面 4 项，zl-task 的生产依赖仍然是 4 项。
-[dev-dependencies]
+# M5 批次 C：任务内核需要的任务模型、调度器与渲染产物句柄。
 zl-task.workspace = true
-zl-paint.workspace = true
-zl-dom.workspace = true
-zl-geom.workspace = true
+zl-sched.workspace = true
+zl-engine.workspace = true
+zl-text.workspace = true
 zl-json.workspace = true
+
+# 仅测试用（QA 独立验收 A8/A9/A10 的集成向量）。
+[dev-dependencies]
+zl-paint.workspace = true
+zl-geom.workspace = true
+zl-dom.workspace = true
 
 # 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 [lints]

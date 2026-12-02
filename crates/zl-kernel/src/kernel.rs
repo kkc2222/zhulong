@@ -1,44 +1,244 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-//! 内核雏形：主体表、上下文表与可注入的时钟。
+//! 内核雏形 + M5 任务内核：主体表、上下文表、文档加载器与任务编排。
 //!
-//! # 这一层放什么
+//! M3 的既有方法（`new` / `with_clock` / `set_clock` / `register_principal` /
+//! `create_context` / `load` …）签名与行为一字未改；M5 的 11 个方法以
+//! **扩展同一个 `Kernel`** 的方式落地，内部状态收进私有的 [`KernelState`]。
 //!
-//! - **主体表**（[`zl_principal::PrincipalRegistry`]）：谁在用这个内核。
-//!   `0` 号固定是「人」，其余主体从 `1` 开始单调分配。
-//! - **上下文表**（[`zl_netctx::registry::NetworkContextRegistry`]）：
-//!   每个上下文归属一个主体，管创建 / 销毁 / 克隆与绑定策略。
-//! - **时钟**（[`Clock`]）：内核里所有「现在」都从这里来。
-//!
-//! # 为什么时钟要能注入
-//!
-//! 直接写 `SystemTime::now()` 会让「过期」「保留期」「缓存新鲜度」
-//! 这类逻辑**没法测**——测试只能等真实时间。因此内核一律通过
-//! [`Clock`] 取时间，测试注入 [`FixedClock`]，需要时手动推进。
-//! 这一层**不允许**出现任何平台分支（`cfg(target_os = …)`）：
-//! 平台差异由 [`zl_platform`] 负责。
-//!
-//! # 时钟只有一份
-//!
-//! [`Clock`] 定义在存储层（`zl-netctx`），内核层**原样转出**
-//! （`zl_kernel::Clock` 就是它），**中间没有适配层**。
-//! 内核与网络上下文用的是**同一个时钟对象**，所以注入一个假时钟，
-//! 两边的时间一起被控制。
+//! 时间只有一个入口：([`Clock::monotonic_ns`])。每次改任务状态前后都先
+//! `task.set_clock_ns(...)`，因此冻结时钟下导出与时间线逐字节确定（D-06）。
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use zl_engine::Viewport;
 use zl_netctx::context::{Clock, ContextPolicy, NetworkContext, NetworkContextId, SystemClock};
 use zl_netctx::registry::{NetworkContextRegistry, RegistryError};
-use zl_principal::{Principal, PrincipalId, PrincipalKind, PrincipalRegistry};
+use zl_principal::{
+    decide as decide_permission, ActionRequest, ApprovalError, ApprovalId, ApprovalKind,
+    ApprovalLog, ApprovalOutcome, ApprovalRequest, Capability, Decision, DenyReason, Grant,
+    Principal, PrincipalId, PrincipalKind, PrincipalRegistry, Scope, TaskRef, verify_approval,
+};
+use zl_sched::{execute_step, ReadyQueue, SchedError, StepContext, StepReport};
+use zl_task::{
+    export_task, Action, Artifact, DocId, Document, DocumentEntry, FailReason, Mode,
+    NodeRef, Step, Task, TaskError, TaskExport, TaskId, TaskSpec, TaskState, TimelineKind,
+    TimelinePolicy, Trigger, Usage,
+};
+use zl_text::{BitmapFont, TextEngine};
 
+use crate::headless::{HeadlessRenderer, VisualRequest};
+use crate::events::KernelEvent;
 use crate::loader::{DocumentLoader, LoadError, LoadedDocument};
 
-/// 内核雏形。
+/// 进程内的内核启动序号（C-08）：不落盘、不引入墙钟。
+static NEXT_KERNEL_START: AtomicU64 = AtomicU64::new(1);
+
+/// 内核配置（M5 子集）。
+#[derive(Debug, Clone)]
+pub struct KernelConfig {
+    /// Semantic 模式的标称视口（N3）。
+    pub nominal_viewport: Viewport,
+    /// 并发任务上限。
+    pub max_concurrent_tasks: usize,
+    /// 时间线产物保留策略。
+    pub timeline_policy: TimelinePolicy,
+}
+
+impl Default for KernelConfig {
+    fn default() -> KernelConfig {
+        KernelConfig {
+            nominal_viewport: Viewport { width: 1280.0, height: 800.0 },
+            max_concurrent_tasks: 4,
+            timeline_policy: TimelinePolicy::default(),
+        }
+    }
+}
+
+/// 内核错误。所有面向人的文案都是简体中文，且带可定位信息。
+#[derive(Debug, Clone, PartialEq)]
+pub enum KernelError {
+    /// 任务模型错误。
+    Task(TaskError),
+    /// 带任务标识的任务错误。
+    TaskAt(TaskId, TaskError),
+    /// 创建被拒：错误里带任务 ID，便于 `task show` 复查。
+    TaskRejected {
+        /// 被拒的任务。
+        id: TaskId,
+        /// 原因。
+        reason: FailReason,
+    },
+    /// 找不到任务。
+    NotFound(TaskId),
+    /// 权限不足。
+    Permission(String),
+    /// 审批错误。
+    Approval(ApprovalError),
+    /// 调度错误。
+    Sched(SchedError),
+    /// 导出错误。
+    Export(String),
+    /// 网络错误。
+    Net(String),
+    /// 输入输出错误。
+    Io(String),
+}
+
+impl fmt::Display for KernelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            KernelError::Task(error) => write!(formatter, "{error}"),
+            KernelError::TaskAt(id, error) => write!(formatter, "{id}：{error}"),
+            KernelError::TaskRejected { id, reason } => {
+                write!(formatter, "{id} 创建被拒：{}", reason.label())
+            }
+            KernelError::NotFound(id) => write!(formatter, "{id}：没有找到这个任务"),
+            KernelError::Permission(reason) => formatter.write_str(reason),
+            KernelError::Approval(error) => write!(formatter, "审批操作失败：{error}"),
+            KernelError::Sched(error) => write!(formatter, "{error}"),
+            KernelError::Export(reason) => write!(formatter, "任务导出失败：{reason}"),
+            KernelError::Net(reason) => write!(formatter, "网络操作失败：{reason}"),
+            KernelError::Io(reason) => write!(formatter, "读写失败：{reason}"),
+        }
+    }
+}
+
+impl std::error::Error for KernelError {}
+
+impl From<TaskError> for KernelError {
+    fn from(error: TaskError) -> KernelError {
+        KernelError::Task(error)
+    }
+}
+
+impl From<SchedError> for KernelError {
+    fn from(error: SchedError) -> KernelError {
+        KernelError::Sched(error)
+    }
+}
+
+/// 任务的只读视图（查询接口返回，不暴露内部可变引用）。
+#[derive(Debug, Clone)]
+pub struct TaskView<'a> {
+    /// 任务标识。
+    pub id: TaskId,
+    /// 任务名。
+    pub name: String,
+    /// 归属主体。
+    pub principal: PrincipalId,
+    /// 运行模式。
+    pub mode: Mode,
+    /// 生命周期状态。
+    pub state: TaskState,
+    /// 优先级。
+    pub priority: i32,
+    /// 执行节点。
+    pub node: NodeRef,
+    /// 底层任务的只读引用（时间线、配额等高级查询用）。
+    pub task: &'a Task,
+}
+
+/// 任务列表的一行摘要。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskSummary {
+    /// 任务标识。
+    pub id: TaskId,
+    /// 任务名。
+    pub name: String,
+    /// 归属主体。
+    pub principal: PrincipalId,
+    /// 运行模式。
+    pub mode: Mode,
+    /// 生命周期状态。
+    pub state: TaskState,
+}
+
+/// 任务列表过滤条件（全部字段都是「与」关系）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaskFilter {
+    /// 只看某个主体的任务。
+    pub principal: Option<PrincipalId>,
+    /// 只看某种模式的任务。
+    pub mode: Option<Mode>,
+    /// 只看某种状态的任务。
+    pub state: Option<TaskState>,
+    /// 名字包含这段文字（空串表示不过滤）。
+    pub name: String,
+}
+
+/// 任务内核的全部可变状态。
 ///
-/// 现在的职责很轻：把「谁」「哪个上下文」「怎么加载文档」三件事串起来，
-/// 为 M3 之后的窗口层与任务层打底。
+/// 放在一个私有结构里有两个好处：M3 已有的字段不必改形状；步执行器借用
+/// `tasks` 时仍可独立借用 `documents` 做无头布局。
 #[derive(Debug)]
+struct KernelState {
+    /// 任务表（按 ID 排序，遍历顺序稳定）。
+    tasks: BTreeMap<u64, Task>,
+    /// 每个主体的任务 ID（按创建顺序）。
+    tasks_by_principal: BTreeMap<u32, Vec<TaskId>>,
+    /// 任务内的文档对象（键 = 任务 ID + 文档 ID）。
+    documents: BTreeMap<(u64, u32), Document>,
+    /// 任务入队的单调纳秒。
+    queued_ns: BTreeMap<u64, u64>,
+    /// 脚本目标预先登记的步骤。
+    scripts: BTreeMap<u64, Vec<Step>>,
+    /// 就绪队列。
+    ready: ReadyQueue,
+    /// 审批日志（公开签名一字未改）。
+    approvals: ApprovalLog,
+    /// 已登记的待裁决请求（审批日志本身不暴露 pending）。
+    approval_requests: BTreeMap<u64, ApprovalRequest>,
+    /// 每个任务关联的审批 ID。
+    approvals_by_task: BTreeMap<u64, Vec<ApprovalId>>,
+    /// 当前等待裁决的审批。
+    pending_approval: BTreeMap<u64, ApprovalId>,
+    /// 审批通过后要真正执行的步。
+    pending_steps: BTreeMap<u64, Step>,
+    /// 已执行过的动作摘要（批准只生效一次）。
+    executed_actions: BTreeMap<u64, Vec<String>>,
+    /// 每个主体被显式授予的能力。
+    grants: BTreeMap<u32, Vec<Grant>>,
+    /// 下一个任务 ID。
+    next_task_id: u64,
+    /// 下一个文档 ID（进程内单调，跨任务不复用）。
+    next_doc_id: u32,
+    /// 进程内内核启动序号。
+    boot_seq: u64,
+}
+
+impl KernelState {
+    /// 用配置构造空状态。
+    fn new(cfg: &KernelConfig, boot_seq: u64) -> KernelState {
+        KernelState {
+            tasks: BTreeMap::new(),
+            tasks_by_principal: BTreeMap::new(),
+            documents: BTreeMap::new(),
+            queued_ns: BTreeMap::new(),
+            scripts: BTreeMap::new(),
+            ready: ReadyQueue::new(cfg.max_concurrent_tasks),
+            approvals: ApprovalLog::default(),
+            approval_requests: BTreeMap::new(),
+            approvals_by_task: BTreeMap::new(),
+            pending_approval: BTreeMap::new(),
+            pending_steps: BTreeMap::new(),
+            executed_actions: BTreeMap::new(),
+            grants: BTreeMap::new(),
+            next_task_id: 1,
+            next_doc_id: 1,
+            boot_seq,
+        }
+    }
+}
+
+/// 内核雏形 + 任务内核。
+///
+/// M3 的公开方法全部保留；M5 的编排方法见 impl 块下半部分。
 pub struct Kernel {
     /// 主体表。
     principals: PrincipalRegistry,
@@ -50,6 +250,27 @@ pub struct Kernel {
     clock: Arc<dyn Clock>,
     /// 主体种类速查：绑定策略要用。
     kinds: BTreeMap<PrincipalId, PrincipalKind>,
+    /// M5 任务内核状态。
+    state: KernelState,
+    /// 内核配置。
+    cfg: KernelConfig,
+    /// 无头渲染器（持有与 GUI 侧同口径的文本引擎）。
+    headless: HeadlessRenderer,
+}
+
+impl fmt::Debug for Kernel {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Kernel")
+            .field("principals", &self.principals)
+            .field("registry", &self.registry)
+            .field("loader", &self.loader)
+            .field("clock", &"<dyn Clock>")
+            .field("kinds", &self.kinds)
+            .field("state", &self.state)
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for Kernel {
@@ -61,30 +282,50 @@ impl Default for Kernel {
 impl Kernel {
     /// 新建一个内核：主体表里先登记固定的「人」主体（0 号）。
     pub fn new() -> Kernel {
+        Kernel::with_config(KernelConfig::default())
+    }
+
+    /// 按配置新建内核（M5 入口）。
+    pub fn with_config(cfg: KernelConfig) -> Kernel {
+        let boot_seq = NEXT_KERNEL_START.fetch_add(1, Ordering::Relaxed);
         let mut principals = PrincipalRegistry::new();
         let human = principals.register_human("用户");
         let mut kinds = BTreeMap::new();
         kinds.insert(human.id, human.kind);
+        let text: Arc<dyn TextEngine> = Arc::new(BitmapFont);
+        let headless = HeadlessRenderer::new(Arc::clone(&text));
+        let mut state = KernelState::new(&cfg, boot_seq);
+        // 人主体默认持有全部能力（全局作用域）；AI / 程序一律显式授予（fail-closed）。
+        state.grants.insert(human.id.get(), vec![Grant { caps: all_capabilities(), scope: Scope::Global }]);
         Kernel {
             principals,
             registry: NetworkContextRegistry::new(),
             loader: DocumentLoader::new(),
             clock: Arc::new(SystemClock),
             kinds,
+            state,
+            cfg,
+            headless,
         }
     }
 
-    /// 新建一个内核并指定时钟（测试用）。
+    /// 新建一个内核并指定时钟（M3 既有签名不变）。
     pub fn with_clock(clock: Arc<dyn Clock>) -> Kernel {
         let mut kernel = Kernel::new();
         kernel.clock = clock;
         kernel
     }
 
+    /// 按配置与时钟新建内核（测试用）。
+    pub fn with_config_and_clock(cfg: KernelConfig, clock: Arc<dyn Clock>) -> Kernel {
+        let mut kernel = Kernel::with_config(cfg);
+        kernel.clock = clock;
+        kernel
+    }
+
     /// 换掉时钟。
     ///
-    /// **已经建好的上下文也跟着换**——它们和内核用的是同一个时钟对象，
-    /// 所以换一处就处处生效。
+    /// **已经建好的上下文也跟着换**——它们和内核用的是同一个时钟对象。
     pub fn set_clock(&mut self, clock: Arc<dyn Clock>) {
         self.clock = Arc::clone(&clock);
         for id in self.registry.ids() {
@@ -92,6 +333,21 @@ impl Kernel {
             let mut guard = shared.lock().expect("上下文锁不该中毒");
             guard.set_clock(Arc::clone(&clock));
         }
+    }
+
+    /// 替换无头渲染使用的文本引擎。夹具字体由此注入，两条路径共用同一个对象。
+    pub fn set_text_engine(&mut self, text: Arc<dyn TextEngine>) {
+        self.headless = HeadlessRenderer::new(text);
+    }
+
+    /// 取内核配置。
+    pub fn config(&self) -> &KernelConfig {
+        &self.cfg
+    }
+
+    /// 取无头渲染器。
+    pub fn headless(&self) -> &HeadlessRenderer {
+        &self.headless
     }
 
     /// 现在的时刻（epoch 毫秒）。
@@ -104,12 +360,32 @@ impl Kernel {
         self.clock.monotonic_ns()
     }
 
-    /// 登记一个主体。
+    /// 内核内部的唯一取时点：时间线不记墙钟（M5 恒为 `None`）。
+    fn stamp(&self) -> (u64, Option<u64>) {
+        (self.clock.monotonic_ns(), None)
+    }
+
+    /// 登记一个主体（M3 既有签名不变）。
     pub fn register_principal(&mut self, kind: PrincipalKind, name: impl Into<String>) -> Principal {
         let principal = self.principals.register(kind, name);
         self.kinds.insert(principal.id, principal.kind);
         self.registry.register_principal(&principal);
         principal
+    }
+
+    /// 登记主体并只返回 ID（M5 的 11 方法之一）。
+    pub fn create_principal(&mut self, kind: PrincipalKind, name: &str) -> PrincipalId {
+        self.register_principal(kind, name).id
+    }
+
+    /// 给一个主体显式授予能力（AI / 程序默认无授权）。
+    pub fn grant(&mut self, who: PrincipalId, grant: Grant) {
+        self.state.grants.entry(who.get()).or_default().push(grant);
+    }
+
+    /// 取一个主体已有的授权（只读）。
+    pub fn grants(&self, who: PrincipalId) -> &[Grant] {
+        self.state.grants.get(&who.get()).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// 固定的人主体（0 号）。
@@ -145,9 +421,6 @@ impl Kernel {
     }
 
     /// 创建一个网络上下文（指定策略）。
-    ///
-    /// 新建的上下文会接上内核的时钟，这样「过期」「保留期」这类判断
-    /// 在测试里也能被控制。
     pub fn create_context_with_policy(
         &mut self,
         owner: &Principal,
@@ -203,6 +476,573 @@ impl Kernel {
         let mut guard = shared.lock().expect("上下文锁不该中毒");
         self.loader.load(&mut guard, url)
     }
+
+    // ── M5 任务内核（11 个入口 + 少量必要的装配 API）────────────────────
+
+    /// 计算一次权限判定（不修改状态）。
+    fn permission(
+        &self,
+        who: PrincipalId,
+        capability: Capability,
+        task: Option<TaskId>,
+        action: &str,
+    ) -> Decision {
+        let Some(principal) = self.principals.get(who) else {
+            return Decision::Deny(DenyReason::NotFound);
+        };
+        let policy = task
+            .and_then(|id| self.state.tasks.get(&id.0))
+            .map(|item| item.policy)
+            .unwrap_or_default();
+        let request = ActionRequest {
+            principal: who,
+            capability,
+            task: task.map(|id| id.as_ref()),
+            action: Some(action.to_string()),
+        };
+        let grants = self.grants(who).to_vec();
+        decide_permission(principal, &request, &grants, &policy)
+    }
+
+    /// 要求主体有某项能力，否则返回中文错误（不写任何状态）。
+    fn authorize(
+        &self,
+        who: PrincipalId,
+        capability: Capability,
+        task: Option<TaskId>,
+        action: &str,
+    ) -> Result<(), KernelError> {
+        let name = self.principals.get(who).map(|p| p.name.clone()).unwrap_or_else(|| who.to_string());
+        let where_ = task.map(|id| format!("（{id}）")).unwrap_or_default();
+        match self.permission(who, capability, task, action) {
+            Decision::Allow => Ok(()),
+            Decision::NeedApproval(_) => Err(KernelError::Permission(format!(
+                "{name} 对「{action}」{where_}需要审批后才能执行"
+            ))),
+            Decision::Deny(reason) => Err(KernelError::Permission(format!(
+                "{name} 无权执行「{action}」{where_}：{}",
+                deny_reason_label(&reason)
+            ))),
+        }
+    }
+
+    /// 创建任务。创建前先判权限；校验失败时任务落 `Rejected` 终态并留时间线。
+    pub fn create_task(&mut self, who: PrincipalId, mut spec: TaskSpec) -> Result<TaskId, KernelError> {
+        let id = TaskId(self.state.next_task_id);
+        self.state.next_task_id = self.state.next_task_id.saturating_add(1);
+        let (monotonic, wall) = self.stamp();
+        // 未绑定上下文时用创建者自己的上下文补齐，避免调用方手填哨兵值。
+        if spec.network_context.0 == 0 {
+            let Some(principal) = self.principals.get(who).cloned() else {
+                return Err(KernelError::Permission(format!("主体 {who} 未登记，无法创建任务")));
+            };
+            let context = self
+                .create_context(&principal, &format!("{}-上下文", spec.name))
+                .map_err(|error| KernelError::Net(error.to_string()))?;
+            spec.network_context = context;
+        }
+        let mut task = Task::from_spec(id, spec);
+        task.set_clock_ns(monotonic);
+        // 创建请求也要带上新任务引用：AI / 程序的 OwnTask 授权才匹配得上。
+        let decision = self.permission(who, Capability::CreateTask, Some(id), "创建任务");
+        let mut rejected = task.rejection_reason().cloned();
+        if rejected.is_none() && !matches!(decision, Decision::Allow) {
+            let reason = match decision {
+                Decision::Deny(DenyReason::PolicyDenied(text)) => FailReason::StepFailed(text),
+                Decision::Deny(_) => FailReason::PermissionDenied,
+                Decision::NeedApproval(_) => FailReason::PermissionDenied,
+                Decision::Allow => unreachable!("已在上面排除"),
+            };
+            let _ = task.apply(&Trigger::Reject(reason.clone()));
+            // `Task::rejection_reason` 只记录构造期拒绝；运行期的权限拒绝在这里补齐。
+            rejected = Some(reason);
+        }
+        self.state.tasks_by_principal.entry(who.get()).or_default().push(id);
+        self.state.tasks.insert(id.0, task);
+        if let Some(reason) = rejected {
+            return Err(KernelError::TaskRejected { id, reason });
+        }
+        let _ = wall;
+        Ok(id)
+    }
+
+    /// 提交任务（`Created → Queued`）并入就绪队列。
+    pub fn submit_task(&mut self, who: PrincipalId, id: TaskId) -> Result<(), KernelError> {
+        self.authorize(who, Capability::CreateTask, Some(id), "提交任务")?;
+        let (monotonic, _) = self.stamp();
+        let priority = {
+            let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
+            task.set_clock_ns(monotonic);
+            task.apply(&Trigger::Submit).map_err(|error| KernelError::TaskAt(id, error))?;
+            task.priority
+        };
+        self.state.queued_ns.insert(id.0, monotonic);
+        self.state.ready.push(id, priority);
+        Ok(())
+    }
+
+    /// 登记脚本目标的步骤；`pump` 会自动逐步执行。
+    pub fn set_script(&mut self, who: PrincipalId, id: TaskId, steps: Vec<Step>) -> Result<(), KernelError> {
+        self.authorize(who, Capability::CreateTask, Some(id), "登记脚本步骤")?;
+        if !self.state.tasks.contains_key(&id.0) {
+            return Err(KernelError::NotFound(id));
+        }
+        self.state.scripts.insert(id.0, steps);
+        Ok(())
+    }
+
+    /// 给任务挂一个内存文档；返回文档 ID。
+    ///
+    /// 视口固定取内核配置的标称视口，保证 GUI / Headless 两条路径同一尺寸。
+    pub fn attach_document(
+        &mut self,
+        who: PrincipalId,
+        id: TaskId,
+        url: &str,
+        html: &[u8],
+    ) -> Result<DocId, KernelError> {
+        self.authorize(who, Capability::CreateTask, Some(id), "挂载文档")?;
+        let doc_id = DocId(self.state.next_doc_id);
+        self.state.next_doc_id = self.state.next_doc_id.saturating_add(1);
+        let viewport = self.cfg.nominal_viewport;
+        let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
+        task.attach_document(DocumentEntry { doc_id, url: url.to_string() })
+            .map_err(|error| KernelError::TaskAt(id, error))?;
+        let document = Document::new(doc_id, url.to_string(), html, viewport);
+        self.state.documents.insert((id.0, doc_id.0), document);
+        Ok(doc_id)
+    }
+
+    /// 只读查询任务内的文档。
+    pub fn document(&self, id: TaskId, doc: DocId) -> Option<&Document> {
+        self.state.documents.get(&(id.0, doc.0))
+    }
+
+    /// 登记一条审批请求（供任务中心与测试直接构造待审批任务）。
+    pub fn request_approval(
+        &mut self,
+        who: PrincipalId,
+        id: TaskId,
+        kind: ApprovalKind,
+        action: &str,
+    ) -> Result<ApprovalId, KernelError> {
+        let (monotonic, _) = self.stamp();
+        let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
+        task.set_clock_ns(monotonic);
+        if task.state == TaskState::Created {
+            task.apply(&Trigger::Submit).map_err(|error| KernelError::TaskAt(id, error))?;
+        }
+        if task.state == TaskState::Queued {
+            task.apply(&Trigger::Schedule).map_err(|error| KernelError::TaskAt(id, error))?;
+        }
+        task.apply(&Trigger::NeedApproval).map_err(|error| KernelError::TaskAt(id, error))?;
+        let mut request = ApprovalRequest {
+            id: ApprovalId(0),
+            task: id.as_ref(),
+            kind,
+            action: action.to_string(),
+            requested_by: who,
+        };
+        let approval = self.state.approvals.request(request.clone());
+        request.id = approval;
+        let mut data = zl_json::Value::object();
+        data.insert("approval_id", zl_json::Value::Int(approval.0 as i64));
+        data.insert("reason", zl_json::Value::String(action.to_string()));
+        task.timeline.push(TimelineKind::ApprovalRequested, data, monotonic, None);
+        self.state.approval_requests.insert(approval.0, request);
+        self.state.approvals_by_task.entry(id.0).or_default().push(approval);
+        self.state.pending_approval.insert(id.0, approval);
+        Ok(approval)
+    }
+
+    /// 当前等待裁决的审批 ID。
+    pub fn pending_approval(&self, id: TaskId) -> Option<ApprovalId> {
+        self.state.pending_approval.get(&id.0).copied()
+    }
+
+    /// 某任务关联的审批 ID（按申请顺序）。
+    pub fn approvals_of(&self, id: TaskId) -> Vec<ApprovalId> {
+        self.state.approvals_by_task.get(&id.0).cloned().unwrap_or_default()
+    }
+
+    /// 审批日志（只读）。
+    pub fn approval_log(&self) -> &ApprovalLog {
+        &self.state.approvals
+    }
+
+    /// 审批裁决（E17 行内批准 / 拒绝走这里）。
+    ///
+    /// **D-11 / C-12**：先以 `zl_principal::decide()` 判审批人是否有 `SideEffect`
+    /// 能力；无权时**不调用** `ApprovalLog::decide()`、不写记录、不执行动作、
+    /// 任务状态不变。两个已验收的审批签名都不曾改动。
+    pub fn decide(
+        &mut self,
+        who: PrincipalId,
+        approval: ApprovalId,
+        outcome: ApprovalOutcome,
+    ) -> Result<(), KernelError> {
+        let Some(request) = self.state.approval_requests.get(&approval.0).cloned() else {
+            return Err(KernelError::Approval(ApprovalError::NotFoundOrDecided(approval)));
+        };
+        let task_id = parse_task_ref(&request.task).ok_or_else(|| {
+            KernelError::Approval(ApprovalError::NotFoundOrDecided(approval))
+        })?;
+        // 关键顺序：权限判定在写审批记录之前。
+        self.authorize(who, Capability::SideEffect(request.kind), Some(task_id), "裁决审批")?;
+        let (monotonic, _) = self.stamp();
+        {
+            let task = self.state.tasks.get_mut(&task_id.0).ok_or(KernelError::NotFound(task_id))?;
+            task.set_clock_ns(monotonic);
+            let mut data = zl_json::Value::object();
+            data.insert("approval_id", zl_json::Value::Int(approval.0 as i64));
+            data.insert("by", zl_json::Value::Int(i64::from(who.get())));
+            data.insert(
+                "outcome",
+                zl_json::Value::String(match outcome {
+                    ApprovalOutcome::Approved => "批准".to_string(),
+                    ApprovalOutcome::Rejected => "拒绝".to_string(),
+                }),
+            );
+            task.timeline.push(TimelineKind::ApprovalDecided, data, monotonic, None);
+        }
+        self.state
+            .approvals
+            .decide(approval, outcome, who, self.now_ms())
+            .map_err(KernelError::Approval)?;
+        let task_ref = task_id.as_ref();
+        let executed = self.state.executed_actions.entry(task_id.0).or_default().clone();
+        // 只在这里真正核验「已批准且未执行」，核验通过才允许动作发生。
+        let verified = verify_approval(self.approval_log(), &task_ref, &request.action, &executed).is_ok();
+        {
+            let task = self.state.tasks.get_mut(&task_id.0).ok_or(KernelError::NotFound(task_id))?;
+            match outcome {
+                ApprovalOutcome::Approved => {
+                    task.apply(&Trigger::ApprovalGranted).map_err(|error| KernelError::TaskAt(task_id, error))?;
+                    if verified {
+                        self.state
+                            .executed_actions
+                            .entry(task_id.0)
+                            .or_default()
+                            .push(request.action.clone());
+                    }
+                }
+                ApprovalOutcome::Rejected => {
+                    task.apply(&Trigger::ApprovalRejected).map_err(|error| KernelError::TaskAt(task_id, error))?;
+                }
+            }
+        }
+        self.state.approval_requests.remove(&approval.0);
+        self.state.pending_approval.remove(&task_id.0);
+        if outcome == ApprovalOutcome::Approved && verified {
+            // 之前因审批而挂起的步在这里真正执行：审批通过 = 动作可执行。
+            if let Some(step) = self.state.pending_steps.remove(&task_id.0) {
+                let clock = Arc::clone(&self.clock);
+                let _ = execute_step(self, task_id, step, &|| clock.monotonic_ns());
+            }
+        }
+        Ok(())
+    }
+
+    /// 同步执行一步。入口置 `step_in_progress`，所有出口由 RAII 守卫复位。
+    pub fn run_step(
+        &mut self,
+        who: PrincipalId,
+        id: TaskId,
+        step: Step,
+    ) -> Result<StepReport, KernelError> {
+        self.authorize(who, Capability::CreateTask, Some(id), "执行一步")?;
+        let (monotonic, _) = self.stamp();
+        {
+            let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
+            task.set_clock_ns(monotonic);
+            if task.state == TaskState::Queued {
+                task.apply(&Trigger::Schedule).map_err(|error| KernelError::TaskAt(id, error))?;
+            }
+        }
+        let need_approval = step.actions.iter().any(is_side_effect) && who != PrincipalId::HUMAN;
+        if need_approval && !self.state.pending_approval.contains_key(&id.0) {
+            let approval = self.request_approval(who, id, ApprovalKind::Submit, "副作用动作")?;
+            let _ = approval;
+            self.state.pending_steps.insert(id.0, step.clone());
+        }
+        // Headless：始终布局，只有截图/视觉断言才画。
+        let want_paint = step.actions.iter().any(|action| {
+            matches!(action, Action::Screenshot | Action::Look)
+        });
+        let docs: Vec<DocId> = self
+            .state
+            .tasks
+            .get(&id.0)
+            .map(|task| task.documents.iter().map(|entry| entry.doc_id).collect())
+            .unwrap_or_default();
+        for doc_id in docs {
+            let document = self
+                .state
+                .documents
+                .get_mut(&(id.0, doc_id.0))
+                .ok_or(KernelError::NotFound(id))?;
+            let _ = self.headless.render(
+                document,
+                if want_paint { VisualRequest::Screenshot } else { VisualRequest::LayoutOnly },
+            );
+        }
+        let clock = Arc::clone(&self.clock);
+        execute_step(self, id, step, &|| clock.monotonic_ns()).map_err(KernelError::Sched)
+    }
+
+    /// 暂停任务（只有运行中的任务可暂停）。
+    pub fn pause_task(&mut self, who: PrincipalId, id: TaskId) -> Result<(), KernelError> {
+        self.authorize(who, Capability::PauseTask, Some(id), "暂停任务")?;
+        let (monotonic, _) = self.stamp();
+        let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
+        task.set_clock_ns(monotonic);
+        task.apply(&Trigger::Pause).map_err(|error| KernelError::TaskAt(id, error))?;
+        Ok(())
+    }
+
+    /// 恢复任务（`Paused → Queued`）。
+    pub fn resume_task(&mut self, who: PrincipalId, id: TaskId) -> Result<(), KernelError> {
+        self.authorize(who, Capability::ResumeTask, Some(id), "恢复任务")?;
+        let (monotonic, _) = self.stamp();
+        let priority = {
+            let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
+            task.set_clock_ns(monotonic);
+            task.apply(&Trigger::Resume).map_err(|error| KernelError::TaskAt(id, error))?;
+            task.priority
+        };
+        self.state.queued_ns.insert(id.0, monotonic);
+        self.state.ready.push(id, priority);
+        Ok(())
+    }
+
+    /// 取消任务；对终态任务返回明确错误，绝不静默成功。
+    pub fn cancel_task(&mut self, who: PrincipalId, id: TaskId) -> Result<(), KernelError> {
+        self.authorize(who, Capability::CancelTask, Some(id), "取消任务")?;
+        let (monotonic, _) = self.stamp();
+        let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
+        task.set_clock_ns(monotonic);
+        task.apply(&Trigger::Cancel).map_err(|error| KernelError::TaskAt(id, error))?;
+        Ok(())
+    }
+
+    /// 切换模式：不改状态、只在步边界、AI / 程序按策略判定。
+    pub fn switch_mode(&mut self, who: PrincipalId, id: TaskId, to: Mode) -> Result<Mode, KernelError> {
+        self.authorize(who, Capability::ElevateMode, Some(id), "切换运行模式")?;
+        let (monotonic, _) = self.stamp();
+        let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
+        task.set_clock_ns(monotonic);
+        task.switch_mode(to, who).map_err(|error| KernelError::TaskAt(id, error))
+    }
+
+    /// 高级用法：直接可变访问任务模型。
+    ///
+    /// 普通调用方应该用下面的命令式入口；这里只为需要构造极端状态
+    /// （例如步中切换模式）的验收测试保留一个安全出口。
+    pub fn task_mut(&mut self, id: TaskId) -> Option<&mut Task> {
+        self.state.tasks.get_mut(&id.0)
+    }
+
+    /// 只读查询任务。
+    pub fn task(&self, id: TaskId) -> Option<TaskView<'_>> {
+        let task = self.state.tasks.get(&id.0)?;
+        Some(TaskView {
+            id: task.id,
+            name: task.name.clone(),
+            principal: task.principal,
+            mode: task.mode,
+            state: task.state,
+            priority: task.priority,
+            node: task.node,
+            task,
+        })
+    }
+
+    /// 按条件列任务（按 ID 升序，顺序稳定）。
+    pub fn tasks(&self, filter: &TaskFilter) -> Vec<TaskSummary> {
+        self.state
+            .tasks
+            .values()
+            .filter(|task| filter.principal.is_none_or(|value| value == task.principal))
+            .filter(|task| filter.mode.is_none_or(|value| value == task.mode))
+            .filter(|task| filter.state.is_none_or(|value| value == task.state))
+            .filter(|task| filter.name.is_empty() || task.name.contains(&filter.name))
+            .map(|task| TaskSummary {
+                id: task.id,
+                name: task.name.clone(),
+                principal: task.principal,
+                mode: task.mode,
+                state: task.state,
+            })
+            .collect()
+    }
+
+    /// 查询某主体创建的任务 ID（按创建顺序）。
+    pub fn task_ids_of(&self, who: PrincipalId) -> Vec<TaskId> {
+        self.state.tasks_by_principal.get(&who.get()).cloned().unwrap_or_default()
+    }
+
+    /// 导出任务（逐字节确定）。
+    pub fn export_task(&self, id: TaskId) -> Result<TaskExport, KernelError> {
+        let task = self.state.tasks.get(&id.0).ok_or(KernelError::NotFound(id))?;
+        let mut artifacts = Vec::new();
+        for entry in &task.documents {
+            let Some(document) = self.state.documents.get(&(id.0, entry.doc_id.0)) else { continue };
+            let styled = document.styled();
+            artifacts.push(Artifact::Dom { doc: entry.doc_id, json: styled.dom().to_json() });
+            artifacts.push(Artifact::Styles {
+                doc: entry.doc_id,
+                json: styled.styles().to_json(styled.dom()),
+            });
+            if let Some(layout) = document.layout() {
+                artifacts.push(Artifact::Layout { doc: entry.doc_id, json: layout.to_json() });
+            }
+            if let Some(frame) = document.frame() {
+                artifacts.push(Artifact::Frame { doc: entry.doc_id, png: Arc::new(frame.to_png()) });
+            }
+        }
+        let created_at = task
+            .timeline
+            .events()
+            .first()
+            .map(|event| event.t_mono_ns)
+            .unwrap_or(task.clock_ns);
+        Ok(export_task(task, self.state.boot_seq, created_at, &artifacts))
+    }
+
+    /// 事件循环转一圈：先调度就绪任务，空闲时返回 `Idle`（不睡眠）。
+    pub fn pump(&mut self, timeout: Duration) -> KernelEvent {
+        let _ = timeout;
+        let Some(entry) = self.state.ready.pop() else {
+            return KernelEvent::Idle;
+        };
+        let id = entry.task;
+        let (monotonic, _) = self.stamp();
+        if let Some(task) = self.state.tasks.get_mut(&id.0) {
+            task.set_clock_ns(monotonic);
+            if task.state == TaskState::Queued {
+                let _ = task.apply(&Trigger::Schedule);
+            }
+        }
+        let who = self.state.tasks.get(&id.0).map(|task| task.principal).unwrap_or(PrincipalId::HUMAN);
+        let steps = self.state.scripts.get(&id.0).cloned().unwrap_or_default();
+        let mut executed = 0usize;
+        let mut failed = None;
+        for step in steps {
+            match self.run_step(who, id, step) {
+                Ok(_) => executed += 1,
+                Err(error) => {
+                    failed = Some(error.to_string());
+                    break;
+                }
+            }
+        }
+        if let Some(task) = self.state.tasks.get_mut(&id.0) {
+            task.set_clock_ns(monotonic);
+            let trigger = match failed {
+                Some(reason) => Trigger::Fail(FailReason::StepFailed(reason)),
+                None => Trigger::Succeed,
+            };
+            let _ = task.apply(&trigger);
+        }
+        self.state.ready.finish();
+        let state = self.state.tasks.get(&id.0).map(|task| task.state).unwrap_or(TaskState::Failed);
+        KernelEvent::Task { id, state, steps: executed }
+    }
+
+    /// 就绪队列里等待的任务数（外壳显示进度用）。
+    pub fn queued_count(&self) -> usize {
+        self.state.ready.len()
+    }
+}
+
+// ── StepContext：L4 通过 trait 借用 L5，依赖方向不反转（D-14）─────────────
+
+impl StepContext for Kernel {
+    fn task(&self, id: TaskId) -> Option<&Task> {
+        self.state.tasks.get(&id.0)
+    }
+
+    fn task_mut(&mut self, id: TaskId) -> Option<&mut Task> {
+        self.state.tasks.get_mut(&id.0)
+    }
+
+    fn update_usage(&mut self, id: TaskId, usage: Usage) -> Result<(), SchedError> {
+        let task = self.task_mut(id).ok_or(SchedError::TaskNotFound(id))?;
+        task.usage = usage;
+        Ok(())
+    }
+
+    fn queued_ns(&self, id: TaskId) -> Option<u64> {
+        self.state.queued_ns.get(&id.0).copied()
+    }
+
+    fn needs_approval(&self, id: TaskId, _action: &Action) -> bool {
+        self.state.pending_approval.contains_key(&id.0)
+    }
+
+    fn approval_id(&self, id: TaskId) -> ApprovalId {
+        self.state.pending_approval.get(&id.0).copied().unwrap_or(ApprovalId(0))
+    }
+
+    fn with_task<R>(&mut self, id: TaskId, work: impl FnOnce(&mut Task) -> R) -> Option<R> {
+        let task = self.state.tasks.get_mut(&id.0)?;
+        let mut guard = task.begin_step();
+        Some(work(guard.task()))
+    }
+}
+
+/// 人主体默认持有的全部能力（AI / 程序必须逐项显式授予）。
+fn all_capabilities() -> Vec<Capability> {
+    let mut caps = vec![
+        Capability::CreateTask,
+        Capability::CancelTask,
+        Capability::PauseTask,
+        Capability::ResumeTask,
+        Capability::ReadSnapshot,
+        Capability::ReadTimeline,
+        Capability::ReadVisual,
+        Capability::UseHumanContext,
+        Capability::CreateContext,
+        Capability::DestroyContext,
+        Capability::ChangeBudget,
+        Capability::ElevateMode,
+        Capability::Look,
+        Capability::TakeOver,
+        Capability::KbRead,
+        Capability::KbWrite,
+    ];
+    caps.extend([
+        ApprovalKind::Submit,
+        ApprovalKind::Purchase,
+        ApprovalKind::Send,
+        ApprovalKind::Delete,
+        ApprovalKind::Navigate,
+        ApprovalKind::UseHumanContext,
+    ]
+    .into_iter()
+    .map(Capability::SideEffect));
+    caps
+}
+
+/// 把拒绝理由转成中文文案（裸枚举名不出现在用户可见输出里）。
+fn deny_reason_label(reason: &DenyReason) -> String {
+    match reason {
+        DenyReason::ProgramDefault => "程序默认没有这项能力".to_string(),
+        DenyReason::CrossPrincipal => "跨主体访问被禁止".to_string(),
+        DenyReason::NotGranted => "没有拿到对应授权".to_string(),
+        DenyReason::PolicyDenied(text) => text.clone(),
+        DenyReason::NotFound => "主体或目标不存在".to_string(),
+    }
+}
+
+/// 从 `TaskRef`（形如 `T-7`）取回任务 ID。
+fn parse_task_ref(reference: &TaskRef) -> Option<TaskId> {
+    reference.0.strip_prefix("T-")?.parse::<u64>().ok().map(TaskId)
+}
+
+/// 这些动作被视为副作用，需要审批（非人主体执行时）。
+fn is_side_effect(action: &Action) -> bool {
+    matches!(action, Action::CallApi { .. } | Action::Type { .. } | Action::Click { .. })
 }
 
 #[cfg(test)]
@@ -230,7 +1070,6 @@ mod tests {
             let guard = shared.lock().expect("锁不该中毒");
             assert_eq!(guard.now_ms(), 1_000, "上下文用的就是内核那个时钟");
         }
-        // 换时钟之后，已经建好的上下文也跟着换。
         kernel.set_clock(Arc::new(FixedClock::new(9_000)));
         let shared = kernel.context(id).expect("应当能拿到上下文");
         let guard = shared.lock().expect("锁不该中毒");
@@ -247,8 +1086,6 @@ mod tests {
 
     #[test]
     fn zl_kernel_的_clock_路径可用() {
-        // `zl_kernel::Clock` 仍然是原来的调用路径（内核层原样转出存储层的 trait）。
-        // 公开路径本身由集成测试 `tests/clock_path.rs` 验证。
         fn takes_clock(_clock: &dyn crate::Clock) {}
         let clock = crate::SystemClock;
         takes_clock(&clock);
@@ -275,5 +1112,16 @@ mod tests {
         assert_eq!(kernel.context_ids(), vec![id]);
         kernel.destroy_context(id).expect("应当能销毁");
         assert!(kernel.context(id).is_none());
+    }
+
+    #[test]
+    fn 创建主体与任务后能查询() {
+        let mut kernel = Kernel::new();
+        let who = kernel.create_principal(PrincipalKind::Ai, "甲");
+        assert!(who.get() > 0);
+        kernel.grant(who, Grant { caps: vec![Capability::CreateTask], scope: Scope::OwnTask });
+        let id = kernel.create_task(who, TaskSpec { name: "示例".to_string(), ..TaskSpec::default() }).expect("已授权应当能创建");
+        assert_eq!(kernel.task(id).map(|view| view.name.clone()), Some("示例".to_string()));
+        assert_eq!(kernel.tasks(&TaskFilter::default()).len(), 1);
     }
 }
