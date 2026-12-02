@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use zl_text::{BitmapFont, TextEngine};
 
@@ -27,8 +28,15 @@ fn any_system_font() -> Option<PathBuf> {
     }))
 }
 
+static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+
+/// 每条用例独立目录：并行执行时不能共享并互相 `remove_dir_all`。
 fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("zhulong-qa-m1-{tag}"));
+    let index = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "zhulong-qa-m1-{tag}-{}-{index}",
+        std::process::id()
+    ));
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
