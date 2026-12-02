@@ -164,6 +164,9 @@ fn create(rest: &[String]) -> Result<(), String> {
     if records.iter().any(|record| record.name == name) {
         return Err(format!("已经存在同名任务「{name}」，请使用别的名称"));
     }
+    // 每条 CLI 命令都会新建内核，内核 task_id 每次都从 T-1 起；持久化记录
+    // 必须自己按已有记录分配单调 ID，否则连续 create 会写出多条 T-1。
+    let persisted_id = records.iter().map(|record| record.id).max().unwrap_or(0) + 1;
     let mut kernel = Kernel::new();
     let spec = TaskSpec { name: name.clone(), goal: goal.clone(), mode, ..TaskSpec::default() };
     let id = if principal == 0 {
@@ -181,7 +184,7 @@ fn create(rest: &[String]) -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     let state = kernel.task(id).map(|view| view.state).unwrap_or(TaskState::Queued);
     records.push(TaskRecord {
-        id: id.0,
+        id: persisted_id,
         name: name.clone(),
         goal,
         principal,
@@ -191,7 +194,11 @@ fn create(rest: &[String]) -> Result<(), String> {
         event_count: kernel.task(id).map(|view| view.task.timeline.len()).unwrap_or(0),
     });
     save_records(&records)?;
-    println!("已创建 {id}：「{name}」，模式 {}，状态 {}。", mode_text(mode), state_text(state));
+    println!(
+        "已创建 任务 T-{persisted_id}：「{name}」，模式 {}，状态 {}。",
+        mode_text(mode),
+        state_text(state)
+    );
     Ok(())
 }
 
