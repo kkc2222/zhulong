@@ -9,7 +9,7 @@
 
 use std::cell::RefCell;
 
-use zl_js::{HostContext, IpcError, JsError, JsErrorKind, ObjectHandle, Value};
+use zl_js::{HostContext, JsError, JsErrorKind, ObjectHandle, Value};
 
 use crate::dom::append_child;
 use crate::events::add_event_listener;

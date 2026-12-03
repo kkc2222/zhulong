@@ -249,7 +249,10 @@ impl Kernel {
         self.attach_connected(task_id, transport, None, None, timeout)
     }
 
-    /// 用 `Command` 启动脚本进程，尽力挂到 `JobObject` 后完成握手。
+    /// 用 `Command` 启动脚本进程，尽力挂到 JobObject 后完成握手。
+    ///
+    /// 挂作业失败（如平台拒绝）按 M6-10④ 降级为普通子进程；握手失败立即杀掉
+    /// 子进程并返回错误，避免留下停在握手阶段的僵尸脚本进程。
     pub fn spawn_script_process(
         &mut self,
         task_id: TaskId,
@@ -258,17 +261,31 @@ impl Kernel {
     ) -> Result<ConnId, KernelError> {
         command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
         let mut job = JobObject::create(JobLimits::default()).ok();
+        // 尽力挂作业：`JobObject::spawn` 失败（例如 AssignProcessToJobObject 被拒）
+        // 不作为致命错误，降级为普通子进程并放弃作业配额。
         let mut child = match job.as_mut() {
-            Some(job) => job.spawn(command).map_err(|error| {
-                KernelError::Io(format!("启动脚本进程失败：{error}"))
-            })?,
+            Some(job) => match job.spawn(command) {
+                Ok(child) => child,
+                Err(error) => command.spawn().map_err(|spawn_error| {
+                    KernelError::Io(format!(
+                        "启动脚本进程失败：作业挂载失败（{error}），普通启动也失败（{spawn_error}）"
+                    ))
+                })?,
+            },
             None => command.spawn().map_err(|error| {
                 KernelError::Io(format!("启动脚本进程失败：{error}"))
             })?,
         };
-        let transport = Box::new(PipeTransport::from_child(&mut child).map_err(|error| {
+        let mut transport = Box::new(PipeTransport::from_child(&mut child).map_err(|error| {
             KernelError::Io(format!("建立脚本管道失败：{error}"))
         })?);
+        // 脚本进程 `run()` 的第一件事是 `accept_handshake`（被动等 Hello），
+        // 因此内核侧必须在 attach 前完成主动握手，否则进程会停在握手阶段。
+        if let Err(error) = handshake(transport.as_mut(), &Hello::kernel()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(KernelError::Io(format!("脚本会话握手失败：{error}")));
+        }
         self.attach_connected(task_id, transport, Some(child), job, timeout)
     }
 
