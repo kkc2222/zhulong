@@ -3,7 +3,7 @@
 一个用 Rust 从零编写的浏览器渲染内核。目标是**用更少的复杂度做出更安全、更容易看懂的内核**，
 而不是在现有内核上打补丁。
 
-> 当前状态：**M0–M5 全部完成**（M5「任务内核」批次 A / B / C 均 QA `ROUTE: NoOne` 结项）。
+> 当前状态：**M0–M5 全部完成；M6「脚本骨架」完成**（均 QA `ROUTE: NoOne` 结项；引擎本体待批准依赖后接入）。
 > 完整渲染流水线、带工具栏与历史栈的最小浏览器窗口、自研 TrueType/CFF 文本引擎、
 > HTTP/1.1 客户端与按主体隔离的网络上下文（Cookie / 缓存 / HSTS / 重定向）、GB18030/GBK 解码、
 > Windows SChannel TLS 后端、无窗口 headless 降级、跨平台静态护栏，以及
@@ -13,6 +13,9 @@
 > M5 已落地：自研零依赖 JSON（`zl-json`）、任务状态机与权限/审批（`zl-task` / `zl-principal`）、
 > 引擎两层化（`StyledDocument`）、任务 Document / 就绪队列 / 配额 / 步执行器、
 > 任务内核与 Headless / 多窗口 / CLI `task` 六子命令 / 任务中心 / 模式切换。
+> M6 已落地：脚本独立进程 + 自研 13 字节帧 IPC（`zl-ipc`）、可注入 `ScriptEngine` trait + 诚实桩（`zl-js`）、
+> Web API 绑定与 R-L1-a 布局依赖标注（`zl-webapi`）、脚本宿主进程（`zhulong-script`）、崩溃隔离；
+> 当前仅 `stub|fake` 实现，不执行真实 JavaScript，引擎选型待用户批准。
 > 当前进度、实测与遗留问题见 [docs/03-progress.md](docs/03-progress.md) 与
 > [docs/07-m0-m5-open-issues.md](docs/07-m0-m5-open-issues.md)。
 
@@ -50,7 +53,7 @@ target/release/zhulong layout examples/demo.html --width 800
 运行测试：`cargo test --workspace --offline`（含 3 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 1687 通过 / 0 失败 / 6 忽略（运行时实测，三方独立求和一致；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 1780 通过 / 0 失败 / 6 忽略（运行时实测，三方独立求和一致；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -128,7 +131,13 @@ M5 新增 crate（零第三方依赖，均 `#![forbid(unsafe_code)]`）：`zl-js
 `zl-task`（Task 模型 / 状态机 / 时间线导出 / Document）、`zl-principal`（主体 / 能力 / 权限矩阵 / 审批），
 `zl-sched`（就绪队列 / 配额计量 / 步执行器）、`zl-taskcenter`（任务中心 HTML/动作/视图）。
 `zl-kernel` 从 M3 的文档加载器扩展为 M5 任务内核；`zhulong` 增加 `task` 六子命令。
-共 19 个自有 crate，`Cargo.lock` 里 `source =` 0 行。
+
+M6 新增 crate（同样零第三方依赖、`forbid(unsafe_code)`）：`zl-ipc`（13 字节帧协议 / Transport / Endpoint）、
+`zl-js`（`ScriptEngine` trait + 诚实桩 + `FakeEngine`，不绑死任何引擎）、
+`zl-webapi`（绑定元数据 + `bindings!` 三道防线 + R-L1-a 布局依赖标注）、
+`zl-scripthost`（bin `zhulong-script`：握手 → 装桩 → 桩指令）。
+`zl-kernel` 接入脚本会话与崩溃隔离；`zhulong` 增加 `ipc --trace` / `webapi --list` 子命令。
+共 23 个自有 crate，`Cargo.lock` 里 `source =` 0 行。
 
 依赖方向严格单向：下层对上层一无所知。文本引擎通过 trait 注入，布局与绘制只认 `TextEngine`，
 所以点阵字体、TrueType 与 CFF 引擎可以互换，将来换别的解析器也不需要改布局代码。
@@ -179,6 +188,14 @@ M5 新增 crate（零第三方依赖，均 `#![forbid(unsafe_code)]`）：`zl-js
   （审批人须有 `SideEffect` 能力，无权裁决零副作用）、就绪队列（优先级 + 提交序、不抢占）、
   配额计量（每阶段检查点）、任务 Document（Semantic 模式可跳过布局与绘制）、Headless 渲染、
   多窗口与任务中心 HTML 视图。任务终止与内存上限只在阶段边界检查，无进程级硬顶
+- **脚本骨架（M6）**：脚本在独立进程运行（`zhulong-script`），与内核经自研 13 字节帧 IPC 协议
+  （`zl-ipc`：小端头 + UTF-8 JSON 控制负载 + 二进制大块，`zhulong ipc --trace` 可打印帧）；
+  `ScriptEngine` trait 可注入（`zl-js`：`eval/call/define_global/...`，当前仅 `stub|fake`，
+  桩对未知 JS 明确报 `UnsupportedByStub`，绝不静默假成功）；
+  Web API 绑定层（`zl-webapi`）强制元数据：每个 API 必须声明 `needs`（是否需要布局）/`effect`（副作用）
+  /`caps`（能力），`zhulong webapi --list` 可查；R-L1-a 布局依赖全名单标注，几何调用
+  （`getBoundingClientRect` 等 19 项）在内核留痕（`LayoutDependency` + 原因码，M7 语义引擎的输入）；
+  **脚本进程崩溃不影响内核与 GUI**（QA 真实 kill 进程实测），Job Object 挂载失败自动降级普通子进程
 
 ## 平台支持现状
 
@@ -210,7 +227,9 @@ M5 新增 crate（零第三方依赖，均 `#![forbid(unsafe_code)]`）：`zl-js
 
 ## 已知限制
 
-- **没有 JavaScript；网络只到「能加载页面」这一层**。`zhulong open` 接受
+- **没有 JavaScript；网络只到「能加载页面」这一层**。M6 已搭好脚本通路（独立进程 + IPC + trait + 绑定骨架），
+  但引擎本体待用户批准依赖后接入，当前仅 `stub|fake` 桩实现，**不执行真实 JavaScript**；
+  页面 `<script>` 标签仍不会被执行。`zhulong open` 接受
   `http(s)://` 与 `file://` 地址，两种协议均已实测可访问公网。HTTPS 用 Windows
   SChannel 系统信任链校验服务器证书；非 Windows 平台明确报 `Unsupported`
   （与「请求失败」分开）。HTTP 客户端 v1 不支持代理，也不支持 keep-alive
@@ -262,8 +281,14 @@ M5 新增 crate（零第三方依赖，均 `#![forbid(unsafe_code)]`）：`zl-js
     以及审批人鉴权（内核在 `decide()` 前校验 `SideEffect` 能力，无权主体零副作用）。
   设计见 `docs/05-m5-design.md`（v1.3 + D-14），批次 A 结论见 `docs/06-m5-batch-a-signoff.md`。
   **剩余边界**：任务终止与内存只有阶段边界保证（1 秒终止只对阶段边界成立，无进程级内存硬顶）。
-- **M6 脚本**（未开工）：在独立进程里运行的解释器，通过消息与页面交互（需批准第三方 JS 引擎）
-- **M7 语义**（未开工）：Semantic 模式、语义快照、知识库
+- **M6 脚本**（骨架已完成，2026-12-03，基线 1780 / 0 / 6，QA Round 2 `ROUTE: NoOne`）：
+  用户裁定「先搭骨架，引擎延后」。已交付：脚本独立进程 + 自研 13 字节帧 IPC（`zl-ipc`）、
+  可注入 `ScriptEngine` trait + 诚实桩（`zl-js`）、Web API 绑定与 R-L1-a 布局依赖标注（`zl-webapi`）、
+  脚本宿主 `zhulong-script`、崩溃隔离与 Job Object 降级、`zhulong ipc --trace` / `webapi --list`。
+  设计见 `docs/09-m6-design.md`（含 D-15~D-18 裁定），PRD 见 `docs/08-m6-prd.md`。
+  **待批准**：JS 引擎本体（Boa / QuickJS / 自研三选一）= M6-19（P2），须逐项批准依赖后接入，
+  届时页面 `<script>` 执行（M6-20）与引擎兼容性冒烟（M6-21）随之解锁。
+- **M7 语义**（未开工）：Semantic 模式、语义快照、知识库；M6 的 `LayoutDependency` 留痕是其规则引擎输入
 - **M8 扩展**（未开工）：本地 API、MCP、Wasm 组件（需批准 Wasm 运行时）
 - **M9 云端**（未开工）：节点注册、任务迁移、分布式调度
 

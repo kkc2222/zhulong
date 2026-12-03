@@ -6,16 +6,16 @@
 | 项 | 值 |
 | --- | --- |
 | 快照日期 | 2026-12-03 |
-| 当前 HEAD | `05a6786`（M5 代码终态，全部完成）；本页之后另有文档提交，见 `git log -1` |
-| 远程 | `origin/main` 原同步至 `49a9dcf`（M5 批次 A/B）；批次 C 的 8 个提交本次收尾推送 |
-| 全量测试基线 | **1687 通过 / 0 失败 / 6 忽略**（`cargo test --workspace --offline` 运行时实测，awk 遍历 `test result:` 各字段求和；批次 A 1482 → 批次 B 1575 → 批次 C 代码 1658 → QA+CLI 编号修复 1684 → 导出身份修复 1687；M4 基线 1102） |
-| 里程碑 | **M0–M5 全部完成**（M5 批次 A / B / C 均 QA `ROUTE: NoOne` 结项）；M6–M9 未开工 |
-| 依赖 | 19 个自有 crate，**零第三方依赖**（`Cargo.lock` 里 `source =` 0 行） |
-| `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（24 处 `// SAFETY:`）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处 |
+| 当前 HEAD | `52214c8`（M6 骨架代码终态，QA `ROUTE: NoOne`）；本页之后另有文档提交，见 `git log -1` |
+| 远程 | `origin/main` 原同步至 `8f3e6d6`（M0–M5 全部推送）；M6 的 5 个提交本次收尾推送 |
+| 全量测试基线 | **1780 通过 / 0 失败 / 6 忽略**（`cargo test --workspace --offline` 运行时实测，awk 遍历 `test result:` 各字段求和；M5 终态 1687 全保持 + M6 新增 93：工程师 44 + QA 独立 47 + 冒烟 2） |
+| 里程碑 | **M0–M5 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6 骨架完成**（进程隔离 + 自研 IPC + ScriptEngine trait + 桩 + Web API 绑定骨架，QA Round 2 `ROUTE: NoOne`）；JS 引擎本体待用户批准依赖后接入（M6-19，P2）；M7–M9 未开工 |
+| 依赖 | 23 个自有 crate，**零第三方依赖**（`Cargo.lock` 里 `source =` 0 行） |
+| `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（24 处 `// SAFETY:`）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；**M6 零新增 unsafe** |
 
 ## 一句话结论
 
-浏览器已经能在桌面上打开窗口，**明文 `http://` 与加密 `https://` 都实测可访问公网**；网络上下文（Cookie / 缓存 / HSTS / 重定向 / 主体隔离）、GB18030 中文解码、CFF 字体解析、无窗口 headless 降级均已落地。2026-11-28 补上了 TLS 生产接线（`NetworkContext::new()` 装 `zl_net::tls::provider()`，走系统信任链），并顺带修好了公网证书链跨 TCP 段时的握手残帧丢失问题。**2026-11-29 完成 M4 增量渲染**（DOM 脏集 → 增量样式 → 增量布局 → 增量绘制），增量结果经 QA 独立对抗验收与全量逐节点/逐字节/逐像素相等。**2026-12-03 完成 M5 任务内核**：三批（JSON / 状态机 / 权限审批 → Document / 就绪队列 / 配额 / 步执行器 → Kernel / Headless / 多窗口 / CLI task / 任务中心 / 模式切换）全部 QA `ROUTE: NoOne` 结项，基线 1687 / 0 / 6。剩余最大缺口是**代理未接**与**GUI 外壳尚未消费增量 API**。
+浏览器已经能在桌面上打开窗口，**明文 `http://` 与加密 `https://` 都实测可访问公网**；网络上下文（Cookie / 缓存 / HSTS / 重定向 / 主体隔离）、GB18030 中文解码、CFF 字体解析、无窗口 headless 降级均已落地。2026-11-28 补上了 TLS 生产接线（`NetworkContext::new()` 装 `zl_net::tls::provider()`，走系统信任链），并顺带修好了公网证书链跨 TCP 段时的握手残帧丢失问题。**2026-11-29 完成 M4 增量渲染**（DOM 脏集 → 增量样式 → 增量布局 → 增量绘制），增量结果经 QA 独立对抗验收与全量逐节点/逐字节/逐像素相等。**2026-12-03 完成 M5 任务内核**：三批（JSON / 状态机 / 权限审批 → Document / 就绪队列 / 配额 / 步执行器 → Kernel / Headless / 多窗口 / CLI task / 任务中心 / 模式切换）全部 QA `ROUTE: NoOne` 结项。**2026-12-03 完成 M6 脚本骨架**（用户裁定「先搭骨架、引擎延后」）：4 个新 crate（`zl-ipc` 13 字节帧协议 / `zl-js` ScriptEngine trait + 诚实桩 / `zl-webapi` R-L1-a 布局标注绑定 / `zl-scripthost`）+ 内核 IPC 集成与崩溃隔离，QA Round 1 抓出 2 个真实缺陷（spawn 漏握手、JobObject 挂载无降级）修复后 Round 2 `ROUTE: NoOne`，基线 1780 / 0 / 6。剩余最大缺口是**代理未接**、**GUI 外壳尚未消费增量 API** 与 **JS 引擎待批准**。
 
 ## 断档期间发生了什么
 
@@ -59,6 +59,13 @@
 - **增量渲染（内核 API）**：DOM 脏集 → 增量样式 → 增量布局 → 增量绘制；
   `Page::relayout_dirty()` 返回需重绘的视口矩形，`Page::set_scroll()` 只重画露出区域；
   增量结果与全量逐节点/逐字节/逐像素相等（QA 独立对抗验收，10 例全绿）
+- **任务内核（M5）**：`zhulong task` 六子命令、Task 状态机与终态、时间线导出、权限矩阵与审批流、
+  就绪队列、配额计量、任务 Document、Headless 渲染、多窗口与任务中心
+- **脚本骨架（M6）**：脚本在独立进程运行（`zhulong-script`），与内核经自研 13 字节帧 IPC 协议通信；
+  `ScriptEngine` trait 可注入（当前仅 `stub|fake`，桩对未知 JS 明确报 `UnsupportedByStub` 不假成功）；
+  Web API 绑定层强制元数据（`zhulong webapi --list` 可查），R-L1-a 布局依赖全名单标注，
+  几何调用在内核留痕（`LayoutDependency` + 原因码，M7 语义引擎的输入）；
+  **脚本进程崩溃不影响内核与 GUI**（QA 真实 kill 进程实测）；`zhulong ipc --trace` 可打印帧
 
 **不能（明确边界，不是「不知道」）**
 - 代理：你给的 `http://127.0.0.1:7890` 只在 `ProxyConfig` 数据结构里，HTTP 客户端 v1 明确不支持代理；实测能通是当前环境直连可达
@@ -67,7 +74,8 @@
 - JS、表格布局、flex reverse / `align-self`、容器内滚动、GPU 合成、字体回退链、GPOS 整形
 - Linux 真机窗口（X11 后端 P11 未实现）；本机无真实 CFF 中文字体，Noto Sans CJK / 思源黑体需国产 OS 真机验证（R31 / N21）
 - **M5 已全部完成**（批次 A/B/C 均结项）：任务内核、Headless、多窗口、CLI `task` 六子命令、任务中心、模式切换、审批鉴权均已落地并通过 QA 独立验收
-- M6 脚本、M7 语义、M8 扩展、M9 云端——未开工
+- **M6 脚本骨架已完成、但引擎本体未接**：通路（进程/协议/trait/绑定/崩溃隔离）全通，当前仅 `stub|fake` 桩实现，不执行真实 JavaScript；引擎选型（Boa / QuickJS / 自研）待用户批准依赖后接入（M6-19，P2）
+- M7 语义、M8 扩展、M9 云端——未开工
 
 ## 已知缺口按优先级
 
@@ -182,12 +190,27 @@
 
 **M5 全程教训**：① 规格冲突优先级 = 裁定 > 类型定义 > 验收表 > 散文；② `execute_step` 原签名前向引用 `KernelState` 会从 L4 反向依赖 L5，D-14 用 `StepContext` trait 破解；③ 「写规则的人和测规则的人用同一套样例，全绿只证明自洽」——QA 每批都自造对抗向量，两批各抓出真实源码缺陷；④ 429 断档后用「只读核查 → 精确恢复 → 不覆盖工作区」，未丢任何在途改动。
 
+## M6 脚本骨架落地实测（2026-12-03，QA Round 2 `ROUTE: NoOne`）
+
+| 项 | 实测值 |
+| --- | --- |
+| 代码提交 | `efdbcc5`（四 crate + 内核集成）、`d4f7394`（工程师测试）、`d6d2294`（QA 对抗向量 7 文件）、`3abd7c8`（缺陷修复）、`52214c8`（spawn 冒烟） |
+| 全量基线 | 1687 → **1780**（工程师 44 + QA 独立 47 + 冒烟 2），0 失败 / 6 忽略；工程师、QA、主理人三方实测一致 |
+| 新增 crate | `zl-ipc`（13 字节帧协议 / Transport / Endpoint）、`zl-js`（`ScriptEngine` trait + 诚实桩 + `FakeEngine`）、`zl-webapi`（`BindingSpec` 元数据 + `bindings!` 三道防线 + R-L1-a 布局标注）、`zl-scripthost`（bin `zhulong-script`）；共 23 包，`source =` 0 行 |
+| 硬验收 | 13 字节帧逐偏移字节断言（D-15）；12 并发请求不串线；R-L1-a 全名单 19 项双向比对零漏标；崩溃隔离真实 kill 进程后内核存活、并行 Task 产物逐字节一致；QA 自制最小 `ScriptEngine` 可注入工厂（引擎可替换性实证）；诚实桩对 11 种未知 JS 形态全部 `UnsupportedByStub` |
+| QA Round 1 缺陷 | DEF-1（高）：`spawn_script_process` 漏发握手帧，脚本进程停在握手阶段（阴性对照钉死根因）；DEF-2（中）：JobObject 挂载被拒（宿主已在 job 内，错误码 5）时硬失败无降级。修复后 Round 2 全绿 |
+| 裁定落地 | D-15 帧头 13 字节（修正架构 §2.4 历史笔误）；D-16 unsafe 白名单不扩大、M6 零新增 unsafe；D-17 基线「只增不减」口径；D-18 脚本事件走 `Timeline::push(NetEvent, data.category=...)`，不碰 M5 冻结的 `TimelineKind` 11 变体与三字段 `StepEvent::LayoutDependency` |
+| 待批准 | JS 引擎本体（Boa / QuickJS / 自研三选一）= M6-19（P2），须用户逐项批准依赖后才开工；批准前通路保持 `stub\|fake` |
+| 已知保留 | P1 骨架（DOM/事件/定时器/fetch/导航/TCP 骨架/配额终止/CLI 工具）代码已落（T04/T05），但 P1 判据未做独立逐条验收；P2 三项（M6-19/20/21）延后 |
+
 ## 下一步建议
 
-1. **代理未接**：让 `http://127.0.0.1:7890` 真正生效（`ProxyConfig` 目前只是数据模型，HTTP 客户端 v1 不支持 CONNECT）。
-2. **GUI 外壳消费增量 API**：M4 的 `relayout_dirty` / `set_scroll` 目前只作内核 API，界面仍走全量绘制。
-3. **R31 / N21 真机验证**：需要 ≥1 台国产 OS 桌面机验证真实 CFF 中文字体，单独排期，不混进代码验收。
-4. **存量缺口独立排期**：X11 窗口后端（P11）、本地首页外链、B09 表格布局、flex reverse / `align-self`、容器内滚动。
+1. **拍板 JS 引擎（M6-19）**：M6 通路已就绪，接入引擎只需写一个 `ScriptEngine` 适配器。Boa（纯 Rust、无原生代码）是候选首选，但会引入数十个第三方包，须你逐项批准后才开工。
+2. **代理未接**：让 `http://127.0.0.1:7890` 真正生效（`ProxyConfig` 目前只是数据模型，HTTP 客户端 v1 不支持 CONNECT）。
+3. **GUI 外壳消费增量 API**：M4 的 `relayout_dirty` / `set_scroll` 目前只作内核 API，界面仍走全量绘制。
+4. **R31 / N21 真机验证**：需要 ≥1 台国产 OS 桌面机验证真实 CFF 中文字体，单独排期，不混进代码验收。
+5. **存量缺口独立排期**：X11 窗口后端（P11）、本地首页外链、B09 表格布局、flex reverse / `align-self`、容器内滚动。
+6. **M7 起需逐项批准**：M8 的 Wasm 运行时等引入第三方依赖的事项，均需你明确批准。
 5. **M6 起需逐项批准**：JS 引擎（Boa / QuickJS）与 M8 的 Wasm 运行时都要引入第三方依赖，需你明确批准才能打破零依赖原则。
 
 ## 维护约定

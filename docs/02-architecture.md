@@ -331,7 +331,7 @@ impl QuotaGuard { pub fn checkpoint(&mut self, meter: &dyn ResourceMeter, stage:
 
 **服务对象**：本机脚本进程（M6）、本机 MCP/API 进程（M8）、远端节点（M9）。一套协议，三种距离。
 
-**帧结构**（小端，固定 12 字节头）：
+**帧结构**（小端，固定 13 字节头）：
 
 ```
  0  4   u32  payload_len     负载长度，不含头；上限 MAX_PAYLOAD = 64 MiB（防 OOM）
@@ -339,8 +339,10 @@ impl QuotaGuard { pub fn checkpoint(&mut self, meter: &dyn ResourceMeter, stage:
  5  6   u8   proto_minor     次版本；取两端较小值
  6  8   u16  kind            消息类型编号，显式赋值，只增不复用（删除的编号标「保留」）
  8  9   u8   flags           bit0：负载是二进制（1）还是 UTF-8 JSON 文本（0）；其余保留
- 9 12   u32  req_id          请求/响应关联 id；通知为 0
+ 9 13   u32  req_id          请求/响应关联 id；通知为 0
 ```
+
+> **D-15 追记**：原「12 字节头 / 偏移 `9 12`」为算术笔误，字段之和 `4+1+1+2+1+4=13`，字段布局与语义不变；帧头定 13 字节，F01 验收按此。M6 设计见 `docs/09-m6-design.md`。
 
 **负载**：控制消息用 JSON 文本（`zl-json`），可读、可 `zhulong ipc --trace` 打印、对新增字段天然兼容；大块数据（帧位图 `bgra8`、PNG）用二进制负载。没有 CRC：管道与 TCP 自带完整性；帧头里有版本字节，错位时首个 `proto_major != 1` 即可检出并断开。
 
@@ -1937,7 +1939,7 @@ sequenceDiagram
 
 | 编号 | 任务 | 涉及文件 | 要做的事 | 验收 | 依赖 |
 | --- | --- | --- | --- | --- | --- |
-| F01 | 帧编解码 | `zl-ipc/src/frame.rs`、`tests/roundtrip.rs` | §2.4 的 12 字节头；`MAX_PAYLOAD`；错位检测 | 往返测试；超限/截断/版本不符的错误码 | E01 |
+| F01 | 帧编解码 | `zl-ipc/src/frame.rs`、`tests/roundtrip.rs` | §2.4 的 13 字节头（D-15）；`MAX_PAYLOAD`；错位检测 | 往返测试；超限/截断/版本不符的错误码 | E01 |
 | F02 | 消息类型 | `zl-ipc/src/msg.rs` | `MessageKind` 显式编号表、`Request/Response/Notification`、`ErrorCode` 表、JSON 序列化忽略未知键 | 测试：未知 `kind` 返回 `VersionMismatch` 且连接不断开 | F01 |
 | F03 | 传输层 | `zl-ipc/src/transport.rs` | `Transport` trait、`PipeTransport`、`TcpTransport`、握手 `Hello/HelloAck` | 用 `std::process::Command` 起一个 echo 测试子进程完成握手与往返 | F02 |
 | F04 | 端点 | `zl-ipc/src/endpoint.rs` | 读线程、`Pending` 关联、`recv_timeout`、`pump(handler, timeout)`、连接关闭回调 | 测试：并发 10 条请求各自拿到对应响应；超时返回 `Timeout` | F03 |
