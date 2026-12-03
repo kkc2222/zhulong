@@ -16,6 +16,8 @@ zl-sched.workspace = true
 zl-engine.workspace = true
 zl-text.workspace = true
 zl-json.workspace = true
+# M6：内核只经 IPC 端口与脚本进程通信，不见引擎与绑定表。
+zl-ipc.workspace = true
 
 # 仅测试用（QA 独立验收 A8/A9/A10 的集成向量）。
 [dev-dependencies]

@@ -9,6 +9,7 @@ dependencies = [
  "zl-css",
  "zl-engine",
  "zl-geom",
+ "zl-ipc",
  "zl-json",
  "zl-kernel",
  "zl-paint",
@@ -17,6 +18,7 @@ dependencies = [
  "zl-task",
  "zl-taskcenter",
  "zl-text",
+ "zl-webapi",
 ]
 
 [[package]]
@@ -65,6 +67,21 @@ name = "zl-inflate"
 version = "0.1.0"
 
 [[package]]
+name = "zl-ipc"
+version = "0.1.0"
+dependencies = [
+ "zl-json",
+]
+
+[[package]]
+name = "zl-js"
+version = "0.1.0"
+dependencies = [
+ "zl-ipc",
+ "zl-json",
+]
+
+[[package]]
 name = "zl-json"
 version = "0.1.0"
 
@@ -75,6 +92,7 @@ dependencies = [
  "zl-dom",
  "zl-engine",
  "zl-geom",
+ "zl-ipc",
  "zl-json",
  "zl-net",
  "zl-netctx",
@@ -150,6 +168,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zl-scripthost"
+version = "0.1.0"
+dependencies = [
+ "zl-ipc",
+ "zl-js",
+ "zl-json",
+ "zl-webapi",
+]
+
+[[package]]
 name = "zl-task"
 version = "0.1.0"
 dependencies = [
@@ -181,4 +209,12 @@ version = "0.1.0"
 dependencies = [
  "zl-geom",
  "zl-paint",
+]
+
+[[package]]
+name = "zl-webapi"
+version = "0.1.0"
+dependencies = [
+ "zl-js",
+ "zl-json",
 ]

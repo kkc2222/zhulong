@@ -1,0 +1,13 @@
+[package]
+name = "zl-ipc"
+description = "烛龙自研 IPC：13 字节帧、消息表、本机传输与端点"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-json.workspace = true
+
+# 继承 workspace 的 lint 配置。
+[lints]
+workspace = true

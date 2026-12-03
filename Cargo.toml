@@ -34,6 +34,11 @@ zl-principal = { path = "crates/zl-principal" }
 zl-netctx = { path = "crates/zl-netctx" }
 zl-kernel = { path = "crates/zl-kernel" }
 zl-taskcenter = { path = "crates/zl-taskcenter" }
+# M6 脚本骨架：四个新增自有 crate（零第三方依赖，D-15~D-18 护栏见 docs/09-m6-design.md）。
+zl-ipc = { path = "crates/zl-ipc" }
+zl-js = { path = "crates/zl-js" }
+zl-webapi = { path = "crates/zl-webapi" }
+zl-scripthost = { path = "crates/zl-scripthost" }
 
 [profile.release]
 lto = "thin"

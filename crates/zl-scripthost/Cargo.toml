@@ -1,0 +1,20 @@
+[package]
+name = "zl-scripthost"
+description = "烛龙独立脚本进程 zhulong-script（握手 → 装桩 → 桩指令）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zhulong-script"
+path = "src/main.rs"
+
+[dependencies]
+# 脚本进程**绝不依赖 zl-kernel**（依赖禁令 D-14）：只经 zl-ipc 与内核通信。
+zl-ipc.workspace = true
+zl-js.workspace = true
+zl-webapi.workspace = true
+zl-json.workspace = true
+
+[lints]
+workspace = true

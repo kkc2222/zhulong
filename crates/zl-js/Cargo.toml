@@ -1,0 +1,14 @@
+[package]
+name = "zl-js"
+description = "烛龙脚本引擎端口：值模型、ScriptEngine trait、诚实桩与测试替身"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# 只依赖更底层的自有 crate；**不得出现任何具体引擎名**（用户裁定：引擎延后）。
+zl-ipc.workspace = true
+zl-json.workspace = true
+
+[lints]
+workspace = true

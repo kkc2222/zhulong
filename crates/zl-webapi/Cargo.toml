@@ -1,0 +1,14 @@
+[package]
+name = "zl-webapi"
+description = "烛龙 Web API 绑定骨架：强制元数据、三道防线与 R-L1-a 布局标注"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# 只认 zl-js 的接口；不得依赖 zl-kernel / zl-scripthost（依赖禁令 D-14）。
+zl-js.workspace = true
+zl-json.workspace = true
+
+[lints]
+workspace = true

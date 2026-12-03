@@ -1,7 +1,9 @@
 //! `zhulong` 命令行工具。
 
+mod ipc_cmd;
 mod task_cmd;
 mod taskcenter_app;
+mod webapi_cmd;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -74,7 +76,9 @@ fn run() -> Result<(), String> {
         print!("{USAGE}");
         return Ok(());
     }
-    if !["open", "render", "dom", "layout", "task", "taskcenter"].contains(&command.as_str()) {
+    if !["open", "render", "dom", "layout", "task", "taskcenter", "ipc", "webapi"]
+        .contains(&command.as_str())
+    {
         return Err(format!("未知命令 {command}"));
     }
     // 新命令使用自己的参数体系；四条老命令的解析路径一字未改（T-02）。
@@ -83,6 +87,13 @@ fn run() -> Result<(), String> {
     }
     if command == "taskcenter" {
         return taskcenter_app::run(rest);
+    }
+    // M6 P1：两个只读文本命令，既有命令输出完全不变。
+    if command == "ipc" {
+        return ipc_cmd::run(rest);
+    }
+    if command == "webapi" {
+        return webapi_cmd::run(rest);
     }
     let options = parse_args(command, rest)?;
     let location = match options.target.clone() {

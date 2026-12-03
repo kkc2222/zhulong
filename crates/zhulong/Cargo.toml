@@ -21,6 +21,9 @@ zl-json.workspace = true
 zl-paint.workspace = true
 zl-platform.workspace = true
 zl-text.workspace = true
+# M6 P1 可观测性：CLI 只读地查看帧与绑定表。
+zl-ipc.workspace = true
+zl-webapi.workspace = true
 
 # 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 [lints]

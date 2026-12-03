@@ -27,8 +27,8 @@ use zl_principal::{
 use zl_sched::{execute_step, ReadyQueue, SchedError, StepContext, StepReport};
 use zl_task::{
     export_task, Action, Artifact, DocId, Document, DocumentEntry, FailReason, Mode,
-    NodeRef, Step, Task, TaskError, TaskExport, TaskId, TaskSpec, TaskState, TimelineKind,
-    TimelinePolicy, Trigger, Usage,
+    NodeRef, Step, StepEvent, Task, TaskError, TaskExport, TaskId, TaskSpec, TaskState,
+    TimelineKind, TimelinePolicy, Trigger, Usage,
 };
 use zl_text::{BitmapFont, TextEngine};
 
@@ -177,13 +177,13 @@ pub struct TaskFilter {
 /// 放在一个私有结构里有两个好处：M3 已有的字段不必改形状；步执行器借用
 /// `tasks` 时仍可独立借用 `documents` 做无头布局。
 #[derive(Debug)]
-struct KernelState {
+pub(crate) struct KernelState {
     /// 任务表（按 ID 排序，遍历顺序稳定）。
-    tasks: BTreeMap<u64, Task>,
+    pub(crate) tasks: BTreeMap<u64, Task>,
     /// 每个主体的任务 ID（按创建顺序）。
     tasks_by_principal: BTreeMap<u32, Vec<TaskId>>,
     /// 任务内的文档对象（键 = 任务 ID + 文档 ID）。
-    documents: BTreeMap<(u64, u32), Document>,
+    pub(crate) documents: BTreeMap<(u64, u32), Document>,
     /// 任务入队的单调纳秒。
     queued_ns: BTreeMap<u64, u64>,
     /// 脚本目标预先登记的步骤。
@@ -250,12 +250,16 @@ pub struct Kernel {
     clock: Arc<dyn Clock>,
     /// 主体种类速查：绑定策略要用。
     kinds: BTreeMap<PrincipalId, PrincipalKind>,
-    /// M5 任务内核状态。
-    state: KernelState,
+    /// M5 任务内核状态（M6 的脚本会话也放在这里，供 `script_host.rs` 访问）。
+    pub(crate) state: KernelState,
     /// 内核配置。
     cfg: KernelConfig,
     /// 无头渲染器（持有与 GUI 侧同口径的文本引擎）。
-    headless: HeadlessRenderer,
+    pub(crate) headless: HeadlessRenderer,
+    /// 每个 Task 的脚本会话；M5 路径下恒为空（M6-11③）。
+    pub(crate) script_sessions: BTreeMap<u64, crate::script_host::ScriptSession>,
+    /// 布局依赖事件缓冲（M7 消费，StepEvent 三字段不变，D-18）。
+    pub(crate) step_event_buffer: Vec<StepEvent>,
 }
 
 impl fmt::Debug for Kernel {
@@ -306,6 +310,8 @@ impl Kernel {
             state,
             cfg,
             headless,
+            script_sessions: BTreeMap::new(),
+            step_event_buffer: Vec::new(),
         }
     }
 
@@ -909,9 +915,13 @@ impl Kernel {
         Ok(export_task(task, self.state.boot_seq, created_at, &artifacts))
     }
 
-    /// 事件循环转一圈：先调度就绪任务，空闲时返回 `Idle`（不睡眠）。
+    /// 事件循环转一圈：先泵脚本会话，再调度就绪任务，空闲时返回 `Idle`（不睡眠）。
+    ///
+    /// 没有脚本会话时 `pump_script_sessions` 立即返回 0，M5 行为逐字节不变（M6-11③）。
     pub fn pump(&mut self, timeout: Duration) -> KernelEvent {
         let _ = timeout;
+        // 脚本侧同步请求在 pump 中即时回复，内核不阻塞等待脚本。
+        let _script_events = self.pump_script_sessions(Duration::from_millis(1));
         let Some(entry) = self.state.ready.pop() else {
             return KernelEvent::Idle;
         };

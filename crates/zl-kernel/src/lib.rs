@@ -23,12 +23,18 @@
 pub mod events;
 pub mod headless;
 pub mod kernel;
+mod r#loop;
 pub mod loader;
+pub mod script_host;
 
 pub use events::KernelEvent;
 pub use headless::{HeadlessOutcome, HeadlessRenderer, VisualRequest};
 pub use kernel::{Kernel, KernelConfig, KernelError, TaskFilter, TaskSummary, TaskView};
 pub use loader::{resolve_url, DocumentLoader, LoadError, LoadedDocument};
+// M6：脚本会话对外只暴露状态与事件缓冲，内核侧不出现引擎类型。
+pub use script_host::{
+    push_script_timeline, ScriptDispatcher, ScriptSession, ScriptStatus,
+};
 
 // 任务内核的常用类型从数据层原样转出，上层不必为了拿一个类型就多依赖一个 crate。
 pub use zl_sched::{SchedError, StepContext, StepReport};
