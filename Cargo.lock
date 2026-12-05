@@ -109,6 +109,7 @@ dependencies = [
  "zl-platform",
  "zl-principal",
  "zl-sched",
+ "zl-semantic",
  "zl-task",
  "zl-text",
 ]
@@ -207,6 +208,7 @@ dependencies = [
  "zl-json",
  "zl-principal",
  "zl-text",
+ "zl-webapi",
 ]
 
 [[package]]

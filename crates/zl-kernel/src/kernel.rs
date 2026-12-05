@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +26,7 @@ use zl_principal::{
     Principal, PrincipalId, PrincipalKind, PrincipalRegistry, Scope, TaskRef, verify_approval,
 };
 use zl_sched::{execute_step, ReadyQueue, SchedError, StepContext, StepReport};
+use zl_semantic::SemanticSnapshot;
 use zl_task::{
     export_task, Action, Artifact, DocId, Document, DocumentEntry, FailReason, Mode,
     NodeRef, Step, StepEvent, Task, TaskError, TaskExport, TaskId, TaskSpec, TaskState,
@@ -48,6 +50,8 @@ pub struct KernelConfig {
     pub max_concurrent_tasks: usize,
     /// 时间线产物保留策略。
     pub timeline_policy: TimelinePolicy,
+    /// 数据根覆盖；`None` 时由内核/CLI 经 `zl_platform::data_dir()` 解析（D-20）。
+    pub data_root: Option<PathBuf>,
 }
 
 impl Default for KernelConfig {
@@ -56,6 +60,7 @@ impl Default for KernelConfig {
             nominal_viewport: Viewport { width: 1280.0, height: 800.0 },
             max_concurrent_tasks: 4,
             timeline_policy: TimelinePolicy::default(),
+            data_root: None,
         }
     }
 }
@@ -258,8 +263,10 @@ pub struct Kernel {
     pub(crate) headless: HeadlessRenderer,
     /// 每个 Task 的脚本会话；M5 路径下恒为空（M6-11③）。
     pub(crate) script_sessions: BTreeMap<u64, crate::script_host::ScriptSession>,
-    /// 布局依赖事件缓冲（M7 消费，StepEvent 三字段不变，D-18）。
-    pub(crate) step_event_buffer: Vec<StepEvent>,
+    /// 布局依赖事件缓冲（按任务归属，D-28；StepEvent 三字段不变，D-18）。
+    pub(crate) step_event_buffer: Vec<(TaskId, StepEvent)>,
+    /// 最新语义快照：键为（任务号，文档号），供任务中心只读回看。
+    pub(crate) semantic_snapshots: BTreeMap<(u64, u32), SemanticSnapshot>,
 }
 
 impl fmt::Debug for Kernel {
@@ -312,6 +319,7 @@ impl Kernel {
             headless,
             script_sessions: BTreeMap::new(),
             step_event_buffer: Vec::new(),
+            semantic_snapshots: BTreeMap::new(),
         }
     }
 
@@ -611,10 +619,21 @@ impl Kernel {
         let doc_id = DocId(self.state.next_doc_id);
         self.state.next_doc_id = self.state.next_doc_id.saturating_add(1);
         let viewport = self.cfg.nominal_viewport;
+        let semantic = self
+            .state
+            .tasks
+            .get(&id.0)
+            .ok_or(KernelError::NotFound(id))?
+            .mode
+            == Mode::Semantic;
         let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
         task.attach_document(DocumentEntry { doc_id, url: url.to_string() })
             .map_err(|error| KernelError::TaskAt(id, error))?;
-        let document = Document::new(doc_id, url.to_string(), html, viewport);
+        let document = if semantic {
+            Document::from_html_document(doc_id, url.to_string(), html, viewport)
+        } else {
+            Document::new(doc_id, url.to_string(), html, viewport)
+        };
         self.state.documents.insert((id.0, doc_id.0), document);
         Ok(doc_id)
     }
@@ -622,6 +641,31 @@ impl Kernel {
     /// 只读查询任务内的文档。
     pub fn document(&self, id: TaskId, doc: DocId) -> Option<&Document> {
         self.state.documents.get(&(id.0, doc.0))
+    }
+
+    /// 按任务归属取出步内事件，其他任务的事件原样保留（D-28）。
+    pub(crate) fn take_step_events(&mut self, id: TaskId) -> Vec<StepEvent> {
+        let mut mine = Vec::new();
+        let mut others = Vec::new();
+        for (owner, event) in std::mem::take(&mut self.step_event_buffer) {
+            if owner == id {
+                mine.push(event);
+            } else {
+                others.push((owner, event));
+            }
+        }
+        self.step_event_buffer = others;
+        mine
+    }
+
+    /// 只读查询任务的最新语义快照。
+    pub fn semantic_snapshot(&self, id: TaskId, doc: DocId) -> Option<&SemanticSnapshot> {
+        self.semantic_snapshots.get(&(id.0, doc.0))
+    }
+
+    /// 记录一次语义快照；只保留最新一份。
+    pub(crate) fn record_semantic_snapshot(&mut self, id: TaskId, doc: DocId, snapshot: SemanticSnapshot) {
+        self.semantic_snapshots.insert((id.0, doc.0), snapshot);
     }
 
     /// 登记一条审批请求（供任务中心与测试直接构造待审批任务）。
@@ -771,6 +815,16 @@ impl Kernel {
             let _ = approval;
             self.state.pending_steps.insert(id.0, step.clone());
         }
+        // Semantic：步前按需升级，做完语义提取后步末降级；不触发规则时完全不布局。
+        let semantic = self
+            .state
+            .tasks
+            .get(&id.0)
+            .is_some_and(|task| task.mode == Mode::Semantic);
+        if semantic {
+            let mut executor = crate::semantic::SemanticExecutor::new(self, monotonic);
+            return executor.run_step(id, step);
+        }
         // Headless：始终布局，只有截图/视觉断言才画。
         let want_paint = step.actions.iter().any(|action| {
             matches!(action, Action::Screenshot | Action::Look)
@@ -904,6 +958,9 @@ impl Kernel {
             }
             if let Some(frame) = document.frame() {
                 artifacts.push(Artifact::Frame { doc: entry.doc_id, png: Arc::new(frame.to_png()) });
+            }
+            if let Some(snapshot) = self.semantic_snapshots.get(&(id.0, entry.doc_id.0)) {
+                artifacts.push(Artifact::Semantic { doc: entry.doc_id, json: snapshot.to_json() });
             }
         }
         let created_at = task

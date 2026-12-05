@@ -26,6 +26,8 @@ pub mod kernel;
 mod r#loop;
 pub mod loader;
 pub mod script_host;
+pub mod semantic;
+pub mod takeover;
 
 pub use events::KernelEvent;
 pub use headless::{HeadlessOutcome, HeadlessRenderer, VisualRequest};
@@ -35,6 +37,9 @@ pub use loader::{resolve_url, DocumentLoader, LoadError, LoadedDocument};
 pub use script_host::{
     push_script_timeline, ScriptDispatcher, ScriptSession, ScriptStatus,
 };
+// M7：语义快照只读句柄与语义执行器由内核统一转出。
+pub use semantic::SemanticExecutor;
+pub use zl_semantic::SemanticSnapshot;
 
 // 任务内核的常用类型从数据层原样转出，上层不必为了拿一个类型就多依赖一个 crate。
 pub use zl_sched::{SchedError, StepContext, StepReport};

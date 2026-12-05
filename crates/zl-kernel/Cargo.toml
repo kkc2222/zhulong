@@ -16,6 +16,7 @@ zl-sched.workspace = true
 zl-engine.workspace = true
 zl-text.workspace = true
 zl-json.workspace = true
+zl-semantic.workspace = true
 # M6：内核只经 IPC 端口与脚本进程通信，不见引擎与绑定表。
 zl-ipc.workspace = true
 

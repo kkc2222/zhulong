@@ -12,6 +12,7 @@ use zl_ipc::transport::{handshake, PipeTransport, Transport};
 use zl_ipc::{ConnId, Endpoint, Handler, Hello, IpcError, MessageKind, Notification, Request};
 use zl_json::Value as Json;
 use zl_platform::{JobLimits, JobObject};
+use zl_principal::ElevationPolicy;
 use zl_task::{
     DocId, Document, FailReason, StepEvent, Task, TaskId, TaskState, TimelineKind, Trigger,
 };
@@ -87,7 +88,7 @@ pub struct ScriptDispatcher<'a> {
     task: &'a mut Task,
     documents: &'a mut BTreeMap<(u64, u32), Document>,
     text: &'a dyn TextEngine,
-    step_event_buffer: &'a mut Vec<StepEvent>,
+    step_event_buffer: &'a mut Vec<(TaskId, StepEvent)>,
     mono_ns: u64,
     /// 是否收到过连接关闭事件。
     pub closed: bool,
@@ -100,7 +101,7 @@ impl<'a> ScriptDispatcher<'a> {
         task: &'a mut Task,
         documents: &'a mut BTreeMap<(u64, u32), Document>,
         text: &'a dyn TextEngine,
-        step_event_buffer: &'a mut Vec<StepEvent>,
+        step_event_buffer: &'a mut Vec<(TaskId, StepEvent)>,
         mono_ns: u64,
     ) -> ScriptDispatcher<'a> {
         ScriptDispatcher {
@@ -137,11 +138,22 @@ impl<'a> ScriptDispatcher<'a> {
         data.insert("reason", Json::String(reason));
 
         // 两条痕互不替代：M7 消费三字段 StepEvent，task export 读回 data。
-        self.step_event_buffer.push(StepEvent::LayoutDependency {
-            api: api.clone(),
-            doc: DocId(doc),
-            node,
-        });
+        self.step_event_buffer.push((
+            self.task_id,
+            StepEvent::LayoutDependency {
+                api: api.clone(),
+                doc: DocId(doc),
+                node,
+            },
+        ));
+        if self.task.policy.elevation == ElevationPolicy::Deny {
+            data.insert("policy", Json::String("deny".to_string()));
+            push_script_timeline(self.task, "LayoutDependency", data, self.mono_ns);
+            return Err(IpcError::Protocol(format!(
+                "任务 T-{} 的升级策略禁止布局依赖，不返回伪造零尺寸",
+                self.task_id.0
+            )));
+        }
         push_script_timeline(self.task, "LayoutDependency", data, self.mono_ns);
 
         // 无布局就现做；升级失败/节点缺失都返回明确中文错误，不伪造零尺寸。
@@ -321,9 +333,18 @@ impl Kernel {
         self.script_sessions.get(&task_id.0)
     }
 
-    /// 当前累积的布局依赖事件（M7 消费入口）。
-    pub fn script_step_events(&self) -> &[StepEvent] {
-        &self.step_event_buffer
+    /// 当前累积的布局依赖事件（兼容 M6 的只读入口）。
+    pub fn script_step_events(&self) -> Vec<StepEvent> {
+        self.step_event_buffer.iter().map(|(_, event)| event.clone()).collect()
+    }
+
+    /// 按任务归属取出事件（D-28）。
+    pub fn script_step_events_for(&self, task_id: TaskId) -> Vec<StepEvent> {
+        self.step_event_buffer
+            .iter()
+            .filter(|(owner, _)| *owner == task_id)
+            .map(|(_, event)| event.clone())
+            .collect()
     }
 
     /// 主动结束一个脚本会话；进程终止会另外记崩溃时间线。
