@@ -1,0 +1,18 @@
+[package]
+name = "zl-semantic"
+description = "Zhulong 浏览器内核 - M7 语义快照与规则提取（零第三方依赖）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-json.workspace = true
+zl-dom.workspace = true
+zl-css.workspace = true
+zl-layout.workspace = true
+zl-net.workspace = true
+zl-task.workspace = true
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true
