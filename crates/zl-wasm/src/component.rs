@@ -27,6 +27,20 @@ use zl_task::extractor::ExtractorBinding;
 /// 内核注入时钟：返回当前「毫秒」读数（冻结时钟下恒定，D-33）。
 pub type ClockFn = Arc<dyn Fn() -> i64 + Send + Sync>;
 
+/// D-42 输出定位打包：`(out_ptr << 32) | out_len`（两值均按 u32 语义解释）。
+///
+/// 这是宿主与组件之间**显式稳定的 ABI 约定**（不依赖 rustc 对元组返回的
+/// 内部 sret 形态）；组件侧用同一公式打包，宿主侧用 [`unpack_output`] 解包。
+pub fn pack_output(out_ptr: u32, out_len: u32) -> i64 {
+    (((out_ptr as u64) << 32) | (out_len as u64)) as i64
+}
+
+/// D-42 输出定位解包：见 [`pack_output`]。
+pub fn unpack_output(packed: i64) -> (u32, u32) {
+    let packed = packed as u64;
+    ((packed >> 32) as u32, packed as u32)
+}
+
 /// 实例化期 `Store` 数据：资源限制器（D-34 组件级内存上限）。
 struct StoreData {
     /// 每次提取独立构建的线性内存 / 实例限额。
@@ -229,10 +243,12 @@ impl Component {
             extract.call(&mut store, (in_ptr, input.len() as i32)),
             "extract",
         )?;
-        let out_ptr = ((packed as u64) >> 32) as u32;
-        let out_len = (packed as u64) as u32;
+        let (out_ptr, out_len) = unpack_output(packed);
 
         // 宿主读输出前做越界校验（§5.6），再读出 UTF-8 JSON。
+        // 输出长度上限沿用 §9 口径：out_len 受线性内存上限
+        // （StoreLimits.memory_limit_bytes，D-34 组件级）天然约束，
+        // 越界一律拒绝，不再另设限额。
         // out_len == 0 表示空输出（组件没有产出记录）。
         let memory_size = memory.data(&store).len();
         let out_len = out_len as usize;
@@ -282,5 +298,25 @@ impl Component {
                 _ => ExtractorError::Trap(format!("{what} 执行失败：{error}")),
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{pack_output, unpack_output};
+
+    #[test]
+    fn 打包解包往返() {
+        for (ptr, len) in [(0u32, 0u32), (1, 1), (0x7FFF_FFFF, 12_345)] {
+            assert_eq!(unpack_output(pack_output(ptr, len)), (ptr, len));
+        }
+    }
+
+    #[test]
+    fn 高位指针经_i64_负数域往返不变() {
+        // out_ptr 最高位为 1 时 packed 的 i64 形态是负数：按位往返必须不变。
+        let packed = pack_output(0xFFFF_0000, 0x1234);
+        assert!(packed < 0, "高 32 位有效时 i64 形态应为负数");
+        assert_eq!(unpack_output(packed), (0xFFFF_0000, 0x1234));
     }
 }
