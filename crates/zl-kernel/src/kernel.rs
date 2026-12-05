@@ -267,6 +267,10 @@ pub struct Kernel {
     pub(crate) step_event_buffer: Vec<(TaskId, StepEvent)>,
     /// 最新语义快照：键为（任务号，文档号），供任务中心只读回看。
     pub(crate) semantic_snapshots: BTreeMap<(u64, u32), SemanticSnapshot>,
+    /// 每份最新快照对应的可复现编号：键为（任务号，文档号），值为
+    /// `snap-<任务号>-r<版本>-s<步号>`（§9.3）。编号与快照同步登记，知识库桥接
+    /// 等消费者都能取到，不必由快照结构体承载额外字段。
+    pub(crate) semantic_snapshot_ids: BTreeMap<(u64, u32), String>,
     /// 语言模型闸门：默认 `NoModel`、策略关闭，三个调用点零请求零时间线（D-24）。
     pub(crate) model_gate: ModelGate,
 }
@@ -322,6 +326,7 @@ impl Kernel {
             script_sessions: BTreeMap::new(),
             step_event_buffer: Vec::new(),
             semantic_snapshots: BTreeMap::new(),
+            semantic_snapshot_ids: BTreeMap::new(),
             model_gate: ModelGate::new(None, false, 0),
         }
     }
@@ -685,9 +690,23 @@ impl Kernel {
         self.authorize(who, capability, None, if write { "写入知识库" } else { "读取知识库" })
     }
 
-    /// 记录一次语义快照；只保留最新一份。
-    pub(crate) fn record_semantic_snapshot(&mut self, id: TaskId, doc: DocId, snapshot: SemanticSnapshot) {
+    /// 记录一次语义快照及其可复现编号；只保留最新一份。
+    pub(crate) fn record_semantic_snapshot(
+        &mut self,
+        id: TaskId,
+        doc: DocId,
+        snapshot: SemanticSnapshot,
+        snapshot_id: String,
+    ) {
         self.semantic_snapshots.insert((id.0, doc.0), snapshot);
+        self.semantic_snapshot_ids.insert((id.0, doc.0), snapshot_id);
+    }
+
+    /// 只读查询某任务某文档最新快照的编号（§9.3，`snap-<任务号>-r<版本>-s<步号>`）。
+    ///
+    /// 知识库桥接等消费者用它把每条记录的 `Source.snapshot_id` 填成真实编号（K-A2）。
+    pub fn semantic_snapshot_id(&self, id: TaskId, doc: DocId) -> Option<&str> {
+        self.semantic_snapshot_ids.get(&(id.0, doc.0)).map(String::as_str)
     }
 
     /// 登记一条审批请求（供任务中心与测试直接构造待审批任务）。

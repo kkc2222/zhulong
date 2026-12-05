@@ -55,10 +55,13 @@ impl<'a> KbBridge<'a> {
             .semantic_snapshot(id, doc)
             .ok_or(KernelError::NotFound(id))?
             .clone();
-        let mut inputs = snapshot_records(&snapshot);
+        // 快照编号是快照级元数据：由执行器步内生成并登记，所有消费者都能取到（K-A2）。
+        let snapshot_id = self.kernel.semantic_snapshot_id(id, doc).map(str::to_string);
+        let mut inputs: Vec<RecordInput> = Vec::new();
 
-        // 模板字段同样走带上下文的包装入口，Source 不落兜底空值（T05 必修）。
         if let Some(tpl) = template {
+            // 给出模板时按该 schema 定向入账（US7：按 schema 追加同一实体表），
+            // 不走九分组全量摊平。模板字段仍走带上下文的包装入口，Source 不落兜底空值（T05 必修）。
             let (dom, styles, url, layout) = {
                 let document = self.kernel.document(id, doc).ok_or(KernelError::NotFound(id))?;
                 (
@@ -73,9 +76,21 @@ impl<'a> KbBridge<'a> {
                 doc_id: snapshot.doc.doc_id,
                 revision: snapshot.doc.revision,
             };
-            let records = apply_template_with(&dom, &styles, layout.as_ref(), tpl, &doc_ref, &url)
-                .map_err(|error| KernelError::Io(error.to_string()))?;
-            inputs.extend(records.iter().map(record_input_of));
+            // `ExtractError` 当前只有 `NeedsLayout` 一个变体：它是升级信号（D-23）。
+            // 步末降级后布局已丢弃，此时改用步内已写入快照 extras 的同 schema 记录，
+            // 既保留真实来源，又不把升级信号误判为 I/O 错误。
+            let records = match apply_template_with(&dom, &styles, layout.as_ref(), tpl, &doc_ref, &url) {
+                Ok(records) => records,
+                Err(zl_semantic::ExtractError::NeedsLayout { .. }) => snapshot
+                    .extras
+                    .iter()
+                    .filter(|extra| extra.schema == tpl.schema)
+                    .cloned()
+                    .collect(),
+            };
+            inputs.extend(records.iter().map(|record| record_input_of(record, snapshot_id.as_deref())));
+        } else {
+            inputs = snapshot_records(&snapshot, snapshot_id.as_deref());
         }
 
         let mut kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
@@ -148,11 +163,14 @@ fn export_namespace(
 }
 
 /// 把快照的九个分组摊平成带真实来源的记录。
-fn snapshot_records(snapshot: &SemanticSnapshot) -> Vec<RecordInput> {
+///
+/// `snapshot_id` 是快照级编号（`snap-<任务号>-r<版本>-s<步号>`），写进每条
+/// 记录的 `Source`，让知识库记录能回链到产出它的快照（K-A2）。
+fn snapshot_records(snapshot: &SemanticSnapshot, snapshot_id: Option<&str>) -> Vec<RecordInput> {
     let mut out = Vec::new();
     let source = |node: &NodeLocator| Source {
         task_id: snapshot.doc.task_id,
-        snapshot_id: None,
+        snapshot_id: snapshot_id.map(str::to_string),
         url: snapshot.url.clone(),
         node: node.clone(),
         extractor: snapshot.provenance.extractor.clone(),
@@ -214,7 +232,7 @@ fn snapshot_records(snapshot: &SemanticSnapshot) -> Vec<RecordInput> {
         push(&mut out, "semantic.image", fields, source(&item.node));
     }
     for extra in &snapshot.extras {
-        out.push(record_input_of(extra));
+        out.push(record_input_of(extra, snapshot_id));
     }
     out
 }
@@ -233,17 +251,21 @@ fn root_locator(snapshot: &SemanticSnapshot) -> NodeLocator {
         })
 }
 
-fn record_input_of(extra: &ExtraRecord) -> RecordInput {
+fn record_input_of(extra: &ExtraRecord, snapshot_id: Option<&str>) -> RecordInput {
     let mut fields = extra.fields.clone();
     fields.insert("hidden", Value::Bool(extra.hidden));
     if let Some(reason) = extra.hidden_reason {
         fields.insert("hidden_reason", Value::String(reason.as_str().to_string()));
     }
+    let mut source = extra.source.clone();
+    if source.snapshot_id.is_none() {
+        source.snapshot_id = snapshot_id.map(str::to_string);
+    }
     RecordInput {
         schema: extra.schema.clone(),
         schema_version: 1,
         fields,
-        source: extra.source.clone(),
+        source,
         time_ms: None,
         confidence: None,
     }

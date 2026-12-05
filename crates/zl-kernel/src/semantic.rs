@@ -17,17 +17,22 @@ pub struct SemanticExecutor<'a> {
     kernel: &'a mut Kernel,
     started_ns: u64,
     step_seq: u32,
+    /// 本步是否真的升级过；决定步末是否清零连续升级计数（M-05）。
+    elevated_this_step: bool,
 }
 
 impl<'a> SemanticExecutor<'a> {
     /// 构造执行器；`started_ns` 是步开始时的绝对单调纳秒。
     pub fn new(kernel: &'a mut Kernel, started_ns: u64) -> Self {
-        SemanticExecutor { kernel, started_ns, step_seq: 0 }
+        SemanticExecutor { kernel, started_ns, step_seq: 0, elevated_this_step: false }
     }
 
     /// 步前：取本步事件 → `render_need` → 记决策（D-28 按任务归属取事件）。
     pub fn prepare(&mut self, id: TaskId, step: &Step) -> Result<RenderNeed, KernelError> {
         self.step_seq = step.seq;
+        self.elevated_this_step = false;
+        // 模型预算是「每步」口径：步首重置，避免跨步累积到永久静默（G10 / D-24）。
+        self.kernel.model_gate.reset_calls();
         let events = self.kernel.take_step_events(id);
         let task = self
             .kernel
@@ -106,6 +111,8 @@ impl<'a> SemanticExecutor<'a> {
         data.insert("by", Value::String("render_need".to_string()));
         data.insert("elapsed_ms", Value::Int(elapsed_ms));
         self.push_event(id, data, now);
+        // 本步确实升级：步末据此保留连续计数（M-05），不重复累加。
+        self.elevated_this_step = true;
 
         let consecutive = {
             let task = self.kernel.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
@@ -206,7 +213,7 @@ impl<'a> SemanticExecutor<'a> {
         let now = self.kernel.monotonic_ns();
         let mut data = Value::object();
         data.insert("category", Value::String("SemanticExtract".to_string()));
-        data.insert("snapshot_id", Value::String(snapshot_id));
+        data.insert("snapshot_id", Value::String(snapshot_id.clone()));
         data.insert("doc", Value::Int(i64::from(doc.0)));
         data.insert("revision", Value::Int(i64::from(snapshot.doc.revision)));
         data.insert(
@@ -214,7 +221,7 @@ impl<'a> SemanticExecutor<'a> {
             Value::String(format!("{}x{}", viewport.width as u32, viewport.height as u32)),
         );
         self.push_event(id, data, now);
-        self.kernel.record_semantic_snapshot(id, doc, snapshot.clone());
+        self.kernel.record_semantic_snapshot(id, doc, snapshot.clone(), snapshot_id);
         Ok(snapshot)
     }
 
@@ -251,8 +258,12 @@ impl<'a> SemanticExecutor<'a> {
         data.insert("artifacts", Value::Int(artifacts.len() as i64));
         data.insert("elapsed_ms", Value::Int(((now.saturating_sub(self.started_ns)) / 1_000_000) as i64));
         self.push_event(id, data, now);
-        if let Some(task) = self.kernel.state.tasks.get_mut(&id.0) {
-            task.consecutive_elevations = 0;
+        // 连续升级计数：本步未升级才清零，让连续升级能累计到阈值触发建议（M-05）。
+        // 升级发生在 elevate()，那里已经加过一次，步末只负责在未升级时归零。
+        if !self.elevated_this_step {
+            if let Some(task) = self.kernel.state.tasks.get_mut(&id.0) {
+                task.consecutive_elevations = 0;
+            }
         }
         Ok(())
     }
@@ -309,7 +320,8 @@ fn reason_values(need: &RenderNeed) -> Value {
     Value::Array(
         need.reasons
             .iter()
-            .map(|reason| Value::String(zl_task::render_need::reason_label(reason)))
+            // 并列稳定原因码与中文描述（G08 四要素，如 `R-L1-b 指针动作 click 需要布局`）。
+            .map(|reason| Value::String(zl_task::render_need::reason_text(reason)))
             .collect(),
     )
 }

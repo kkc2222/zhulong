@@ -43,6 +43,14 @@ impl ModelGate {
         self.calls.get()
     }
 
+    /// 每步开始时重置预算计数（G10 / D-24）。
+    ///
+    /// `max_calls` 是**每步**预算，不是整个任务生命周期的预算；执行器在步首
+    /// 调用本方法，让新的一步重新享有完整额度，而不是跨步累积到永久静默。
+    pub fn reset_calls(&self) {
+        self.calls.set(0);
+    }
+
     /// 注入模型的名称；没有模型时返回空串。
     pub fn model_name(&self) -> &str {
         self.model.as_ref().map_or("", |model| model.name())

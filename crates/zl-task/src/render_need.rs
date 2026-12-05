@@ -125,6 +125,30 @@ pub fn should_suggest_headless(task: &Task, need: &RenderNeed) -> bool {
     need.level > RenderLevel::L0 && task.consecutive_elevations >= 5
 }
 
+/// 升级原因的稳定原因码（G08 四要素之一），如 `R-L1-b`。
+///
+/// 与 [`reason_label`] 的中文描述并列写入时间线：原因码保证机器可读、
+/// 跨版本稳定，中文描述保证用户可读。八条规则各有唯一编码。
+pub fn reason_code(reason: &ElevationReason) -> &'static str {
+    match reason {
+        ElevationReason::RL1a { .. } => "R-L1-a",
+        ElevationReason::RL1b { .. } => "R-L1-b",
+        ElevationReason::RL1c { .. } => "R-L1-c",
+        ElevationReason::RL1d => "R-L1-d",
+        ElevationReason::RL1e => "R-L1-e",
+        ElevationReason::RL2a { .. } => "R-L2-a",
+        ElevationReason::RL2b { .. } => "R-L2-b",
+        ElevationReason::RL2c => "R-L2-c",
+    }
+}
+
+/// 原因码与中文描述并列的时间线文案，形如 `R-L1-b 指针动作 click 需要布局`。
+///
+/// 同时含稳定编码与可读描述，触发者信息（动作名、API 名等）保留在中文描述中。
+pub fn reason_text(reason: &ElevationReason) -> String {
+    format!("{} {}", reason_code(reason), reason_label(reason))
+}
+
 /// 原因码的中文短名，供时间线记录（不向用户裸抛枚举名）。
 pub fn reason_label(reason: &ElevationReason) -> String {
     match reason {
