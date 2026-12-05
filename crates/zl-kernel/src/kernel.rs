@@ -269,7 +269,14 @@ pub struct Kernel {
     pub(crate) semantic_snapshots: BTreeMap<(u64, u32), SemanticSnapshot>,
     /// 每份最新快照对应的可复现编号：键为（任务号，文档号），值为
     /// `snap-<任务号>-r<版本>-s<步号>`（§9.3）。编号与快照同步登记，知识库桥接
-    /// 等消费者都能取到，不必由快照结构体承载额外字段。
+    /// 等消费者都能取到，不必由快照结构体承载额外字段（裁定 D-29）。
+    ///
+    /// 生命周期：随语义快照一起，在每步 `extract_and_store_with` 成功产出快照时
+    /// 由 `record_semantic_snapshot` 原子登记；键为 `(任务号, 文档号)`，同一文档
+    /// 的新一步直接覆盖旧值，因此多步执行时编号始终指向最新快照，不会串到上一步，
+    /// 多任务交错也按 `(任务, 文档)` 精确定位、互不干扰。映射为内存态，M7 本地
+    /// 节点够用；任务取消不清此映射（与 `semantic_snapshots` 同生命周期），
+    /// 让已产出的知识库记录仍可回链。
     pub(crate) semantic_snapshot_ids: BTreeMap<(u64, u32), String>,
     /// 语言模型闸门：默认 `NoModel`、策略关闭，三个调用点零请求零时间线（D-24）。
     pub(crate) model_gate: ModelGate,
@@ -691,6 +698,10 @@ impl Kernel {
     }
 
     /// 记录一次语义快照及其可复现编号；只保留最新一份。
+    ///
+    /// 登记时机：每步 `SemanticExecutor::extract_and_store_with` 成功产出快照后
+    /// 立即调用，快照与编号在同一函数里成对写入（`insert` 覆盖同键旧值），
+    /// 保证编号与快照永不错位。多步覆盖时永远是最新步的编号胜出。
     pub(crate) fn record_semantic_snapshot(
         &mut self,
         id: TaskId,
@@ -705,6 +716,8 @@ impl Kernel {
     /// 只读查询某任务某文档最新快照的编号（§9.3，`snap-<任务号>-r<版本>-s<步号>`）。
     ///
     /// 知识库桥接等消费者用它把每条记录的 `Source.snapshot_id` 填成真实编号（K-A2）。
+    /// 严格按 `(任务, 文档)` 定位，多任务交错不串号。快照若脱离执行器直接构造
+    /// （未经登记），返回 `None`；消费者据此保持编号为空，不伪造（D-29）。
     pub fn semantic_snapshot_id(&self, id: TaskId, doc: DocId) -> Option<&str> {
         self.semantic_snapshot_ids.get(&(id.0, doc.0)).map(String::as_str)
     }

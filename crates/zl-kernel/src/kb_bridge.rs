@@ -93,6 +93,15 @@ impl<'a> KbBridge<'a> {
             inputs = snapshot_records(&snapshot, snapshot_id.as_deref());
         }
 
+        // 统一兜底：无论记录来自九分组、模板 extras 还是模型输出 extras，
+        // 入 KB 前都必须带真实快照编号（K-A2）。无映射（脱离执行器直接入 KB）时
+        // 保持 None，绝不伪造编号（D-29）。就近回填 + 此兜底双保险，零漏 None。
+        for input in &mut inputs {
+            if input.source.snapshot_id.is_none() {
+                input.source.snapshot_id = snapshot_id.as_deref().map(str::to_string);
+            }
+        }
+
         let mut kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
             .map_err(|error| KernelError::Io(error.to_string()))?;
         let mut count = 0usize;
@@ -166,6 +175,11 @@ fn export_namespace(
 ///
 /// `snapshot_id` 是快照级编号（`snap-<任务号>-r<版本>-s<步号>`），写进每条
 /// 记录的 `Source`，让知识库记录能回链到产出它的快照（K-A2）。
+///
+/// 编号只从执行器登记的内存映射取得；若快照脱离执行器直接入 KB（如调用方
+/// 自行构造快照），映射为空则 `snapshot_id` 传 `None`，此处保持 `None`，
+/// **不伪造编号**（D-29）。模板 extras 与模型输出 extras 同样经本函数的
+/// `record_input_of` 回填，零漏。
 fn snapshot_records(snapshot: &SemanticSnapshot, snapshot_id: Option<&str>) -> Vec<RecordInput> {
     let mut out = Vec::new();
     let source = |node: &NodeLocator| Source {
