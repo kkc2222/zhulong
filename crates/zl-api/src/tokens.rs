@@ -71,6 +71,53 @@ impl TokenRegistry {
         let token = Token::generate().map_err(|error| {
             ApiError::internal(format!("令牌生成失败（熵源不可用）：{error}"))
         })?;
+        let principal = self.insert(kernel, label, scopes, token);
+        Ok(principal)
+    }
+
+    /// 用调用方提供的 hex 登记令牌（H03：`--token <令牌>` 启动参数用）。
+    ///
+    /// hex 必须是 64 个十六进制字符；其余校验与 [`Self::create`] 相同。
+    /// 返回 `(principal_id, 已登记的作用域)`。
+    pub fn register_hex(
+        &mut self,
+        kernel: &mut Kernel,
+        label: &str,
+        scopes: &[String],
+        hex: &str,
+    ) -> Result<PrincipalId, ApiError> {
+        let checked = zl_principal::TokenScopes::new(scopes);
+        if !checked.all_known() {
+            return Err(ApiError::invalid_params(
+                "未知作用域：可用作用域见 zl_principal::KNOWN_SCOPES",
+            ));
+        }
+        let token = Token::from_hex(hex)
+            .ok_or_else(|| ApiError::invalid_params("令牌需要 64 个十六进制字符（32 字节）"))?;
+        let entry_principal = self.entries.iter().find(|entry| entry.token == token).map(|entry| entry.principal);
+        if let Some(existing) = entry_principal {
+            return Ok(existing);
+        }
+        let registered = kernel.register_program_with_grants(label, scopes);
+        let principal = registered.id;
+        self.entries.push(TokenEntry {
+            token,
+            principal,
+            scopes: scopes.to_vec(),
+            label: label.to_string(),
+            revoked: false,
+        });
+        Ok(principal)
+    }
+
+    /// 登记一条已构造的令牌（create 与 register_hex 的公共尾部）。
+    fn insert(
+        &mut self,
+        kernel: &mut Kernel,
+        label: &str,
+        scopes: &[String],
+        token: Token,
+    ) -> (String, PrincipalId) {
         let registered = kernel.register_program_with_grants(label, scopes);
         let principal = registered.id;
         let hex = token.to_hex();
@@ -81,7 +128,7 @@ impl TokenRegistry {
             label: label.to_string(),
             revoked: false,
         });
-        Ok((hex, principal))
+        (hex, principal)
     }
 
     /// 按 hex 认证；未命中 / 已吊销 → `None`（调用方回 `E_NO_SCOPE`）。

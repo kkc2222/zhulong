@@ -1,5 +1,6 @@
 //! `zhulong` 命令行工具。
 
+mod api_cmd;
 mod ipc_cmd;
 mod kb_cmd;
 mod task_cmd;
@@ -26,6 +27,9 @@ zhulong 0.1 — 烛龙浏览器内核
   zhulong dom    <文件.html>                           打印解析出的 DOM 树
   zhulong layout <文件.html> [--width W]               打印布局树（每个盒子的坐标）
   zhulong kb query|export --namespace <名字>           中文查询或导出语义知识库
+  zhulong api    [--stdio | --port <端口>] [--token <令牌>] [--scope <作用域>]
+                                                       启动本地 API 服务（stdio JSON Lines
+                                                       或只绑 127.0.0.1 的 TCP，令牌鉴权）
 
 网络：open 命令接受 http:// 与 file:// 地址；请求经过网络上下文，
       Cookie 与缓存按上下文隔离（跨域跳转不带 Cookie）。
@@ -78,7 +82,7 @@ fn run() -> Result<(), String> {
         print!("{USAGE}");
         return Ok(());
     }
-    if !["open", "render", "dom", "layout", "task", "taskcenter", "ipc", "webapi", "kb"]
+    if !["open", "render", "dom", "layout", "task", "taskcenter", "ipc", "webapi", "kb", "api"]
         .contains(&command.as_str())
     {
         return Err(format!("未知命令 {command}"));
@@ -93,6 +97,10 @@ fn run() -> Result<(), String> {
     // M7 批次 C：知识库只读命令。
     if command == "kb" {
         return kb_cmd::run(rest);
+    }
+    // M8 批次 B：本地 API 服务（stdio JSON Lines / 本机回环 TCP）。
+    if command == "api" {
+        return api_cmd::run(rest);
     }
     // M6 P1：两个只读文本命令，既有命令输出完全不变。
     if command == "ipc" {

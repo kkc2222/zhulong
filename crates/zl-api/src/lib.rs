@@ -23,11 +23,21 @@
 pub mod dispatch;
 pub mod envelope;
 pub mod errors;
+pub mod line;
+pub mod local_server;
 pub mod methods;
 pub mod tokens;
 
-pub use dispatch::dispatch;
+pub use dispatch::{dispatch, dispatch_request};
 pub use envelope::{ApiErrorBody, ApiRequest, ApiResponse, MAX_LINE_BYTES};
 pub use errors::{error_code_doc, ApiError, ApiErrorCode};
+pub use line::{bind_local, LineTransport, ServerError, StdioLineTransport, TcpLineTransport, LOCAL_BIND};
+pub use local_server::{serve_connection, serve_stdio, serve_tcp, serve_tcp_with_listener};
 pub use methods::{lookup_method, methods, Effect, MethodSpec, ParamSpec};
 pub use tokens::{TokenEntry, TokenRegistry};
+
+// 下游 crate（zl-mcp / zhulong）按设计只依赖 zl-api + 自有 crate，
+// 这里把要用到的内核与主体类型原样转出，避免它们各自多依赖一层。
+pub use zl_kernel::Kernel;
+pub use zl_principal::KNOWN_SCOPES;
+pub use zl_principal::PrincipalId;

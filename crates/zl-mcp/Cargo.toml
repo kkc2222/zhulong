@@ -1,0 +1,28 @@
+[package]
+name = "zl-mcp"
+description = "Zhulong 浏览器内核 - MCP 服务（JSON-RPC 2.0 over stdio，Q9 最小实现面）"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "zhulong-mcp"
+path = "src/main.rs"
+
+[lib]
+name = "zl_mcp"
+path = "src/lib.rs"
+
+[dependencies]
+# 只依赖自有 crate（C1：本 crate 零第三方）。
+zl-api.workspace = true
+zl-json.workspace = true
+
+# 集成测试直接构造内核与主体（运行时依赖闭包不含它们，仅测试用）。
+[dev-dependencies]
+zl-kernel.workspace = true
+zl-principal.workspace = true
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true

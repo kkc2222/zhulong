@@ -31,6 +31,26 @@ impl Token {
         self.0.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
+    /// 从调用方提供的 hex 恢复令牌原值（H03：`--token <令牌>` 启动参数用）。
+    ///
+    /// 长度不是 64 或含非十六进制字符时返回 `None`；大小写均接受。
+    pub fn from_hex(hex: &str) -> Option<Token> {
+        let bytes = hex.as_bytes();
+        if bytes.len() != 64 {
+            return None;
+        }
+        let mut value = [0u8; 32];
+        for index in 0..32 {
+            let high = hex_nibble(bytes[index * 2]);
+            let low = hex_nibble(bytes[index * 2 + 1]);
+            if high == ILLEGAL_NIBBLE || low == ILLEGAL_NIBBLE {
+                return None;
+            }
+            value[index] = (high << 4) | low;
+        }
+        Some(Token(value))
+    }
+
     /// 常数时间比较（防时序旁路；逐字节异或累加，不提前返回）。
     pub fn matches_hex(&self, hex: &str) -> bool {
         let bytes = hex.as_bytes();
@@ -127,7 +147,8 @@ fn caps_for_scope(scope: &str) -> Option<&'static [Capability]> {
     match scope {
         "task:create" | "task:submit" => Some(&[Capability::CreateTask]),
         // `task:step` 的 API 层判定用 D-40 新增的 `StepTask`；内核 `run_step`
-        // 的既有入口核对 `CreateTask`（C6：内核行为不变），所以一并授予。
+        // 的既有入口核对 `CreateTask`（C6：M8 不改内核行为，故翻译表补
+        // `CreateTask`；内核入口收敛后可收窄为仅 `StepTask`）。
         "task:step" => Some(&[Capability::StepTask, Capability::CreateTask]),
         "task:pause" => Some(&[Capability::PauseTask]),
         "task:resume" => Some(&[Capability::ResumeTask]),
@@ -155,6 +176,19 @@ mod tests {
         assert_eq!(hex.len(), 64, "32 字节的 hex 是 64 个字符");
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert!(token.matches_hex(&hex), "自己的 hex 应当能对上");
+    }
+
+    #[test]
+    fn hex_恢复与往返一致且非法输入被拒() {
+        let token = Token::generate().expect("Windows 应当提供熵源");
+        let hex = token.to_hex();
+        assert_eq!(Token::from_hex(&hex), Some(token), "自己的 hex 应当能恢复");
+        assert_eq!(Token::from_hex(""), None);
+        assert_eq!(Token::from_hex(&hex[..32]), None);
+        assert_eq!(Token::from_hex(&"g".repeat(64)), None);
+        // 大写 hex 同样接受。
+        let upper = hex.to_uppercase();
+        assert_eq!(Token::from_hex(&upper).as_ref().map(|t| t.to_hex()), Some(hex));
     }
 
     #[test]
