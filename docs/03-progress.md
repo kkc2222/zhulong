@@ -224,6 +224,17 @@
 
 **D-29 的取舍值得记一笔**：主理人最初要求给 `SemanticSnapshot` 尾部加 `snapshot_id` 字段，工程师核实后发现与 QA 的三处护栏（完整 struct literal、16 键序断言、SCHEMA 双向审计）编译级冲突。裁定是**不改测试口径、改用功能等价的内核映射方案**——编号语义由 `Source.snapshot_id` 承载，K-A2 照样满足。这与 M4 的纪律一致：护栏是防漂移资产，不能为了让实现好写就放宽；QA 独立向量优先于实现便利。
 
+## M8 外接面实测（进行中：工程师三批完成，QA 待跑 `ROUTE: NoOne`）
+
+| 项 | 实测值 |
+| --- | --- |
+| 代码提交 | 批次 A：`536376f`（T01 基础设施：entropy/令牌/zl-api 骨架）+ `c211e6d`（T02 方法表/分发/CLI api 子命令）；批次 B：`fd79a25`（T03 zl-api line/local_server/tokens.register_hex + zl-mcp + api 接线）、`5d47898`（T04 zl-wasm wasmi 0.32.3 + D-34 两级计量 + 提取器桥接）、`fc47a9a`（m8-t04b D-42 打包/解包收敛）；批次 C：`b85904d`（T05 H06/H07/kb.* 转正/全量对账） |
+| 新增 crate | `zl-api`（方法表宏 + 唯一分发 + 令牌注册表 + 行传输 + 本地服务）、`zl-mcp`（bin `zhulong-mcp`，JSON-RPC 工具面）、`zl-wasm`（wasmi 0.32.3 宿主 + 白名单 + 计量）；28 包、`source =` 41 行（全部在 wasmi 依赖闭包内，逐包双 target 核对） |
+| 全量基线 | 1912 → 批次 B 后 2020/0/6 → 批次 C 后 **2046 通过 / 0 失败 / 6 忽略**（+26：zl-kb 冲突 5 + zl-netctx 导出导入/克隆 10 + zl-api netctx_api 9 + CLI migrate/对账各 1）；`CARGO_INCREMENTAL=0 cargo test --workspace --offline` 运行时实测 |
+| M8 判据（工程师自查） | H01/H03/H04（批次 A/B）、H02/D-31/D-32（批次 A/B）、H05/E-A1~A3/D-33/D-34（批次 B）、H06-a/b/c + N-A3/N-A4/N-A6 + D-35（批次 C：clone 分区键、export 审批流 + 落盘、events JSONL）、H07-a + D-36（批次 C：三路径冲突拒绝 + migrate 钩子签名 + CLI 人触发形态）、E-A4/E-A5/E-A6 既有对账不变 |
+| 红线复核 | `source =` 41 行零新增；`unsafe` 零新增（SAFETY 计数 25 不变）；冻结类型（`TimelineKind` 11 变体、三字段 `StepEvent::LayoutDependency`）零 diff；`Task.extractor` 之外零新增公开字段；`clippy --workspace --offline` 0 告警；既有 CLI 输出零回退 |
+| 待办 | QA 独立对抗（M8 完成判据 PRD §8 九条逐条）；`zhulong api` / `zhulong-mcp` 真机冒烟；H07-b 迁移执行框架（P1）按设计延后 |
+
 ## 下一步建议
 
 1. **拍板 JS 引擎（M6-19）**：M6 通路已就绪，接入引擎只需写一个 `ScriptEngine` 适配器。Boa（纯 Rust、无原生代码）是候选首选，但会引入数十个第三方包，须你逐项批准后才开工。
