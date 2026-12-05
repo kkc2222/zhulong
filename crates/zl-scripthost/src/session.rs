@@ -15,6 +15,9 @@ use zl_js::{
 };
 use zl_json::Value as Json;
 
+/// 桩调用记录：API 名 →（参数名，参数值）的映射。
+type HostCalls = BTreeMap<String, (String, Vec<Value>)>;
+
 /// 桩引擎名。
 pub const ENGINE_STUB: &str = "stub";
 /// 测试替身引擎名；本轮 `--engine` 只允许这两个值。
@@ -215,7 +218,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     accept_handshake(transport.as_mut(), &local)
         .map_err(|error| format!("脚本进程握手失败：{error}"))?;
 
-    let (engine, host_calls): (Box<dyn ScriptEngine>, BTreeMap<String, (String, Vec<Value>)>) =
+    let (engine, host_calls): (Box<dyn ScriptEngine>, HostCalls) =
         match engine_name.as_str() {
             ENGINE_STUB => {
                 let mut stub = StubScriptEngine::new();

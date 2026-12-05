@@ -68,13 +68,13 @@ pub const fn is_valid_binding(needs: Needs, effect: Effect, caps: &[&str]) -> bo
     let _ = needs;
     match effect {
         Effect::Read => true,
-        Effect::WriteDom => caps.len() > 0,
+        Effect::WriteDom => !caps.is_empty(),
         Effect::SideEffect(kind) => {
             let known = matches!(
                 kind,
                 ApprovalKind::Navigate | ApprovalKind::Network | ApprovalKind::DomWrite
             );
-            known && caps.len() > 0
+            known && !caps.is_empty()
         }
     }
 }

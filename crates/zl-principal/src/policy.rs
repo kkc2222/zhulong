@@ -205,10 +205,8 @@ pub fn decide(
                 return Decision::Deny(DenyReason::ProgramDefault);
             }
         }
-        Capability::ElevateMode => {
-            if policy.elevation == ElevationPolicy::Deny {
-                return Decision::Deny(DenyReason::PolicyDenied("策略禁止提升运行模式".to_string()));
-            }
+        Capability::ElevateMode if policy.elevation == ElevationPolicy::Deny => {
+            return Decision::Deny(DenyReason::PolicyDenied("策略禁止提升运行模式".to_string()));
         }
         _ => {}
     }

@@ -741,8 +741,10 @@ impl QuotaBackend for Win32Quota {
     }
 
     fn process_memory(&self) -> Option<ProcessMemory> {
-        let mut counters = ProcessMemoryCounters::default();
-        counters.cb = size_of::<ProcessMemoryCounters>() as u32;
+        let mut counters = ProcessMemoryCounters {
+            cb: size_of::<ProcessMemoryCounters>() as u32,
+            ..ProcessMemoryCounters::default()
+        };
         // SAFETY: `GetCurrentProcess` 返回伪句柄，无需关闭；计数器是栈上的有效缓冲区，
         // `cb` 已设为结构大小；`GetProcessMemoryInfo` 只在该缓冲区内写入。
         let ok = unsafe {
