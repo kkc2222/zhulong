@@ -8,8 +8,10 @@
 //! 整棵树可以廉价地整体替换，为「不可变快照 + 并行样式/布局」打基础。
 
 pub mod dirty;
+pub mod path;
 
 pub use dirty::{DirtySet, DomEdit};
+pub use path::{node_path, path_string, resolve_path, PathStep};
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};

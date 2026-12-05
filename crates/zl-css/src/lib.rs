@@ -15,7 +15,7 @@ pub use color::{color_from_value, named_color, parse_hex};
 pub use flex::{AlignItems, FlexDirection, FlexWrap, JustifyContent};
 pub use parser::{parse_inline_declarations, parse_stylesheet, parse_value, Declaration, Rule, Stylesheet, Unit, Value};
 pub use position::{Clear, Float, Overflow, Position, VerticalAlign, Visibility};
-pub use selector::{AttrOp, Combinator, Selector, Simple, Specificity};
+pub use selector::{parse_selector, AttrOp, Combinator, Selector, Simple, Specificity};
 pub use style::{
     compute_styles, compute_styles_dirty, BorderStyle, Display, Length, LineHeight, Style, StyleTree, TextAlign, WhiteSpace,
 };

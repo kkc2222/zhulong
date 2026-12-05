@@ -333,6 +333,24 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// 解析**单个**选择器；逗号列表、空串或尾部有多余内容时返回 `None`。
+///
+/// M7 的规则提取只接受单选择器（模板字段、landmark 匹配等），
+/// 这条入口是既有私有 `Parser` 的薄封装，不改变 `parse_selector_list` 的行为。
+pub fn parse_selector(src: &str) -> Option<Selector> {
+    let mut parser = Parser::new(src.as_bytes());
+    parser.skip_trivia();
+    if parser.at_end() {
+        return None;
+    }
+    let selector = parser.parse_selector()?;
+    parser.skip_trivia();
+    if !parser.at_end() {
+        return None;
+    }
+    Some(selector)
+}
+
 /// 解析选择器列表。任一选择器无效时整体无效（与 CSS 一致）。
 pub fn parse_selector_list(src: &[u8]) -> Option<Vec<Selector>> {
     let mut p = Parser::new(src);
