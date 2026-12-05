@@ -54,6 +54,17 @@ pub trait QuotaBackend: Send + Sync {
 
     /// 创建一个作业句柄；平台不支持时返回 `Err(PlatformError::Unsupported)`。
     fn create_job(&self, limits: JobLimits) -> Result<Box<dyn Job>, PlatformError>;
+
+    /// 安全熵源：把 `bytes` 填充为密码学安全的随机字节（N5 / H02 令牌）。
+    ///
+    /// 默认实现返回中文 `Unsupported`（与 R27 降级口径一致）：平台不支持时
+    /// **宁可报错也不用伪随机凑数**——令牌的安全性完全取决于这里的随机质量。
+    fn entropy(&self, bytes: &mut [u8]) -> Result<(), PlatformError> {
+        let _ = bytes;
+        Err(PlatformError::Unsupported(
+            "当前平台不支持熵源（安全随机数）".to_string(),
+        ))
+    }
 }
 
 /// 平台无关的作业句柄契约。
@@ -139,6 +150,15 @@ pub fn process_memory() -> Option<ProcessMemory> {
     crate::quota_backend().process_memory()
 }
 
+/// 安全熵源（E12 预留项补齐，H02 令牌 / N5 的唯一随机来源）。
+///
+/// 本函数是安全签名：把 `bytes` 填充为密码学安全的随机字节，平台分支在
+/// 后端选择处收口（Windows 走 `win32.rs` 的 `SystemFunction036`，
+/// 非 Windows 降级后端明确返回中文 `Unsupported`）。
+pub fn entropy(bytes: &mut [u8]) -> Result<(), PlatformError> {
+    crate::quota_backend().entropy(bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +185,30 @@ mod tests {
         let text = error.to_string();
         assert!(matches!(error, PlatformError::Unsupported(_)));
         assert!(text.contains("当前平台不支持 Job Object"), "实际文案：{text}");
+    }
+
+    #[test]
+    fn 降级后端熵源返回中文不支持() {
+        let mut bytes = [0u8; 32];
+        let error = UNSUPPORTED_QUOTA
+            .entropy(&mut bytes)
+            .err()
+            .expect("降级后端不应当提供熵源");
+        assert!(matches!(error, PlatformError::Unsupported(_)), "实际错误：{error:?}");
+        let text = error.to_string();
+        assert!(text.contains("不支持熵源"), "实际文案：{text}");
+        assert!(
+            bytes.iter().all(|&byte| byte == 0),
+            "降级后端不得用伪随机凑数，缓冲区应保持原样"
+        );
+    }
+
+    #[test]
+    fn 安全熵源签名可在不写平台分支的测试里调用() {
+        // Windows 上走真熵源应当成功；非 Windows 上返回中文 Unsupported，
+        // 两种结果都证明「平台分支只在后端选择处收口」。
+        let mut bytes = [0u8; 16];
+        let _ = entropy(&mut bytes);
     }
 
     #[test]

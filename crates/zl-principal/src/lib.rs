@@ -29,6 +29,7 @@
 pub mod approval;
 pub mod ids;
 pub mod policy;
+pub mod token;
 
 pub use approval::{
     ApprovalError, ApprovalKind, ApprovalLog, ApprovalOutcome, ApprovalRecord, ApprovalRequest,
@@ -39,6 +40,7 @@ pub use policy::{
     decide, ActionRequest, Capability, Decision, DenyReason, Grant, Scope, TaskRef,
 };
 pub use policy::{ElevationPolicy, TaskPolicy};
+pub use token::{KNOWN_SCOPES, Token, TokenScopes};
 
 use std::collections::HashMap;
 use std::fmt;

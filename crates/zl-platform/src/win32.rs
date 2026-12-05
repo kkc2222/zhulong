@@ -297,6 +297,13 @@ extern "system" {
     ) -> i32;
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    /// 安全熵源：文档名 `RtlGenRandom`，实际导出名是 `SystemFunction036`。
+    /// 返回值是 Windows 的 `BOOLEAN`（非零 = 成功）。
+    fn SystemFunction036(buffer: *mut c_void, length: u32) -> u8;
+}
+
 /// 窗口过程可以读到的那部分状态。它被 [`Window`] 独占持有，窗口过程通过
 /// `GWLP_USERDATA` 找到它；主线程阻塞在消息循环里时它才会被访问，所以不存在并发。
 struct State {
@@ -804,6 +811,28 @@ impl QuotaBackend for Win32Quota {
         }
         Ok(Box::new(Win32Job { handle, kill_on_close: limits.kill_on_job_close }))
     }
+
+    fn entropy(&self, bytes: &mut [u8]) -> Result<(), PlatformError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if bytes.len() > u32::MAX as usize {
+            return Err(PlatformError::Other(
+                "熵源请求长度超出单次调用的上限".to_string(),
+            ));
+        }
+        // SAFETY: `bytes.as_mut_ptr()` 指向调用方提供的可写缓冲区，长度参数与
+        // `bytes.len()` 一致；`SystemFunction036`（RtlGenRandom）只在该缓冲区
+        // 范围内写入随机字节，不保留指针、不产生其它副作用。
+        let ok = unsafe {
+            SystemFunction036(bytes.as_mut_ptr() as *mut c_void, bytes.len() as u32)
+        };
+        if ok == 0 {
+            Err(PlatformError::Io("熵源（安全随机数）读取失败".to_string()))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// Win32 作业句柄。
@@ -937,6 +966,18 @@ mod quota_tests {
     fn 进程内存估算可读() {
         let memory = QUOTA_BACKEND.process_memory().expect("Windows 应当提供进程内存估算");
         assert!(memory.working_set > 0);
+    }
+
+    #[test]
+    fn 熵源能产出非全零且两次不同的字节() {
+        let mut first = [0u8; 32];
+        let mut second = [0u8; 32];
+        QUOTA_BACKEND.entropy(&mut first).expect("Windows 应当提供熵源");
+        QUOTA_BACKEND.entropy(&mut second).expect("Windows 应当提供熵源");
+        assert!(first.iter().any(|&byte| byte != 0), "熵源不应产出全零字节");
+        assert_ne!(first, second, "两次熵源读数不应完全相同（32 字节全同即异常）");
+        // 空缓冲区应当是空操作而不是错误。
+        QUOTA_BACKEND.entropy(&mut []).expect("空缓冲区请求应当成功");
     }
 
     #[test]

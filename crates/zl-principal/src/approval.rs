@@ -25,6 +25,8 @@ pub enum ApprovalKind {
     Navigate,
     /// 使用人的网络上下文（含登录态）。
     UseHumanContext,
+    /// 导出网络上下文（M8 D-35：导出必须经人确认，N-A3）。
+    ExportNetworkContext,
 }
 
 impl ApprovalKind {
@@ -37,6 +39,7 @@ impl ApprovalKind {
             ApprovalKind::Delete => "删除数据",
             ApprovalKind::Navigate => "站外导航",
             ApprovalKind::UseHumanContext => "使用人的网络上下文",
+            ApprovalKind::ExportNetworkContext => "导出网络上下文",
         }
     }
 }
@@ -211,7 +214,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn 六种审批种类都有中文说明() {
+    fn 全部审批种类都有中文说明() {
         let kinds = [
             ApprovalKind::Submit,
             ApprovalKind::Purchase,
@@ -219,11 +222,18 @@ mod tests {
             ApprovalKind::Delete,
             ApprovalKind::Navigate,
             ApprovalKind::UseHumanContext,
+            ApprovalKind::ExportNetworkContext,
         ];
         for kind in kinds {
             assert!(!kind.label().is_empty());
             assert_eq!(kind.to_string(), kind.label());
         }
+    }
+
+    #[test]
+    fn 导出网络上下文的审批文案与裁定一致() {
+        // M8 D-35：新增变体的中文 label 以裁定原文为准。
+        assert_eq!(ApprovalKind::ExportNetworkContext.label(), "导出网络上下文");
     }
 
     #[test]
