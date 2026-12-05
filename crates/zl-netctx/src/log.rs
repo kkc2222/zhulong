@@ -4,11 +4,16 @@
 //! 网络事件日志：上下文里发生了什么，可导出。
 //!
 //! 日志是**环形**的：超过上限后丢最旧的一条，因此一个上下文不会因为
-//! 长时间运行而把内存吃光。导出格式是 JSON 文本（M8 的 `zl-json` 落地前
-//! 这里手写一份最小实现，字段很少，够用即可）。
+//! 长时间运行而把内存吃光。导出格式有两种：
+//!
+//! - [`NetEventLog::export`]：单个 JSON 对象 `{"events":[…]}`（M8 之前的手写
+//!   实现，**字节口径不变**，既有测试不动）；
+//! - [`NetEventLog::export_lines`]：JSON Lines（每行一条事件，N-A4），
+//!   供 `netctx.events` 方法与落盘导出使用，序列化统一走 `zl-json`。
 
 use std::collections::VecDeque;
 
+use zl_json::Value;
 use zl_principal::PrincipalId;
 
 /// 网络上下文里发生的一件事。
@@ -60,6 +65,59 @@ impl NetEvent {
             NetEvent::Redirected { .. } => "redirected",
             NetEvent::Cleared => "cleared",
             NetEvent::Destroyed => "destroyed",
+        }
+    }
+
+    /// 事件的 `zl-json` 表示（键序固定，导出可复现）。
+    pub fn to_value(&self) -> Value {
+        let mut root = Value::object();
+        root.insert("kind", Value::String(self.kind().to_string()));
+        match self {
+            NetEvent::Bound { principal } => {
+                root.insert("principal", Value::Int(i64::from(principal.0)));
+            }
+            NetEvent::Requested { method, url } => {
+                root.insert("method", Value::String(method.clone()));
+                root.insert("url", Value::String(url.clone()));
+            }
+            NetEvent::Completed { url, status, bytes, from_cache } => {
+                root.insert("url", Value::String(url.clone()));
+                root.insert("status", Value::Int(i64::from(*status)));
+                root.insert("bytes", Value::Int(*bytes as i64));
+                root.insert("from_cache", Value::Bool(*from_cache));
+            }
+            NetEvent::Redirected { from, to } => {
+                root.insert("from", Value::String(from.clone()));
+                root.insert("to", Value::String(to.clone()));
+            }
+            NetEvent::Cleared | NetEvent::Destroyed => {}
+        }
+        root
+    }
+
+    /// 从 `zl-json` 值还原一条事件；形态不符返回 `None`。
+    pub fn from_value(value: &Value) -> Option<NetEvent> {
+        match value.get("kind")?.as_str()? {
+            "bound" => Some(NetEvent::Bound {
+                principal: PrincipalId(value.get("principal")?.as_i64()? as u32),
+            }),
+            "requested" => Some(NetEvent::Requested {
+                method: value.get("method")?.as_str()?.to_string(),
+                url: value.get("url")?.as_str()?.to_string(),
+            }),
+            "completed" => Some(NetEvent::Completed {
+                url: value.get("url")?.as_str()?.to_string(),
+                status: u16::try_from(value.get("status")?.as_i64()?).ok()?,
+                bytes: usize::try_from(value.get("bytes")?.as_i64()?).ok()?,
+                from_cache: value.get("from_cache")?.as_bool()?,
+            }),
+            "redirected" => Some(NetEvent::Redirected {
+                from: value.get("from")?.as_str()?.to_string(),
+                to: value.get("to")?.as_str()?.to_string(),
+            }),
+            "cleared" => Some(NetEvent::Cleared),
+            "destroyed" => Some(NetEvent::Destroyed),
+            _ => None,
         }
     }
 }
@@ -137,6 +195,37 @@ impl NetEventLog {
         }
         out.push_str("]}");
         out
+    }
+
+    /// 事件日志的 `zl-json` 表示：`{"events":[…]}`，键序固定。
+    pub fn to_value(&self) -> Value {
+        let mut root = Value::object();
+        root.insert(
+            "events",
+            Value::Array(self.events.iter().map(NetEvent::to_value).collect()),
+        );
+        root
+    }
+
+    /// 导出成 JSON Lines（每行一条事件，N-A4）。
+    ///
+    /// 末尾带换行；空日志返回空字符串。序列化统一走 `zl-json`，
+    /// 同一份日志连续导出两次字节完全相同。
+    pub fn export_lines(&self) -> String {
+        let mut out = String::new();
+        for event in &self.events {
+            out.push_str(&zl_json::to_string(&event.to_value()));
+            out.push('\n');
+        }
+        out
+    }
+
+    /// 从一组事件还原日志（导入上下文用）；超出上限时按环形口径丢最旧的。
+    pub fn restore(&mut self, events: Vec<NetEvent>) {
+        self.events.clear();
+        for event in events {
+            self.push(event);
+        }
     }
 }
 

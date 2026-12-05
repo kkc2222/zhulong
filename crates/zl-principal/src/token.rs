@@ -57,13 +57,13 @@ impl Token {
         // 长度差异并进累积差值；比较路径与输入内容无关。
         let mut diff = (bytes.len() ^ 64) as u32;
         let mut candidate = [0u8; 32];
-        for index in 0..32 {
-            let high = bytes.get(index * 2).copied().map(hex_nibble).unwrap_or(ILLEGAL_NIBBLE);
-            let low = bytes.get(index * 2 + 1).copied().map(hex_nibble).unwrap_or(ILLEGAL_NIBBLE);
+        for (slot, pair) in candidate.iter_mut().enumerate() {
+            let high = bytes.get(slot * 2).copied().map(hex_nibble).unwrap_or(ILLEGAL_NIBBLE);
+            let low = bytes.get(slot * 2 + 1).copied().map(hex_nibble).unwrap_or(ILLEGAL_NIBBLE);
             // 任一半字节非法（哨值 >= 16）时，高位非零让差值必然非零。
             diff |= u32::from(high >> 4);
             diff |= u32::from(low >> 4);
-            candidate[index] = ((high & 0xF) << 4) | (low & 0xF);
+            *pair = ((high & 0xF) << 4) | (low & 0xF);
         }
         for index in 0..32 {
             diff |= u32::from(self.0[index] ^ candidate[index]);

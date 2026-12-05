@@ -12,6 +12,10 @@ zl-kernel.workspace = true
 zl-platform.workspace = true
 zl-principal.workspace = true
 
+[dev-dependencies]
+# netctx_api.rs 的分发级测试需要直接构造 Cookie（zl-kernel 传递依赖的原样使用）。
+zl-net.workspace = true
+
 # 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 [lints]
 workspace = true

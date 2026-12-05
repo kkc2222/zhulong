@@ -3,7 +3,7 @@
 use zl_json::Value;
 
 use crate::error::KbError;
-use crate::record::RecordInput;
+use crate::record::{Record, RecordInput};
 
 /// 字段类型；与 `zl_json::Value` 的变体一一对应，不做跨变体隐式转换。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +89,38 @@ fn kind_label(kind: FieldKind) -> &'static str {
         FieldKind::Float => "浮点数",
         FieldKind::Bool => "布尔值",
     }
+}
+
+/// 迁移函数：旧版本记录集合 → 新版本记录输入集合（D-36 / H07）。
+///
+/// P0 只落签名（H07-b 才实现执行框架）；签名钉死为纯函数指针，
+/// 由人经 CLI 显式触发，AI/程序不可触发（方法表中无 migrate 方法）。
+pub type MigrationFn = fn(&[Record]) -> Result<Vec<RecordInput>, KbError>;
+
+/// 一条迁移路径：把 `schema` 从 `from` 版本迁到 `to` 版本。
+#[derive(Debug, Clone)]
+pub struct Migration {
+    /// schema 名。
+    pub schema: String,
+    /// 起始版本。
+    pub from: u16,
+    /// 目标版本。
+    pub to: u16,
+    /// 迁移函数。
+    pub run: MigrationFn,
+}
+
+/// 迁移执行结果（P0 只落类型，字段供 H07-b 的执行框架填充）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// schema 名。
+    pub schema: String,
+    /// 起始版本。
+    pub from: u16,
+    /// 目标版本。
+    pub to: u16,
+    /// 成功迁移的记录数。
+    pub migrated: usize,
 }
 
 #[cfg(test)]

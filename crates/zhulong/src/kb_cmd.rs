@@ -17,6 +17,8 @@ zhulong kb query  --namespace <名字> [--principal 主体号] [--schema <schema
 zhulong kb export --namespace <名字> [--principal 主体号] [--schema <schema>]
                   [--where 字段=值 [--where ...]] [--task T号] [--out 路径]
                                                        把记录导出为 JSONL（默认写到数据根的 exports 目录）
+zhulong kb migrate <名字> [--principal 主体号]         盘点命名空间的 schema 版本并给出迁移指引
+                                                       （迁移执行将在后续版本提供，绝不静默自动迁移）
 ";
 
 /// 子命令分派。
@@ -28,11 +30,12 @@ pub fn run(args: &[String]) -> Result<(), String> {
     match subcommand.as_str() {
         "query" => query(rest),
         "export" => export(rest),
+        "migrate" => migrate(rest),
         "--help" | "-h" => {
             print!("{KB_USAGE}");
             Ok(())
         }
-        other => Err(format!("kb 子命令「{other}」未知；只支持 query 与 export")),
+        other => Err(format!("kb 子命令「{other}」未知；只支持 query、export 与 migrate")),
     }
 }
 
@@ -204,5 +207,72 @@ fn export(rest: &[String]) -> Result<(), String> {
             .map_err(|error| format!("无法写入 {}：{error}", path.display()))?;
     }
     println!("已导出 {} 条记录到 {}。", records.len(), path.display());
+    Ok(())
+}
+
+/// `zhulong kb migrate <命名空间>`：H07-a 的 P0 形态（D-36）。
+///
+/// 只由人显式触发（不在任何 API 方法表中，AI/程序不可触发）。本命令：
+/// 1. 盘点命名空间内各 schema 的版本分布，让人看清有没有版本分叉；
+/// 2. 明确告知「迁移执行将在后续版本提供」，绝不静默自动迁移。
+fn migrate(rest: &[String]) -> Result<(), String> {
+    // 命名空间支持位置参数或 --namespace 两种写法；其余选项沿用 query/export。
+    let mut namespace: Option<String> = None;
+    let mut rest = rest.to_vec();
+    for index in (0..rest.len()).rev() {
+        if rest[index] == "--namespace" {
+            let value = rest.get(index + 1).cloned().ok_or("--namespace 需要一个值")?;
+            namespace = Some(value);
+            rest.drain(index..=index + 1);
+        } else if let Some(value) = rest[index].strip_prefix("--namespace=") {
+            namespace = Some(value.to_string());
+            rest.remove(index);
+        }
+    }
+    let namespace = match namespace {
+        Some(name) => name,
+        None => match rest.first().cloned() {
+            Some(name) => {
+                rest.remove(0);
+                name
+            }
+            None => return Err("请给出要盘点的命名空间：zhulong kb migrate <命名空间>".to_string()),
+        },
+    };
+    if !rest.is_empty() {
+        return Err(format!("多余的参数：{}", rest[0]));
+    }
+    if namespace.is_empty() {
+        return Err("命名空间不能为空".to_string());
+    }
+
+    let root = zl_platform::data_dir().map_err(|error| error.to_string())?;
+    let who = PrincipalId::new(0);
+    let kb = KnowledgeBase::open(&root, who, &namespace).map_err(|error| error.to_string())?;
+
+    // 盘点版本分布：schema 名 → 出现过的版本集合（按记录升序收集）。
+    let mut versions: Vec<(String, Vec<u16>)> = Vec::new();
+    for record in kb.query(&Query::default()) {
+        match versions.iter_mut().find(|(name, _)| name == &record.schema) {
+            Some((_, seen)) => {
+                if !seen.contains(&record.schema_version) {
+                    seen.push(record.schema_version);
+                }
+            }
+            None => versions.push((record.schema.clone(), vec![record.schema_version])),
+        }
+    }
+
+    println!("知识库迁移盘点（命名空间「{namespace}」，共 {} 条有效记录）：", kb.len());
+    if versions.is_empty() {
+        println!("  该命名空间还没有任何记录，没有需要迁移的 schema。");
+    }
+    for (name, seen) in &versions {
+        let listed = seen.iter().map(|version| format!("v{version}")).collect::<Vec<_>>().join("、");
+        let mark = if seen.len() > 1 { "（存在多版本共存，建议尽快统一）" } else { "" };
+        println!("  schema「{name}」：版本 {listed}{mark}");
+    }
+    println!("迁移执行将在后续版本提供（H07-b）；当前版本不执行任何迁移，也绝不静默自动迁移。");
+    println!("若写入被「同名 schema 版本冲突」拒绝：请由人核对两版字段差异后统一版本，或等待迁移框架上线后经本命令执行迁移。");
     Ok(())
 }

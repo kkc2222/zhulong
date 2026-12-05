@@ -21,5 +21,5 @@ pub use index::Index;
 pub use namespace::{authorize, export_dir, jsonl_path, valid_name, KbCap, Namespace};
 pub use query::{Query, QueryOp, QueryPredicate};
 pub use record::{Record, RecordId, RecordInput, RecordState};
-pub use schema::{validate, FieldKind, FieldSpec, Schema};
+pub use schema::{validate, FieldKind, FieldSpec, Migration, MigrationFn, MigrationReport, Schema};
 pub use store::{fields_of, KnowledgeBase};

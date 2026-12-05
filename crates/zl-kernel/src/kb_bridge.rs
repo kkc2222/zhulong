@@ -4,10 +4,11 @@
 //! 显式覆盖（测试隔离用）。知识库本体不读环境变量。
 
 use std::fs::{create_dir_all, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
 use zl_json::Value;
-use zl_kb::{export_dir, valid_name, FieldKind, FieldSpec, KnowledgeBase, RecordInput, Schema};
+use zl_kb::{export_dir, valid_name, FieldKind, FieldSpec, KnowledgeBase, Query, Record, RecordId, RecordInput, Schema};
 use zl_principal::PrincipalId;
 use zl_semantic::{
     apply_template_with, DocRef, ExtraRecord, ExtractTemplate, NodeLocator, SemanticSnapshot, Source,
@@ -107,8 +108,7 @@ impl<'a> KbBridge<'a> {
         let mut count = 0usize;
         for input in inputs {
             let schema = schema_for(&input.schema);
-            kb.insert(&schema, input)
-                .map_err(|error| KernelError::Io(error.to_string()))?;
+            kb.insert(&schema, input).map_err(map_kb_error)?;
             count += 1;
         }
         Ok(count)
@@ -117,6 +117,63 @@ impl<'a> KbBridge<'a> {
     /// 把当前命名空间导出到 `<数据根>/exports/T-<任务号>/`，返回文件路径。
     pub fn export(&self, id: TaskId) -> Result<PathBuf, KernelError> {
         export_namespace(&self.data_root, self.who, &self.namespace, id)
+    }
+
+    // ── T05-3：kb.* 五方法的真实接线（K-A3 / K-A4）──────────────────────
+
+    /// 条件查询当前命名空间（kb.query）。只读；写权限不再校验。
+    pub fn query_records(&self, query: &Query) -> Result<Vec<Record>, KernelError> {
+        let kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
+            .map_err(map_kb_error)?;
+        Ok(kb.query(query))
+    }
+
+    /// 向当前命名空间写入一条记录（kb.insert）。
+    ///
+    /// `schema` 是 API 侧组装好的 schema 定义（字段规格由字段值推断）；
+    /// 同名 schema 版本冲突时按 H07-a 返回 [`KbError::SchemaConflict`]，
+    /// 由 dispatch 映射为 `E_CONFLICT`（D-36）。
+    pub fn insert_raw(&mut self, schema: &Schema, input: RecordInput) -> Result<RecordId, KernelError> {
+        self.kernel.kb_authorize(self.who, true)?;
+        let mut kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
+            .map_err(map_kb_error)?;
+        kb.insert(schema, input).map_err(map_kb_error)
+    }
+
+    /// 按编号更新当前命名空间的一条记录（kb.update）；补丁不换版本。
+    pub fn update_record(&mut self, id: RecordId, patch: Value) -> Result<(), KernelError> {
+        self.kernel.kb_authorize(self.who, true)?;
+        let mut kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
+            .map_err(map_kb_error)?;
+        kb.update(id, patch).map_err(map_kb_error)
+    }
+
+    /// 按编号删除当前命名空间的一条记录（kb.delete）：只追加墓碑。
+    pub fn delete_record(&mut self, id: RecordId) -> Result<(), KernelError> {
+        self.kernel.kb_authorize(self.who, true)?;
+        let mut kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
+            .map_err(map_kb_error)?;
+        kb.delete(id).map_err(map_kb_error)
+    }
+
+    /// 全量导出当前命名空间到 `<数据根>/exports/kb/<命名空间>.jsonl`，
+    /// 返回（文件路径，导出条数）（kb.export）。
+    pub fn export_jsonl(&self) -> Result<(PathBuf, usize), KernelError> {
+        let directory = self.data_root.join("exports").join("kb");
+        create_dir_all(&directory).map_err(|error| {
+            KernelError::Io(format!("无法创建导出目录 {}：{error}", directory.display()))
+        })?;
+        let path = directory.join(format!("{}.jsonl", self.namespace));
+        let kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
+            .map_err(map_kb_error)?;
+        let mut file = BufWriter::new(
+            File::create(&path)
+                .map_err(|error| KernelError::Io(format!("无法写入 {}：{error}", path.display())))?,
+        );
+        let count = kb.export(&mut file).map_err(map_kb_error)?;
+        file.flush()
+            .map_err(|error| KernelError::Io(format!("无法刷新 {}：{error}", path.display())))?;
+        Ok((path, count))
     }
 }
 
@@ -142,6 +199,120 @@ impl Kernel {
         self.kb_authorize(who, false)?;
         export_namespace(&resolve_data_root(self)?, who, namespace, id)
     }
+
+    /// 数据根的解析结果（D-20）：内核配置显式覆盖优先，否则 `zl_platform::data_dir()`。
+    ///
+    /// dispatch 的导出落盘（netctx.export / netctx.events / kb.export）用它定位
+    /// `<数据根>/exports/` 目录；测试可用 `KernelConfig.data_root` 指到隔离目录。
+    pub fn data_root(&self) -> Result<PathBuf, KernelError> {
+        resolve_data_root(self)
+    }
+
+    // ── T05-3：kb.* 五方法的内核门面（K-A3 / K-A4；zl-api 不直接依赖 zl-kb）──
+
+    /// 条件查询知识库命名空间（kb.query）。只读，自动跳过墓碑。
+    pub fn kb_query(
+        &mut self,
+        who: PrincipalId,
+        namespace: &str,
+        schema: Option<&str>,
+        limit: Option<usize>,
+    ) -> Result<Vec<Record>, KernelError> {
+        let mut query = Query::default();
+        if let Some(name) = schema {
+            query = query.with_schema(name);
+        }
+        if let Some(value) = limit {
+            query = query.with_limit(value);
+        }
+        let bridge = KbBridge::new(self, who, namespace)?;
+        bridge.query_records(&query)
+    }
+
+    /// 向知识库命名空间写入一条记录（kb.insert）。
+    ///
+    /// 字段类型按传入值推断成 schema 规格（未声明的字段按容错口径忽略）；
+    /// 同名 schema 版本冲突按 H07-a 返回 [`KernelError::Kb`]（SchemaConflict），
+    /// 由 dispatch 映射为 `E_CONFLICT`（D-36）。来源标记为 `api` 手工写入。
+    pub fn kb_insert(
+        &mut self,
+        who: PrincipalId,
+        namespace: &str,
+        schema_name: &str,
+        schema_version: u16,
+        fields: Value,
+    ) -> Result<u64, KernelError> {
+        let schema = infer_schema(schema_name, schema_version, &fields);
+        let input = RecordInput {
+            schema: schema_name.to_string(),
+            schema_version,
+            fields,
+            source: Source {
+                task_id: TaskId(0),
+                snapshot_id: None,
+                url: String::new(),
+                node: NodeLocator { doc: DocId(0), node: 0, revision: 0, path: Vec::new() },
+                extractor: "api".to_string(),
+                extractor_version: "0.1.0".to_string(),
+            },
+            time_ms: None,
+            confidence: None,
+        };
+        let mut bridge = KbBridge::new(self, who, namespace)?;
+        let id = bridge.insert_raw(&schema, input)?;
+        Ok(id.0)
+    }
+
+    /// 按编号更新知识库记录（kb.update）；补丁不换版本。
+    pub fn kb_update(
+        &mut self,
+        who: PrincipalId,
+        namespace: &str,
+        record: u64,
+        patch: Value,
+    ) -> Result<(), KernelError> {
+        let mut bridge = KbBridge::new(self, who, namespace)?;
+        bridge.update_record(RecordId(record), patch)
+    }
+
+    /// 按编号删除知识库记录（kb.delete）：只追加墓碑，不物理删除。
+    pub fn kb_delete(&mut self, who: PrincipalId, namespace: &str, record: u64) -> Result<(), KernelError> {
+        let mut bridge = KbBridge::new(self, who, namespace)?;
+        bridge.delete_record(RecordId(record))
+    }
+
+    /// 全量导出知识库命名空间到 `<数据根>/exports/kb/<命名空间>.jsonl`（kb.export），
+    /// 返回（文件路径，导出条数）。
+    pub fn kb_export_jsonl(&mut self, who: PrincipalId, namespace: &str) -> Result<(PathBuf, usize), KernelError> {
+        let bridge = KbBridge::new(self, who, namespace)?;
+        bridge.export_jsonl()
+    }
+}
+
+/// 从字段值推断 schema 规格（kb.insert 用）：字符串/整数/浮点/布尔各成一类，
+/// 其余值不进规格（校验按容错口径忽略未声明字段）。
+fn infer_schema(name: &str, version: u16, fields: &Value) -> Schema {
+    let specs = fields
+        .as_object()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|(key, value)| {
+            let kind = match value {
+                Value::String(_) => FieldKind::Str,
+                Value::Int(_) => FieldKind::Int,
+                Value::Float(_) => FieldKind::Float,
+                Value::Bool(_) => FieldKind::Bool,
+                _ => return None,
+            };
+            Some(FieldSpec { name: key.clone(), kind, required: false })
+        })
+        .collect();
+    Schema { name: name.to_string(), version, fields: specs }
+}
+
+/// 知识库错误 → 内核错误（保留 `KbError` 原型：dispatch 依此映射 `E_CONFLICT`）。
+fn map_kb_error(error: zl_kb::KbError) -> KernelError {
+    KernelError::Kb(error)
 }
 
 /// 数据根：内核配置显式覆盖优先，否则走 D-20 的唯一入口。

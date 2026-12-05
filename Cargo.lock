@@ -389,6 +389,7 @@ version = "0.1.0"
 dependencies = [
  "zl-json",
  "zl-kernel",
+ "zl-net",
  "zl-platform",
  "zl-principal",
 ]
@@ -524,6 +525,7 @@ dependencies = [
 name = "zl-netctx"
 version = "0.1.0"
 dependencies = [
+ "zl-json",
  "zl-net",
  "zl-principal",
 ]

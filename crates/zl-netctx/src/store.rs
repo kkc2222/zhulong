@@ -420,6 +420,14 @@ impl HstsStore {
         self.hosts.iter().map(|entry| entry.host.as_str()).collect()
     }
 
+    /// 导出全部记录（主机名 + 过期时刻），顺序与写入顺序一致。
+    ///
+    /// 导出上下文（H06-b）要用它：只导主机名会把过期时间丢掉，
+    /// 导入后 `contains_at` 的口径就对不上了。
+    pub fn snapshot(&self) -> Vec<(String, Option<u64>)> {
+        self.hosts.iter().map(|entry| (entry.host.clone(), entry.expires_ms)).collect()
+    }
+
     /// 记录条数。
     pub fn len(&self) -> usize {
         self.hosts.len()

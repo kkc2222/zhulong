@@ -107,11 +107,11 @@ pub struct TcpLineTransport {
 
 impl TcpLineTransport {
     /// 从一条已 accept 的连接流构造（流必须来自绑定 LOCAL_BIND 的 listener）。
-    pub fn new(mut stream: TcpStream) -> TcpLineTransport {
+    pub fn new(stream: TcpStream) -> TcpLineTransport {
         // Windows 上 accept 出来的流会继承 listener 的非阻塞模式；本传输层
         // 的读写契约是阻塞式，这里显式恢复（非阻塞 listener 只用于 accept
         // 层面的确定性收尾，不影响连接内的阻塞读写）。
-        let _ = stream.set_nonblocking(false);
+        let _ = TcpStream::set_nonblocking(&stream, false);
         TcpLineTransport { stream: Some(stream) }
     }
 
@@ -120,7 +120,7 @@ impl TcpLineTransport {
         self.stream
             .as_ref()
             .and_then(|stream| stream.peer_addr().ok())
-            .ok_or_else(|| ServerError::Closed)
+            .ok_or(ServerError::Closed)
     }
 }
 

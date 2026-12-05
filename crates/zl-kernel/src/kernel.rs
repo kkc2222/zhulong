@@ -10,7 +10,7 @@
 //! 时间只有一个入口：([`Clock::monotonic_ns`])。每次改任务状态前后都先
 //! `task.set_clock_ns(...)`，因此冻结时钟下导出与时间线逐字节确定（D-06）。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -94,6 +94,9 @@ pub enum KernelError {
     Net(String),
     /// 输入输出错误。
     Io(String),
+    /// 知识库错误（D-36：`SchemaConflict` 由 dispatch 映射为 `E_CONFLICT`，
+    /// 其余变体映射为 `E_KERNEL`；中文文案原样透传）。
+    Kb(zl_kb::KbError),
 }
 
 impl fmt::Display for KernelError {
@@ -111,11 +114,27 @@ impl fmt::Display for KernelError {
             KernelError::Export(reason) => write!(formatter, "任务导出失败：{reason}"),
             KernelError::Net(reason) => write!(formatter, "网络操作失败：{reason}"),
             KernelError::Io(reason) => write!(formatter, "读写失败：{reason}"),
+            KernelError::Kb(error) => write!(formatter, "{error}"),
         }
     }
 }
 
 impl std::error::Error for KernelError {}
+
+impl KernelError {
+    /// D-36：错误若是 schema 版本冲突，返回（schema 名、库内版本、传入版本、差异摘要）。
+    ///
+    /// dispatch 据此映射 `E_CONFLICT` 并在 extra 里附差异摘要与迁移指引，
+    /// 上层（zl-api）不必直接依赖 `zl-kb` 的错误类型。
+    pub fn schema_conflict_parts(&self) -> Option<(String, u16, u16, String)> {
+        match self {
+            KernelError::Kb(zl_kb::KbError::SchemaConflict { schema, stored, incoming, diff }) => {
+                Some((schema.clone(), *stored, *incoming, diff.clone()))
+            }
+            _ => None,
+        }
+    }
+}
 
 impl From<TaskError> for KernelError {
     fn from(error: TaskError) -> KernelError {
@@ -208,6 +227,8 @@ pub(crate) struct KernelState {
     pending_steps: BTreeMap<u64, Step>,
     /// 已执行过的动作摘要（批准只生效一次）。
     executed_actions: BTreeMap<u64, Vec<String>>,
+    /// 已执行过导出的网络上下文 id（D-35：同一审批只导出一次；重复导出须重新申请）。
+    executed_context_exports: BTreeSet<u64>,
     /// 每个主体被显式授予的能力。
     grants: BTreeMap<u32, Vec<Grant>>,
     /// 每个程序主体经令牌登记的作用域串（H02：dispatch 的作用域核对用）。
@@ -236,6 +257,7 @@ impl KernelState {
             pending_approval: BTreeMap::new(),
             pending_steps: BTreeMap::new(),
             executed_actions: BTreeMap::new(),
+            executed_context_exports: BTreeSet::new(),
             grants: BTreeMap::new(),
             scopes: BTreeMap::new(),
             next_task_id: 1,
@@ -507,6 +529,74 @@ impl Kernel {
     /// 上下文注册表（绑定策略要用）。
     pub fn registry(&self) -> &NetworkContextRegistry {
         &self.registry
+    }
+
+    /// 克隆一个网络上下文（H06-a）：Cookie 连同**分区键**一并复制。
+    ///
+    /// 新上下文与原上下文共享同一个时钟对象（与 [`Self::create_context_with_policy`]
+    /// 同口径）；克隆出来的上下文有独立的存储实例，隔离不因克隆削弱（N-A4）。
+    pub fn clone_context(
+        &mut self,
+        id: NetworkContextId,
+        new_name: &str,
+    ) -> Result<NetworkContextId, RegistryError> {
+        let new_id = self.registry.clone_context(id, new_name)?;
+        let clock = Arc::clone(&self.clock);
+        if let Some(shared) = self.registry.get(new_id) {
+            let mut guard = shared.lock().expect("上下文锁不该中毒");
+            guard.set_clock(clock);
+        }
+        Ok(new_id)
+    }
+
+    /// 导出一个网络上下文的完整数据（H06-b / D-35）。
+    ///
+    /// 只出数据，落盘由调用方负责；导出动作本身由 dispatch 的审批流把关。
+    pub fn export_context(&self, id: NetworkContextId) -> Result<zl_json::Value, RegistryError> {
+        self.registry.export_context(id)
+    }
+
+    /// 从导出数据导入一个新网络上下文（H06-b）。
+    pub fn import_context(
+        &mut self,
+        owner: &Principal,
+        value: &zl_json::Value,
+    ) -> Result<NetworkContextId, RegistryError> {
+        let id = self.registry.import_context(owner, value)?;
+        let clock = Arc::clone(&self.clock);
+        if let Some(shared) = self.registry.get(id) {
+            let mut guard = shared.lock().expect("上下文锁不该中毒");
+            guard.set_clock(clock);
+        }
+        Ok(id)
+    }
+
+    /// 某上下文的事件日志，导出成 JSON Lines 文本（H06-c / N-A4）。
+    pub fn context_event_lines(&self, id: NetworkContextId) -> Result<String, RegistryError> {
+        let Some(shared) = self.registry.get(id) else {
+            return Err(if self.registry.tombstones().contains(&id) {
+                RegistryError::Gone(id)
+            } else {
+                RegistryError::NotFound(id)
+            });
+        };
+        let guard = shared.lock().expect("上下文锁不该中毒");
+        Ok(guard.event_lines())
+    }
+
+    /// 这个上下文是不是**人的**网络上下文（S-A6 / M9 I02 的可复用判定）。
+    pub fn is_human_context(&self, id: NetworkContextId) -> bool {
+        self.registry.is_human_context(id)
+    }
+
+    /// 登记「某上下文已经完成一次导出」（D-35 的一次性口径）。
+    pub fn mark_context_export_done(&mut self, id: NetworkContextId) {
+        self.state.executed_context_exports.insert(id.0);
+    }
+
+    /// 某上下文的导出是否已经执行过（D-35：执行过就要重新申请审批）。
+    pub fn context_export_done(&self, id: NetworkContextId) -> bool {
+        self.state.executed_context_exports.contains(&id.0)
     }
 
     /// 文档加载器。

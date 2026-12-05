@@ -27,6 +27,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
+use zl_json::Value;
 use zl_principal::{Principal, PrincipalId, PrincipalKind};
 
 // 裁定 C-03 / C-19：审批种类与任务策略下沉到主体层。
@@ -44,6 +45,8 @@ pub enum RegistryError {
     Gone(NetworkContextId),
     /// 同一个主体下已经有同名的上下文。
     DuplicateName(String),
+    /// 导入数据形态不符（H06-b：导入的 JSON 缺字段或类型不对）。
+    Parse(String),
 }
 
 impl std::fmt::Display for RegistryError {
@@ -52,6 +55,7 @@ impl std::fmt::Display for RegistryError {
             Self::NotFound(id) => write!(f, "网络上下文 {} 不存在", id.0),
             Self::Gone(id) => write!(f, "网络上下文 {} 已经销毁", id.0),
             Self::DuplicateName(name) => write!(f, "已经有同名的网络上下文：{name}"),
+            Self::Parse(reason) => write!(f, "导入失败：{reason}"),
         }
     }
 }
@@ -231,6 +235,78 @@ impl NetworkContextRegistry {
     /// 取一个上下文；销毁过的 id 返回 `None`。
     pub fn get(&self, id: NetworkContextId) -> Option<Arc<Mutex<NetworkContext>>> {
         self.contexts.get(&id).cloned()
+    }
+
+    /// 导出一个上下文的完整数据（H06-b / D-35）。
+    ///
+    /// 只出数据，**不落盘**：写 `<数据根>/exports/netctx/<id>.json` 由调用方
+    /// （dispatch / CLI）负责。销毁过与不存在的 id 都拒绝导出。
+    pub fn export_context(&self, id: NetworkContextId) -> Result<Value, RegistryError> {
+        let context = self
+            .contexts
+            .get(&id)
+            .ok_or_else(|| {
+                if self.tombstones.contains(&id) {
+                    RegistryError::Gone(id)
+                } else {
+                    RegistryError::NotFound(id)
+                }
+            })?;
+        let guard = context.lock().expect("上下文锁不该中毒");
+        Ok(guard.export_json())
+    }
+
+    /// 从导出数据导入一个新上下文（H06-b）。
+    ///
+    /// 新上下文归属 `owner`；名字取导出值里的 `name` 字段（调用方可以先改写
+    /// 该字段来避免同名冲突）。id 由注册表重新分配，导入的是**活着的**上下文
+    /// ——生命周期状态不随导出迁移。
+    pub fn import_context(
+        &mut self,
+        owner: &Principal,
+        value: &Value,
+    ) -> Result<NetworkContextId, RegistryError> {
+        let name = value
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| RegistryError::Parse("导入数据缺少 name 字段".to_string()))?
+            .to_string();
+        if self.names.contains(&(owner.id, name.clone())) {
+            return Err(RegistryError::DuplicateName(name));
+        }
+        // 名字与归属定下来之后先占位，再用 import_json 恢复数据面
+        // （policy / identity / cookies / cache 等的解析与校验都在 import_json
+        // 一处完成，这里不做第二遍）；import_json 失败时回滚占位。
+        let id = NetworkContextId(self.next_id);
+        let context = NetworkContext::new(id, &name, owner.id, crate::context::ContextPolicy::default());
+        self.next_id += 1;
+        self.names.insert((owner.id, name));
+        self.kinds.insert(owner.id, owner.kind);
+        self.contexts.insert(id, Arc::new(Mutex::new(context)));
+        let guard = self.contexts.get(&id).expect("刚插入的上下文应当取得到").clone();
+        let import_result = match guard.lock() {
+            Ok(mut inner) => inner.import_json(value),
+            Err(_) => Err(RegistryError::Parse("上下文锁中毒，导入中止".to_string())),
+        };
+        if let Err(error) = import_result {
+            self.contexts.remove(&id);
+            self.names.remove(&(owner.id, value.get("name").and_then(Value::as_str).unwrap_or_default().to_string()));
+            // id 不回收：与「销毁过的 id 永不复用」同一口径，导入失败只是空耗一个号。
+            return Err(error);
+        }
+        Ok(id)
+    }
+
+    /// 这个上下文是不是**人的**网络上下文（S-A6 / M9 I02 的可复用判定）。
+    ///
+    /// 上下文不存在时返回 `false`；归属主体的种类按注册表登记，
+    /// 没登记过按「人」处理（与 [`Self::principal_kind`] 同一口径）。
+    pub fn is_human_context(&self, id: NetworkContextId) -> bool {
+        let Some(context) = self.contexts.get(&id) else {
+            return false;
+        };
+        let owner = context.lock().expect("上下文锁不该中毒").owner;
+        self.principal_kind(owner) == PrincipalKind::Human
     }
 
     /// 记下某个主体的种类（注册表需要它来判断绑定策略）。

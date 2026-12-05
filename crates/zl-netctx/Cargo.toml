@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+zl-json.workspace = true
 zl-net.workspace = true
 zl-principal.workspace = true
 

@@ -62,6 +62,17 @@ fn cli_kb_子命令与方法表一一对应() {
 }
 
 #[test]
+fn kb_migrate_只有_cli_入口没有_api_方法() {
+    // D-36 / R8：迁移只能由人经 CLI 显式触发，AI/程序不可触发——
+    // 方法表里不存在任何 migrate 方法，migrate 也不在 CLI↔API 等价表里。
+    assert!(
+        methods().iter().all(|spec| !spec.name.contains("migrate")),
+        "方法表里不允许出现 migrate 方法"
+    );
+    assert!(KB_CLI_ACTIONS.iter().all(|(action, _)| *action != "migrate"));
+}
+
+#[test]
 fn api_任务方法覆盖_cli_动作面() {
     // 方法 2–10（task.*）是 CLI task 子命令的等价面；pause / resume 没有
     // CLI 子命令（任务中心操作），但方法必须存在（E-A4 的 API 侧完整性）。

@@ -224,11 +224,124 @@ fn call_kernel(
                 .to_json();
             Ok(snapshot)
         }
-        // 知识库四个方法：方法规格本批次已登记（CLI 等价表核对用），
-        // 实际接线在 T05（H07 / D-36）。这里给出明确的中文说明而不是静默失败。
-        "kb.query" | "kb.insert" | "kb.update" | "kb.delete" | "kb.export" => Err(
-            ApiError::kernel("知识库方法尚未接线：T05 批次落地 H07 后可用"),
-        ),
+        // ── 知识库五方法（T05-3 转正：经 Kernel 的 KbBridge 门面接线，K-A3/K-A4）──
+        "kb.query" => {
+            let namespace = required_str(&params, "namespace")?;
+            let schema = optional_str(&params, "schema")?;
+            let limit = optional_i64(&params, "limit")?.and_then(|value| usize::try_from(value).ok());
+            let records =
+                kernel.kb_query(principal, &namespace, schema.as_deref(), limit).map_err(map_kernel_error)?;
+            Ok(Value::Array(records.iter().map(|record| record.to_json()).collect()))
+        }
+        "kb.insert" => {
+            let namespace = required_str(&params, "namespace")?;
+            let schema = required_str(&params, "schema")?;
+            let fields = required_object(&params, "fields")?;
+            let version = optional_i64(&params, "schema_version")?
+                .and_then(|value| u16::try_from(value).ok())
+                .unwrap_or(1);
+            let record = kernel
+                .kb_insert(principal, &namespace, &schema, version, fields)
+                .map_err(map_kernel_error)?;
+            let mut out = Value::object();
+            out.insert("record_id", Value::String(format!("R-{record}")));
+            out.insert("namespace", Value::String(namespace));
+            Ok(out)
+        }
+        "kb.update" => {
+            let namespace = required_str(&params, "namespace")?;
+            let record = required_record_id(&params)?;
+            let fields = required_object(&params, "fields")?;
+            kernel.kb_update(principal, &namespace, record, fields).map_err(map_kernel_error)?;
+            let mut out = Value::object();
+            out.insert("record_id", Value::String(format!("R-{record}")));
+            out.insert("updated", Value::Bool(true));
+            Ok(out)
+        }
+        "kb.delete" => {
+            let namespace = required_str(&params, "namespace")?;
+            let record = required_record_id(&params)?;
+            kernel.kb_delete(principal, &namespace, record).map_err(map_kernel_error)?;
+            let mut out = Value::object();
+            out.insert("record_id", Value::String(format!("R-{record}")));
+            out.insert("deleted", Value::Bool(true));
+            Ok(out)
+        }
+        "kb.export" => {
+            let namespace = required_str(&params, "namespace")?;
+            let (path, count) = kernel.kb_export_jsonl(principal, &namespace).map_err(map_kernel_error)?;
+            let mut out = Value::object();
+            out.insert("namespace", Value::String(namespace));
+            out.insert("count", Value::Int(count as i64));
+            out.insert("path", Value::String(path.display().to_string()));
+            Ok(out)
+        }
+        "netctx.clone" => {
+            let context_id = required_context_id(&params)?;
+            let name = required_str(&params, "name")?;
+            // Cookie 连同分区键一并克隆（N-A4）；克隆体是全新存储实例，隔离不削弱。
+            let new_id = kernel.clone_context(context_id, &name).map_err(|error| ApiError::kernel(error.to_string()))?;
+            let mut out = Value::object();
+            out.insert("context_id", Value::Int(new_id.0 as i64));
+            out.insert("name", Value::String(name));
+            Ok(out)
+        }
+        "netctx.export" => {
+            let context_id = required_context_id(&params)?;
+            let task_id = required_task(&params)?;
+            export_context_with_approval(kernel, principal, context_id, task_id)
+        }
+        "netctx.import" => {
+            let data = import_data_value(&params)?;
+            let name = optional_str(&params, "name")?;
+            // 新名字：显式指定优先，否则「原名-导入」；写回导出值避免同名冲突。
+            let original = data
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("导入上下文")
+                .to_string();
+            let new_name = name.unwrap_or_else(|| format!("{original}-导入"));
+            let mut data = data;
+            set_object_key(&mut data, "name", Value::String(new_name.clone()));
+            let owner = kernel
+                .principal(principal)
+                .cloned()
+                .ok_or_else(|| ApiError::no_scope("主体未登记或令牌已失效"))?;
+            let id = kernel
+                .import_context(&owner, &data)
+                .map_err(|error| ApiError::kernel(error.to_string()))?;
+            let mut out = Value::object();
+            out.insert("context_id", Value::Int(id.0 as i64));
+            out.insert("name", Value::String(new_name));
+            Ok(out)
+        }
+        "netctx.events" => {
+            let context_id = required_context_id(&params)?;
+            let lines =
+                kernel.context_event_lines(context_id).map_err(|error| ApiError::kernel(error.to_string()))?;
+            let root = kernel.data_root().map_err(|error| ApiError::io(error.to_string()))?;
+            let path = match optional_str(&params, "out")? {
+                Some(out) => std::path::PathBuf::from(out),
+                None => root
+                    .join("exports")
+                    .join("netctx")
+                    .join(format!("{}-events.jsonl", context_id.0)),
+            };
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|error| {
+                    ApiError::io(format!("无法创建导出目录 {}：{error}", parent.display()))
+                })?;
+            }
+            std::fs::write(&path, &lines)
+                .map_err(|error| ApiError::io(format!("无法写入 {}：{error}", path.display())))?;
+            let count = lines.lines().count();
+            let mut out = Value::object();
+            out.insert("context_id", Value::Int(context_id.0 as i64));
+            out.insert("count", Value::Int(count as i64));
+            out.insert("path", Value::String(path.display().to_string()));
+            Ok(out)
+        }
+        "approval.list" => list_approvals(kernel, &params),
         "netctx.create" => {
             let owner = kernel
                 .principal(principal)
@@ -252,7 +365,6 @@ fn call_kernel(
                 .map_err(|error| ApiError::kernel(error.to_string()))?;
             Ok(Value::object())
         }
-        "approval.list" => list_approvals(kernel, &params),
         other => Err(ApiError::internal(format!(
             "方法 {other} 在方法表里但没有分发分支（bug 线索）"
         ))),
@@ -327,6 +439,15 @@ fn map_kernel_error(error: KernelError) -> ApiError {
         KernelError::NotFound(_) => ApiError::not_found(error.to_string()),
         KernelError::Permission(_) => ApiError::no_scope(error.to_string()),
         KernelError::Io(_) => ApiError::io(error.to_string()),
+        // D-36：schema 版本冲突 → E_CONFLICT，extra 附两版差异摘要与迁移指引。
+        KernelError::Kb(_) => match error.schema_conflict_parts() {
+            Some((schema, stored, incoming, diff)) => ApiError::new(ApiErrorCode::Conflict, error.to_string())
+                .with_extra("schema", Value::String(schema))
+                .with_extra("stored_version", Value::Int(i64::from(stored)))
+                .with_extra("incoming_version", Value::Int(i64::from(incoming)))
+                .with_extra("diff", Value::String(diff)),
+            None => ApiError::kernel(error.to_string()),
+        },
         _ => ApiError::kernel(error.to_string()),
     }
 }
@@ -405,6 +526,132 @@ fn required_task(params: &Value) -> Result<TaskId, ApiError> {
         .get("task_id")
         .and_then(parse_task_id)
         .ok_or_else(|| ApiError::invalid_params("缺少必需参数「task_id」（形如 T-1 或正整数）"))
+}
+
+/// 必需上下文号参数（正整数）。
+fn required_context_id(params: &Value) -> Result<zl_kernel::NetworkContextId, ApiError> {
+    let raw = required_i64(params, "context_id")?;
+    u64::try_from(raw)
+        .map(zl_kernel::NetworkContextId)
+        .map_err(|_| ApiError::invalid_params("context_id 需要非负整数"))
+}
+
+/// 必需记录号参数（接受 `R-0`、`R3` 或非负整数；空命名空间首号从 0 起）。
+fn required_record_id(params: &Value) -> Result<u64, ApiError> {
+    let raw = params.get("record_id").ok_or_else(|| {
+        ApiError::invalid_params("缺少必需参数「record_id」（形如 R-0 或非负整数）")
+    })?;
+    let parse_digits = |text: &str| -> Result<u64, ApiError> {
+        u64::try_from(
+            text.strip_prefix("R-")
+                .or_else(|| text.strip_prefix('R'))
+                .unwrap_or(text)
+                .parse::<i64>()
+                .map_err(|_| ApiError::invalid_params("record_id 需要形如 R-0 或非负整数"))?,
+        )
+        .map_err(|_| ApiError::invalid_params("record_id 需要形如 R-0 或非负整数"))
+    };
+    match raw {
+        Value::Int(number) if *number >= 0 => Ok(*number as u64),
+        Value::String(text) => parse_digits(text),
+        _ => Err(ApiError::invalid_params("record_id 需要形如 R-0 或非负整数")),
+    }
+}
+
+/// 必需对象参数（kb.insert / kb.update 的 fields）。
+fn required_object(params: &Value, key: &str) -> Result<Value, ApiError> {
+    let value = params
+        .get(key)
+        .ok_or_else(|| ApiError::invalid_params(format!("缺少必需参数「{key}」（对象）")))?;
+    if value.as_object().is_some() {
+        Ok(value.clone())
+    } else {
+        Err(ApiError::invalid_params(format!("参数「{key}」需要是对象")))
+    }
+}
+
+/// 解析 netctx.import 的 `data` 参数：对象直接用，字符串按 JSON 解析。
+fn import_data_value(params: &Value) -> Result<Value, ApiError> {
+    let raw = params
+        .get("data")
+        .ok_or_else(|| ApiError::invalid_params("缺少必需参数「data」（导出的 JSON 对象或字符串）"))?;
+    match raw {
+        Value::Object(_) => Ok(raw.clone()),
+        Value::String(text) => zl_json::parse(text).map_err(|error| {
+            ApiError::invalid_params(format!("data 不是合法 JSON：{error}"))
+        }),
+        _ => Err(ApiError::invalid_params("data 需要是对象或 JSON 字符串")),
+    }
+}
+
+/// 替换对象里第一个同名键的值（键不存在则追加）；非对象为空操作。
+fn set_object_key(value: &mut Value, key: &str, replacement: Value) {
+    if let Value::Object(entries) = value {
+        if let Some(entry) = entries.iter_mut().find(|(name, _)| name == key) {
+            entry.1 = replacement;
+        } else {
+            entries.push((key.to_string(), replacement));
+        }
+    }
+}
+
+/// `netctx.export` 的 D-35 审批流（N-A3）。
+///
+/// 1. 审批日志里已有本（任务, 动作）的**批准**记录且尚未执行过 → 真正导出：
+///    数据写 `<数据根>/exports/netctx/<上下文号>.json`，并登记一次性口径；
+/// 2. 已批准但已执行过 → 拒绝（重复导出须重新申请审批，approve-once）；
+/// 3. 未批准：已有待裁决审批 → 返回同一编号；否则登记 `ExportNetworkContext`
+///    审批并返回 `E_APPROVAL_REQUIRED`（异步口径，人经任务中心裁决）。
+fn export_context_with_approval(
+    kernel: &mut Kernel,
+    principal: PrincipalId,
+    context_id: zl_kernel::NetworkContextId,
+    task_id: TaskId,
+) -> Result<Value, ApiError> {
+    let action = format!("netctx.export:{}", context_id.0);
+    let task_ref = format!("T-{}", task_id.0);
+    let approved = kernel.approval_log().records().iter().any(|record| {
+        record.outcome == ApprovalOutcome::Approved
+            && record.request.task.0 == task_ref
+            && record.request.action == action
+    });
+    if approved {
+        if kernel.context_export_done(context_id) {
+            return Err(ApiError::kernel(
+                "该上下文的导出在此审批下已经执行过；重复导出请重新申请审批（批准只生效一次）",
+            ));
+        }
+        let data = kernel
+            .export_context(context_id)
+            .map_err(|error| ApiError::kernel(error.to_string()))?;
+        let root = kernel.data_root().map_err(|error| ApiError::io(error.to_string()))?;
+        let directory = root.join("exports").join("netctx");
+        std::fs::create_dir_all(&directory).map_err(|error| {
+            ApiError::io(format!("无法创建导出目录 {}：{error}", directory.display()))
+        })?;
+        let path = directory.join(format!("{}.json", context_id.0));
+        std::fs::write(&path, zl_json::to_string(&data))
+            .map_err(|error| ApiError::io(format!("无法写入 {}：{error}", path.display())))?;
+        kernel.mark_context_export_done(context_id);
+        let mut out = Value::object();
+        out.insert("context_id", Value::Int(context_id.0 as i64));
+        out.insert("path", Value::String(path.display().to_string()));
+        out.insert("exported", Value::Bool(true));
+        return Ok(out);
+    }
+    // 未批准：同一任务的待裁决审批直接复用编号，避免重复登记。
+    if let Some(approval) = kernel.pending_approval(task_id) {
+        return Err(ApiError::approval_required(&format!("A-{}", approval.0)));
+    }
+    let approval = kernel
+        .request_approval(
+            principal,
+            task_id,
+            zl_principal::ApprovalKind::ExportNetworkContext,
+            &action,
+        )
+        .map_err(map_kernel_error)?;
+    Err(ApiError::approval_required(&format!("A-{}", approval.0)))
 }
 
 /// 可选运行模式参数（缺省 Semantic）。
@@ -551,9 +798,8 @@ mod tests {
     #[test]
     fn 未知方法返回_unknown_method() {
         let (mut kernel, _, principal) = setup(&["auth"]);
-        let error = dispatch(&mut kernel, principal, "netctx.export", Value::object())
-            .expect_err("T05 才有 export");
-        // export 不在 T02 的表里 → 先撞未知方法。
+        let error = dispatch(&mut kernel, principal, "kb.migrate", Value::object())
+            .expect_err("D-36：migrate 不进方法表");
         assert_eq!(error.code, ApiErrorCode::UnknownMethod);
     }
 

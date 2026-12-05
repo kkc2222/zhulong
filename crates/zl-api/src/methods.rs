@@ -264,9 +264,49 @@ const BASE_METHODS: &[MethodSpec] = api_methods! {
     },
 };
 
-/// 扩展方法表：T02 批次为空，T05 用 `api_methods_extend!` 追加
-/// `netctx.clone / netctx.export / netctx.import / netctx.events`。
-const EXTENDED_METHODS: &[MethodSpec] = api_methods_extend! {};
+/// 扩展方法表（T05 批次：设计 §5.2 全量表中的 19–22 号）。
+const EXTENDED_METHODS: &[MethodSpec] = api_methods_extend! {
+    "netctx.clone" => {
+        doc: "克隆一个网络上下文（Cookie 连同分区键一并复制，N-A4）",
+        scope: "netctx:create",
+        effect: Effect::Write,
+        caps: &[Capability::CreateContext],
+        params: &[
+            param("context_id", true, "要克隆的上下文号"),
+            param("name", true, "新上下文名（同主体内唯一）"),
+        ],
+    },
+    "netctx.export" => {
+        doc: "导出一个网络上下文为 JSON（D-35：必经人确认后执行）",
+        scope: "netctx:export",
+        effect: Effect::Approval(ApprovalKind::ExportNetworkContext),
+        caps: &[],
+        params: &[
+            param("context_id", true, "要导出的上下文号"),
+            param("task_id", true, "审批锚点任务号（导出动作挂在它的审批日志上）"),
+        ],
+    },
+    "netctx.import" => {
+        doc: "从导出的 JSON 导入一个新网络上下文",
+        scope: "netctx:create",
+        effect: Effect::Write,
+        caps: &[Capability::CreateContext],
+        params: &[
+            param("data", true, "netctx.export 导出的 JSON 对象（或其字符串形式）"),
+            param("name", false, "新上下文名；缺省为「原名-导入」"),
+        ],
+    },
+    "netctx.events" => {
+        doc: "读取网络上下文的事件日志（JSON Lines，N-A4）",
+        scope: "netctx:read",
+        effect: Effect::Read,
+        caps: &[],
+        params: &[
+            param("context_id", true, "上下文号"),
+            param("out", false, "落盘路径；缺省写到数据根的 exports/netctx/ 目录"),
+        ],
+    },
+};
 
 /// 全部方法规格（基础表 + 扩展表）。
 pub fn methods() -> Vec<MethodSpec> {
@@ -285,8 +325,8 @@ mod tests {
     #[test]
     fn 方法表登记齐全且五要素无空缺() {
         let specs = methods();
-        // T02：基础表 19 个方法（1–18 号 + approval.list）。
-        assert_eq!(specs.len(), 19, "实际方法：{:?}", specs.iter().map(|s| s.name).collect::<Vec<_>>());
+        // T02 基础表 19 个 + T05 扩展表 4 个（19–22 号）。
+        assert_eq!(specs.len(), 23, "实际方法：{:?}", specs.iter().map(|s| s.name).collect::<Vec<_>>());
         for spec in &specs {
             assert!(!spec.name.is_empty());
             assert!(!spec.doc.is_empty(), "{} 的 doc 不能为空", spec.name);
@@ -335,7 +375,11 @@ mod tests {
     fn 查表命中与未命中() {
         assert!(lookup_method("task.create").is_some());
         assert!(lookup_method("kb.query").is_some());
-        assert!(lookup_method("netctx.clone").is_none(), "clone 属 T05 扩展表");
+        assert!(lookup_method("netctx.clone").is_some(), "clone 属 T05 扩展表");
+        assert!(lookup_method("netctx.export").is_some(), "export 属 T05 扩展表");
+        assert!(lookup_method("netctx.import").is_some(), "import 属 T05 扩展表");
+        assert!(lookup_method("netctx.events").is_some(), "events 属 T05 扩展表");
+        assert!(lookup_method("kb.migrate").is_none(), "D-36：方法表里没有任何 migrate 方法");
         assert!(lookup_method("不存在的方法").is_none());
     }
 

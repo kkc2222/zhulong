@@ -29,7 +29,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use zl_net::cookie::{build_cookie_header, parse_set_cookie_at, Cookie};
+use zl_json::Value;
+use zl_net::cookie::{build_cookie_header, parse_set_cookie_at, Cookie, SameSite};
 use zl_net::headers::Headers;
 use zl_net::http::{HttpClient, NetError, Request, Response};
 use zl_net::url::Url;
@@ -40,6 +41,7 @@ use zl_principal::PrincipalId;
 pub use zl_principal::NetworkContextId;
 
 use crate::log::{NetEvent, NetEventLog};
+use crate::registry::RegistryError;
 use crate::store::{CacheStore, CachedResponse, CookieStore, HstsStore};
 
 /// 重定向的最大跳数。
@@ -366,6 +368,11 @@ impl NetworkContext {
         self.log.export()
     }
 
+    /// 导出事件日志为 JSON Lines 文本（每行一条事件，N-A4）。
+    pub fn event_lines(&self) -> String {
+        self.log.export_lines()
+    }
+
     /// 是不是已经销毁。
     pub fn is_destroyed(&self) -> bool {
         self.destroyed
@@ -408,6 +415,13 @@ impl NetworkContext {
         }
     }
 
+    /// 把一份 HSTS 快照放回表里（导入上下文用；与 restore_cookies 同口径）。
+    pub fn restore_hsts(&mut self, entries: Vec<(String, Option<u64>)>) {
+        for (host, expires_ms) in entries {
+            self.hsts.add(&host, expires_ms);
+        }
+    }
+
     /// 缓存占用的字节数。
     pub fn cache_bytes(&self) -> usize {
         self.cache.total_bytes()
@@ -416,6 +430,279 @@ impl NetworkContext {
     /// HSTS 表里的主机。
     pub fn hsts_hosts(&self) -> Vec<String> {
         self.hsts.hosts().into_iter().map(|host| host.to_string()).collect()
+    }
+
+    /// HSTS 表的完整快照（主机名 + 过期时刻），导出上下文用。
+    pub fn snapshot_hsts(&self) -> Vec<(String, Option<u64>)> {
+        self.hsts.snapshot()
+    }
+
+    /// 整个上下文导出成一个 `zl-json` 值（H06-b / D-35）。
+    ///
+    /// 内容覆盖：策略、身份、代理、Cookie（**带分区键**）、缓存、HSTS
+    /// （带过期时刻）、流量统计、最终 URL 映射与事件日志。落盘由调用方
+    /// 负责（Registry 只出数据，D-20：写 `<数据根>/exports/netctx/<id>.json`）。
+    pub fn export_json(&self) -> Value {
+        let mut root = Value::object();
+        root.insert("id", Value::Int(self.id.0 as i64));
+        root.insert("name", Value::String(self.name.clone()));
+        root.insert("owner", Value::Int(i64::from(self.owner.0)));
+        root.insert("epoch", Value::Int(self.epoch as i64));
+
+        let mut policy = Value::object();
+        policy.insert(
+            "partition",
+            Value::String(
+                match self.policy.partition {
+                    PartitionPolicy::None => "none",
+                    PartitionPolicy::ByTopLevelSite => "by_top_level_site",
+                }
+                .to_string(),
+            ),
+        );
+        policy.insert("bindable_by_others", Value::Bool(self.policy.bindable_by_others));
+        policy.insert(
+            "retention_ms",
+            self.policy
+                .retention
+                .map_or(Value::Null, |duration| Value::Int(duration.as_millis() as i64)),
+        );
+        root.insert("policy", policy);
+
+        let mut identity = Value::object();
+        identity.insert("user_agent", Value::String(self.identity.user_agent.clone()));
+        identity.insert("accept_language", Value::String(self.identity.accept_language.clone()));
+        root.insert("identity", identity);
+
+        match &self.proxy {
+            None => root.insert("proxy", Value::Null),
+            Some(proxy) => {
+                let mut proxy_value = Value::object();
+                proxy_value.insert("scheme", Value::String(proxy.scheme.clone()));
+                proxy_value.insert("host", Value::String(proxy.host.clone()));
+                proxy_value.insert("port", Value::Int(i64::from(proxy.port)));
+                proxy_value.insert(
+                    "bypass",
+                    Value::Array(proxy.bypass.iter().map(|host| Value::String(host.clone())).collect()),
+                );
+                root.insert("proxy", proxy_value);
+            }
+        }
+
+        let cookies = self
+            .jar
+            .snapshot_with_partitions()
+            .into_iter()
+            .map(|(cookie, partition)| cookie_to_value(&cookie, partition.as_deref()))
+            .collect();
+        root.insert("cookies", Value::Array(cookies));
+
+        let cache = self
+            .cache
+            .snapshot()
+            .into_iter()
+            .map(|(url, response)| cached_response_to_value(&url, &response))
+            .collect();
+        root.insert("cache", Value::Array(cache));
+
+        let hsts = self
+            .hsts
+            .snapshot()
+            .into_iter()
+            .map(|(host, expires_ms)| {
+                let mut entry = Value::object();
+                entry.insert("host", Value::String(host));
+                entry.insert(
+                    "expires_ms",
+                    expires_ms.map_or(Value::Null, |value| Value::Int(value as i64)),
+                );
+                entry
+            })
+            .collect();
+        root.insert("hsts", Value::Array(hsts));
+
+        let mut traffic = Value::object();
+        traffic.insert("requests", Value::Int(self.traffic.requests as i64));
+        traffic.insert("responses", Value::Int(self.traffic.responses as i64));
+        traffic.insert("bytes_sent", Value::Int(self.traffic.bytes_sent as i64));
+        traffic.insert("bytes_received", Value::Int(self.traffic.bytes_received as i64));
+        traffic.insert("cache_hits", Value::Int(self.traffic.cache_hits as i64));
+        root.insert("traffic", traffic);
+
+        root.insert(
+            "final_urls",
+            Value::Array(
+                self.final_urls
+                    .iter()
+                    .map(|(original, final_url)| {
+                        Value::Array(vec![Value::String(original.clone()), Value::String(final_url.clone())])
+                    })
+                    .collect(),
+            ),
+        );
+
+        root.insert("events", self.log.to_value().get("events").cloned().unwrap_or(Value::Array(Vec::new())));
+        root.insert("destroyed", Value::Bool(self.destroyed));
+        root
+    }
+
+    /// 从 [`NetworkContext::export_json`] 的导出值还原状态（H06-b）。
+    ///
+    /// 只还原**数据面**：策略、身份、代理、Cookie（带分区键）、缓存、HSTS、
+    /// 流量、最终 URL 与事件日志。生命周期状态（id / name / owner / epoch /
+    /// destroyed）由注册表与调用方决定，不从这里恢复。
+    /// 形态不符时返回 [`RegistryError::Parse`]，不改任何已有状态。
+    pub fn import_json(&mut self, value: &Value) -> Result<(), RegistryError> {
+        let parse_error = |what: &str| RegistryError::Parse(format!("导入数据形态不符：{what}"));
+
+        let policy_value = value.get("policy").ok_or_else(|| parse_error("缺少 policy"))?;
+        let partition = match policy_value.get("partition").and_then(Value::as_str) {
+            Some("none") => PartitionPolicy::None,
+            Some("by_top_level_site") => PartitionPolicy::ByTopLevelSite,
+            _ => return Err(parse_error("policy.partition 应当是 none 或 by_top_level_site")),
+        };
+        let bindable_by_others = policy_value
+            .get("bindable_by_others")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| parse_error("policy.bindable_by_others 应当是布尔值"))?;
+        let retention = match policy_value.get("retention_ms") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(millis)) if *millis >= 0 => {
+                Some(Duration::from_millis(*millis as u64))
+            }
+            _ => return Err(parse_error("policy.retention_ms 应当是非负整数或 null")),
+        };
+        // 全部解析成功之前不动任何已有状态：先在局部把要恢复的东西备齐。
+        let policy = ContextPolicy { partition, bindable_by_others, retention };
+
+        let identity_value = value.get("identity").ok_or_else(|| parse_error("缺少 identity"))?;
+        let identity = ClientIdentity {
+            user_agent: identity_value
+                .get("user_agent")
+                .and_then(Value::as_str)
+                .ok_or_else(|| parse_error("identity.user_agent 应当是字符串"))?
+                .to_string(),
+            accept_language: identity_value
+                .get("accept_language")
+                .and_then(Value::as_str)
+                .ok_or_else(|| parse_error("identity.accept_language 应当是字符串"))?
+                .to_string(),
+        };
+
+        let proxy = match value.get("proxy") {
+            None | Some(Value::Null) => None,
+            Some(proxy_value) => Some(ProxyConfig {
+                scheme: proxy_value
+                    .get("scheme")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| parse_error("proxy.scheme 应当是字符串"))?
+                    .to_string(),
+                host: proxy_value
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| parse_error("proxy.host 应当是字符串"))?
+                    .to_string(),
+                port: u16::try_from(
+                    proxy_value.get("port").and_then(Value::as_i64).ok_or_else(|| parse_error("proxy.port 应当是整数"))?,
+                )
+                .map_err(|_| parse_error("proxy.port 超出范围"))?,
+                bypass: proxy_value
+                    .get("bypass")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| parse_error("proxy.bypass 应当是数组"))?
+                    .iter()
+                    .map(|host| {
+                        host.as_str().map(str::to_string)
+                            .ok_or_else(|| parse_error("proxy.bypass 的元素应当是字符串"))
+                    })
+                    .collect::<Result<Vec<String>, RegistryError>>()?,
+            }),
+        };
+
+        let cookies = value
+            .get("cookies")
+            .and_then(Value::as_array)
+            .ok_or_else(|| parse_error("cookies 应当是数组"))?
+            .iter()
+            .map(cookie_from_value)
+            .collect::<Result<Vec<(Cookie, Option<String>)>, RegistryError>>()?;
+
+        let cache = value
+            .get("cache")
+            .and_then(Value::as_array)
+            .ok_or_else(|| parse_error("cache 应当是数组"))?
+            .iter()
+            .map(cached_response_from_value)
+            .collect::<Result<Vec<(String, CachedResponse)>, RegistryError>>()?;
+
+        let hsts = value
+            .get("hsts")
+            .and_then(Value::as_array)
+            .ok_or_else(|| parse_error("hsts 应当是数组"))?
+            .iter()
+            .map(|entry| {
+                let host = entry
+                    .get("host")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| parse_error("hsts 条目的 host 应当是字符串"))?
+                    .to_string();
+                let expires_ms = match entry.get("expires_ms") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Int(millis)) if *millis >= 0 => Some(*millis as u64),
+                    _ => return Err(parse_error("hsts 条目的 expires_ms 应当是非负整数或 null")),
+                };
+                Ok((host, expires_ms))
+            })
+            .collect::<Result<Vec<(String, Option<u64>)>, RegistryError>>()?;
+
+        let traffic_value = value.get("traffic").ok_or_else(|| parse_error("缺少 traffic"))?;
+        let traffic = TrafficStats {
+            requests: read_u64(traffic_value, "requests").ok_or_else(|| parse_error("traffic.requests 应当是非负整数"))?,
+            responses: read_u64(traffic_value, "responses").ok_or_else(|| parse_error("traffic.responses 应当是非负整数"))?,
+            bytes_sent: read_u64(traffic_value, "bytes_sent").ok_or_else(|| parse_error("traffic.bytes_sent 应当是非负整数"))?,
+            bytes_received: read_u64(traffic_value, "bytes_received")
+                .ok_or_else(|| parse_error("traffic.bytes_received 应当是非负整数"))?,
+            cache_hits: read_u64(traffic_value, "cache_hits").ok_or_else(|| parse_error("traffic.cache_hits 应当是非负整数"))?,
+        };
+
+        let final_urls = value
+            .get("final_urls")
+            .and_then(Value::as_array)
+            .ok_or_else(|| parse_error("final_urls 应当是数组"))?
+            .iter()
+            .map(|pair| {
+                let items = pair.as_array().ok_or_else(|| parse_error("final_urls 的元素应当是两元素数组"))?;
+                if items.len() != 2 {
+                    return Err(parse_error("final_urls 的元素应当是两元素数组"));
+                }
+                let original = items[0].as_str().ok_or_else(|| parse_error("final_urls 的原始 URL 应当是字符串"))?;
+                let final_url = items[1].as_str().ok_or_else(|| parse_error("final_urls 的最终 URL 应当是字符串"))?;
+                Ok((original.to_string(), final_url.to_string()))
+            })
+            .collect::<Result<Vec<(String, String)>, RegistryError>>()?;
+
+        let events = value
+            .get("events")
+            .and_then(Value::as_array)
+            .ok_or_else(|| parse_error("events 应当是数组"))?
+            .iter()
+            .map(|event| NetEvent::from_value(event).ok_or_else(|| parse_error("events 里有无法识别的事件")))
+            .collect::<Result<Vec<NetEvent>, RegistryError>>()?;
+
+        // —— 全部解析成功，开始恢复 ——
+        self.policy = policy;
+        self.identity = identity;
+        self.proxy = proxy;
+        self.jar.clear();
+        self.restore_cookies(cookies);
+        self.cache.clear();
+        self.restore_cache(cache);
+        self.hsts.clear();
+        self.restore_hsts(hsts);
+        self.traffic = traffic;
+        self.final_urls = final_urls.into_iter().collect();
+        self.log.restore(events);
+        Ok(())
     }
 
     /// 这个 URL 的分区键。
@@ -671,6 +958,197 @@ pub fn top_level_site(host: &str) -> String {
 /// 一个不带任何状态的响应头（测试与内部构造用）。
 pub fn empty_headers() -> Headers {
     Headers::new()
+}
+
+/// Cookie 的 `zl-json` 表示；`partition` 是它的分区键（导出上下文用）。
+fn cookie_to_value(cookie: &Cookie, partition: Option<&str>) -> Value {
+    let mut root = Value::object();
+    root.insert("name", Value::String(cookie.name.clone()));
+    root.insert("value", Value::String(cookie.value.clone()));
+    root.insert("domain", Value::String(cookie.domain.clone()));
+    root.insert("path", Value::String(cookie.path.clone()));
+    root.insert(
+        "expires_ms",
+        cookie.expires_ms.map_or(Value::Null, |value| Value::Int(value as i64)),
+    );
+    root.insert(
+        "max_age",
+        cookie.max_age.map_or(Value::Null, Value::Int),
+    );
+    root.insert("secure", Value::Bool(cookie.secure));
+    root.insert("http_only", Value::Bool(cookie.http_only));
+    root.insert("same_site", Value::String(same_site_label(cookie.same_site).to_string()));
+    root.insert("host_only", Value::Bool(cookie.host_only));
+    root.insert("partition", partition.map_or(Value::Null, |text| Value::String(text.to_string())));
+    root
+}
+
+/// 从导出值还原一条 Cookie（连同分区键）；形态不符返回解析错误。
+fn cookie_from_value(value: &Value) -> Result<(Cookie, Option<String>), RegistryError> {
+    let parse_error = |what: &str| RegistryError::Parse(format!("导入数据形态不符：{what}"));
+    let mut same_site = SameSite::Unspecified;
+    if let Some(label) = value.get("same_site").and_then(Value::as_str) {
+        same_site = same_site_of_label(label).ok_or_else(|| parse_error("cookie 的 same_site 无法识别"))?;
+    }
+    let cookie = Cookie {
+        name: value.get("name").and_then(Value::as_str).ok_or_else(|| parse_error("cookie 缺少 name"))?.to_string(),
+        value: value.get("value").and_then(Value::as_str).ok_or_else(|| parse_error("cookie 缺少 value"))?.to_string(),
+        domain: value.get("domain").and_then(Value::as_str).ok_or_else(|| parse_error("cookie 缺少 domain"))?.to_string(),
+        path: value.get("path").and_then(Value::as_str).ok_or_else(|| parse_error("cookie 缺少 path"))?.to_string(),
+        expires_ms: match value.get("expires_ms") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(millis)) if *millis >= 0 => Some(*millis as u64),
+            _ => return Err(parse_error("cookie 的 expires_ms 应当是非负整数或 null")),
+        },
+        max_age: match value.get("max_age") {
+            None | Some(Value::Null) => None,
+            Some(Value::Int(seconds)) => Some(*seconds),
+            _ => return Err(parse_error("cookie 的 max_age 应当是整数或 null")),
+        },
+        secure: value.get("secure").and_then(Value::as_bool).ok_or_else(|| parse_error("cookie 的 secure 应当是布尔值"))?,
+        http_only: value
+            .get("http_only")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| parse_error("cookie 的 http_only 应当是布尔值"))?,
+        same_site,
+        host_only: value
+            .get("host_only")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| parse_error("cookie 的 host_only 应当是布尔值"))?,
+    };
+    let partition = match value.get("partition") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        _ => return Err(parse_error("cookie 的 partition 应当是字符串或 null")),
+    };
+    Ok((cookie, partition))
+}
+
+/// 同站标记的稳定标签。
+fn same_site_label(same_site: SameSite) -> &'static str {
+    match same_site {
+        SameSite::Strict => "strict",
+        SameSite::Lax => "lax",
+        SameSite::None => "none",
+        SameSite::Unspecified => "unspecified",
+    }
+}
+
+/// 稳定标签 → 同站标记；未知标签返回 `None`。
+fn same_site_of_label(label: &str) -> Option<SameSite> {
+    match label {
+        "strict" => Some(SameSite::Strict),
+        "lax" => Some(SameSite::Lax),
+        "none" => Some(SameSite::None),
+        "unspecified" => Some(SameSite::Unspecified),
+        _ => None,
+    }
+}
+
+/// 一条缓存记录的 `zl-json` 表示；响应体用十六进制编码，导出可复现。
+fn cached_response_to_value(url: &str, response: &CachedResponse) -> Value {
+    let mut root = Value::object();
+    root.insert("url", Value::String(url.to_string()));
+    root.insert("status", Value::Int(i64::from(response.status)));
+    root.insert("reason", Value::String(response.reason.clone()));
+    root.insert(
+        "headers",
+        Value::Array(
+            response
+                .headers
+                .iter()
+                .map(|(name, value)| Value::Array(vec![Value::String(name.to_string()), Value::String(value.to_string())]))
+                .collect(),
+        ),
+    );
+    root.insert("body_hex", Value::String(hex_encode(&response.body)));
+    root.insert("stored_ms", Value::Int(response.stored_ms as i64));
+    root.insert(
+        "expires_ms",
+        response.expires_ms.map_or(Value::Null, |value| Value::Int(value as i64)),
+    );
+    root.insert("must_revalidate", Value::Bool(response.must_revalidate));
+    root
+}
+
+/// 从导出值还原一条缓存记录；形态不符返回解析错误。
+fn cached_response_from_value(value: &Value) -> Result<(String, CachedResponse), RegistryError> {
+    let parse_error = |what: &str| RegistryError::Parse(format!("导入数据形态不符：{what}"));
+    let url = value.get("url").and_then(Value::as_str).ok_or_else(|| parse_error("cache 条目缺少 url"))?.to_string();
+    let status = u16::try_from(
+        value.get("status").and_then(Value::as_i64).ok_or_else(|| parse_error("cache 条目的 status 应当是整数"))?,
+    )
+    .map_err(|_| parse_error("cache 条目的 status 超出范围"))?;
+    let reason = value
+        .get("reason")
+        .and_then(Value::as_str)
+        .ok_or_else(|| parse_error("cache 条目的 reason 应当是字符串"))?
+        .to_string();
+    let mut headers = Headers::new();
+    for pair in value
+        .get("headers")
+        .and_then(Value::as_array)
+        .ok_or_else(|| parse_error("cache 条目的 headers 应当是数组"))?
+    {
+        let items = pair.as_array().ok_or_else(|| parse_error("cache 的头部应当是两元素数组"))?;
+        if items.len() != 2 {
+            return Err(parse_error("cache 的头部应当是两元素数组"));
+        }
+        let name = items[0].as_str().ok_or_else(|| parse_error("cache 的头名应当是字符串"))?;
+        let header_value = items[1].as_str().ok_or_else(|| parse_error("cache 的头值应当是字符串"))?;
+        headers.append(name, header_value);
+    }
+    let body_hex = value
+        .get("body_hex")
+        .and_then(Value::as_str)
+        .ok_or_else(|| parse_error("cache 条目缺少 body_hex"))?;
+    let body = hex_decode(body_hex).ok_or_else(|| parse_error("cache 条目的 body_hex 不是合法十六进制"))?;
+    let stored_ms = read_u64(value, "stored_ms").ok_or_else(|| parse_error("cache 条目的 stored_ms 应当是非负整数"))?;
+    let expires_ms = match value.get("expires_ms") {
+        None | Some(Value::Null) => None,
+        Some(Value::Int(millis)) if *millis >= 0 => Some(*millis as u64),
+        _ => return Err(parse_error("cache 条目的 expires_ms 应当是非负整数或 null")),
+    };
+    let must_revalidate = value
+        .get("must_revalidate")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| parse_error("cache 条目的 must_revalidate 应当是布尔值"))?;
+    Ok((
+        url,
+        CachedResponse { status, reason, headers, body, stored_ms, expires_ms, must_revalidate },
+    ))
+}
+
+/// 从对象里读一个非负整数字段。
+fn read_u64(value: &Value, key: &str) -> Option<u64> {
+    match value.get(key) {
+        Some(Value::Int(number)) if *number >= 0 => Some(*number as u64),
+        _ => None,
+    }
+}
+
+/// 字节串 → 小写十六进制。
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// 小写十六进制 → 字节串；长度为奇数或含非法字符返回 `None`。
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(text.len() / 2);
+    let mut chars = text.chars();
+    while let (Some(high), Some(low)) = (chars.next(), chars.next()) {
+        let high = high.to_digit(16)?;
+        let low = low.to_digit(16)?;
+        bytes.push((high * 16 + low) as u8);
+    }
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]
