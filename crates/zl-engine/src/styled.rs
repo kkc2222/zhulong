@@ -7,7 +7,7 @@
 
 use zl_css::{compute_styles, compute_styles_dirty, parse_stylesheet, StyleTree, Stylesheet};
 use zl_dom::{DirtySet, Dom};
-use zl_html::{element_text, parse};
+use zl_html::{element_text, parse, parse_document};
 use zl_paint::Canvas;
 use zl_text::TextEngine;
 
@@ -42,6 +42,13 @@ impl StyledDocument {
     /// 解析与样式计算都不依赖字形度量，因此 Semantic 模式可以直接走这条路。
     pub fn load(html: &[u8], viewport: Viewport) -> StyledDocument {
         StyledDocument::from_dom(parse(html), viewport)
+    }
+
+    /// Semantic 文档入口：先补全 `html>head>body`，再按同一口径计算样式（D-21）。
+    ///
+    /// 与 [`StyledDocument::load`] 并列；`load()` 的片段解析行为与字节产物保持不变。
+    pub fn load_document(html: &[u8], viewport: Viewport) -> StyledDocument {
+        StyledDocument::from_dom(parse_document(html), viewport)
     }
 
     /// 用已有的 DOM 构建样式文档；同样不需要文本引擎。

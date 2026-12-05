@@ -6,11 +6,14 @@
 //! 树构建遵循 HTML5 解析算法的一个实用子集：
 //! 空元素、隐式结束标签（`<li>`、`<p>`、`<td>` 等）、
 //! 容错的结束标签匹配、raw text 元素。
-//! 目前**不会**自动补全 `<html>` `<head>` `<body>`。
+//! 默认入口 [`parse`] **不会**自动补全 `<html>` `<head>` `<body>`；
+//! Semantic 文档入口 [`parse_document`] 在片段树之上补最小结构，两者并列互不干扰。
 
+pub mod document;
 pub mod entities;
 mod tokenizer;
 
+pub use document::parse_document;
 pub use tokenizer::{Token, Tokenizer, RAW_TEXT_ELEMENTS};
 
 use std::borrow::Cow;
