@@ -10,11 +10,13 @@
 pub mod actions;
 pub mod app;
 pub mod html;
+pub mod semantic;
 pub mod view;
 
 pub use actions::{hit_action, UiAction};
 pub use app::TaskCenterApp;
-pub use html::render_html;
+pub use html::{render_html, render_html_with_snapshots};
+pub use semantic::{PanelGroup, PanelRow, SemanticPanelSnapshot, SourceView};
 pub use view::{
     FooterAction, SemanticPanelState, TaskCenterView, TaskDetail, TaskRow, TimelineRow,
 };

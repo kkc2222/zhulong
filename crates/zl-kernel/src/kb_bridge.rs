@@ -1,0 +1,284 @@
+//! 语义快照 → 带来源的记录 → 知识库（G15 / K-A1 / K-A2 / D-20）。
+//!
+//! 数据根只经 `zl_platform::data_dir()` 解析，内核配置里的 `data_root` 仅作
+//! 显式覆盖（测试隔离用）。知识库本体不读环境变量。
+
+use std::fs::{create_dir_all, File};
+use std::path::{Path, PathBuf};
+
+use zl_json::Value;
+use zl_kb::{export_dir, valid_name, FieldKind, FieldSpec, KnowledgeBase, RecordInput, Schema};
+use zl_principal::PrincipalId;
+use zl_semantic::{
+    apply_template_with, DocRef, ExtraRecord, ExtractTemplate, NodeLocator, SemanticSnapshot, Source,
+};
+use zl_task::{DocId, TaskId};
+
+use crate::kernel::{Kernel, KernelError};
+
+/// 快照到知识库的桥接器。
+pub struct KbBridge<'a> {
+    kernel: &'a mut Kernel,
+    who: PrincipalId,
+    namespace: String,
+    data_root: PathBuf,
+}
+
+impl<'a> KbBridge<'a> {
+    /// 构造桥接器：校验命名空间、校验读取能力、解析数据根。
+    pub fn new(kernel: &'a mut Kernel, who: PrincipalId, namespace: &str) -> Result<KbBridge<'a>, KernelError> {
+        if !valid_name(namespace) {
+            return Err(KernelError::Io(format!(
+                "命名空间「{namespace}」含有不允许的字符；只接受字母、数字、下划线、连字符与汉字"
+            )));
+        }
+        kernel.kb_authorize(who, false)?;
+        let data_root = resolve_data_root(kernel)?;
+        Ok(KbBridge { kernel, who, namespace: namespace.to_string(), data_root })
+    }
+
+    /// 当前命名空间名。
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// 把某任务某文档的最新快照写进知识库，返回写入条数。
+    pub fn bridge(
+        &mut self,
+        id: TaskId,
+        doc: DocId,
+        template: Option<&ExtractTemplate>,
+    ) -> Result<usize, KernelError> {
+        self.kernel.kb_authorize(self.who, true)?;
+        let snapshot = self
+            .kernel
+            .semantic_snapshot(id, doc)
+            .ok_or(KernelError::NotFound(id))?
+            .clone();
+        let mut inputs = snapshot_records(&snapshot);
+
+        // 模板字段同样走带上下文的包装入口，Source 不落兜底空值（T05 必修）。
+        if let Some(tpl) = template {
+            let (dom, styles, url, layout) = {
+                let document = self.kernel.document(id, doc).ok_or(KernelError::NotFound(id))?;
+                (
+                    document.styled().dom().clone(),
+                    document.styled().styles().clone(),
+                    document.url.clone(),
+                    document.layout().map(|tree| (**tree).clone()),
+                )
+            };
+            let doc_ref = DocRef {
+                task_id: snapshot.doc.task_id,
+                doc_id: snapshot.doc.doc_id,
+                revision: snapshot.doc.revision,
+            };
+            let records = apply_template_with(&dom, &styles, layout.as_ref(), tpl, &doc_ref, &url)
+                .map_err(|error| KernelError::Io(error.to_string()))?;
+            inputs.extend(records.iter().map(record_input_of));
+        }
+
+        let mut kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
+            .map_err(|error| KernelError::Io(error.to_string()))?;
+        let mut count = 0usize;
+        for input in inputs {
+            let schema = schema_for(&input.schema);
+            kb.insert(&schema, input)
+                .map_err(|error| KernelError::Io(error.to_string()))?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// 把当前命名空间导出到 `<数据根>/exports/T-<任务号>/`，返回文件路径。
+    pub fn export(&self, id: TaskId) -> Result<PathBuf, KernelError> {
+        export_namespace(&self.data_root, self.who, &self.namespace, id)
+    }
+}
+
+impl Kernel {
+    /// 一步到位：把任务文档的最新快照写入某主体命名空间。
+    pub fn bridge_to_kb(
+        &mut self,
+        who: PrincipalId,
+        id: TaskId,
+        doc: DocId,
+        namespace: &str,
+        template: Option<&ExtractTemplate>,
+    ) -> Result<usize, KernelError> {
+        let mut bridge = KbBridge::new(self, who, namespace)?;
+        bridge.bridge(id, doc, template)
+    }
+
+    /// 把某主体命名空间导出到数据根下的 `exports/T-<任务号>/`。
+    pub fn export_kb(&self, who: PrincipalId, namespace: &str, id: TaskId) -> Result<PathBuf, KernelError> {
+        if !valid_name(namespace) {
+            return Err(KernelError::Io(format!("命名空间「{namespace}」不合法")));
+        }
+        self.kb_authorize(who, false)?;
+        export_namespace(&resolve_data_root(self)?, who, namespace, id)
+    }
+}
+
+/// 数据根：内核配置显式覆盖优先，否则走 D-20 的唯一入口。
+fn resolve_data_root(kernel: &Kernel) -> Result<PathBuf, KernelError> {
+    match kernel.config().data_root.as_ref() {
+        Some(root) => Ok(root.clone()),
+        None => zl_platform::data_dir().map_err(|error| KernelError::Io(error.to_string())),
+    }
+}
+
+fn export_namespace(
+    data_root: &Path,
+    who: PrincipalId,
+    namespace: &str,
+    id: TaskId,
+) -> Result<PathBuf, KernelError> {
+    let directory = export_dir(data_root, id);
+    create_dir_all(&directory)
+        .map_err(|error| KernelError::Io(format!("无法创建导出目录 {}：{error}", directory.display())))?;
+    let path = directory.join(format!("{namespace}.jsonl"));
+    let kb = KnowledgeBase::open(data_root, who, namespace)
+        .map_err(|error| KernelError::Io(error.to_string()))?;
+    let mut file = File::create(&path)
+        .map_err(|error| KernelError::Io(format!("无法写入 {}：{error}", path.display())))?;
+    kb.export(&mut file)
+        .map_err(|error| KernelError::Io(error.to_string()))?;
+    Ok(path)
+}
+
+/// 把快照的九个分组摊平成带真实来源的记录。
+fn snapshot_records(snapshot: &SemanticSnapshot) -> Vec<RecordInput> {
+    let mut out = Vec::new();
+    let source = |node: &NodeLocator| Source {
+        task_id: snapshot.doc.task_id,
+        snapshot_id: None,
+        url: snapshot.url.clone(),
+        node: node.clone(),
+        extractor: snapshot.provenance.extractor.clone(),
+        extractor_version: snapshot.provenance.extractor_version.clone(),
+    };
+
+    if let Some(text) = &snapshot.title {
+        let mut fields = Value::object();
+        fields.insert("text", Value::String(text.clone()));
+        let node = snapshot.title_locator.clone().unwrap_or_else(|| root_locator(snapshot));
+        push(&mut out, "semantic.title", fields, source(&node));
+    }
+    for item in &snapshot.landmarks {
+        let mut fields = Value::object();
+        fields.insert("kind", Value::String(item.kind.clone()));
+        insert_opt(&mut fields, "label", item.label.as_deref());
+        fields.insert("hidden", Value::Bool(item.hidden));
+        push(&mut out, "semantic.landmark", fields, source(&item.node));
+    }
+    for item in &snapshot.headings {
+        let mut fields = Value::object();
+        fields.insert("level", Value::Int(i64::from(item.level)));
+        fields.insert("text", Value::String(item.text.clone()));
+        fields.insert("hidden", Value::Bool(item.hidden));
+        push(&mut out, "semantic.heading", fields, source(&item.node));
+    }
+    for item in &snapshot.blocks {
+        let mut fields = Value::object();
+        fields.insert("kind", Value::String(item.kind.as_str().to_string()));
+        fields.insert("text", Value::String(item.text.clone()));
+        fields.insert("hidden", Value::Bool(item.hidden));
+        push(&mut out, "semantic.block", fields, source(&item.node));
+    }
+    for item in &snapshot.links {
+        let mut fields = Value::object();
+        fields.insert("text", Value::String(item.text.clone()));
+        fields.insert("href", Value::String(item.href.clone()));
+        fields.insert("same_origin", Value::Bool(item.same_origin));
+        push(&mut out, "semantic.link", fields, source(&item.node));
+    }
+    for item in &snapshot.forms {
+        let mut fields = Value::object();
+        fields.insert("action", Value::String(item.action.clone()));
+        fields.insert("method", Value::String(item.method.clone()));
+        fields.insert("字段数", Value::Int(item.fields.len() as i64));
+        push(&mut out, "semantic.form", fields, source(&item.node));
+    }
+    for item in &snapshot.tables {
+        let mut fields = Value::object();
+        fields.insert("表头数", Value::Int(item.headers.len() as i64));
+        fields.insert("行数", Value::Int(item.rows.len() as i64));
+        push(&mut out, "semantic.table", fields, source(&item.node));
+    }
+    for item in &snapshot.images {
+        let mut fields = Value::object();
+        fields.insert("alt", Value::String(item.alt.clone()));
+        fields.insert("src", Value::String(item.src.clone()));
+        fields.insert("needs_paint", Value::Bool(item.needs_paint));
+        push(&mut out, "semantic.image", fields, source(&item.node));
+    }
+    for extra in &snapshot.extras {
+        out.push(record_input_of(extra));
+    }
+    out
+}
+
+fn root_locator(snapshot: &SemanticSnapshot) -> NodeLocator {
+    snapshot
+        .blocks
+        .first()
+        .map(|block| block.node.clone())
+        .or_else(|| snapshot.landmarks.first().map(|item| item.node.clone()))
+        .unwrap_or(NodeLocator {
+            doc: snapshot.doc.doc_id,
+            node: 0,
+            revision: snapshot.doc.revision,
+            path: Vec::new(),
+        })
+}
+
+fn record_input_of(extra: &ExtraRecord) -> RecordInput {
+    let mut fields = extra.fields.clone();
+    fields.insert("hidden", Value::Bool(extra.hidden));
+    if let Some(reason) = extra.hidden_reason {
+        fields.insert("hidden_reason", Value::String(reason.as_str().to_string()));
+    }
+    RecordInput {
+        schema: extra.schema.clone(),
+        schema_version: 1,
+        fields,
+        source: extra.source.clone(),
+        time_ms: None,
+        confidence: None,
+    }
+}
+
+fn push(out: &mut Vec<RecordInput>, schema: &str, fields: Value, source: Source) {
+    out.push(RecordInput {
+        schema: schema.to_string(),
+        schema_version: 1,
+        fields,
+        source,
+        time_ms: None,
+        confidence: None,
+    });
+}
+
+fn insert_opt(fields: &mut Value, key: &str, value: Option<&str>) {
+    if let Some(text) = value {
+        fields.insert(key, Value::String(text.to_string()));
+    }
+}
+
+/// 每个 schema 只校验关键字段：快照自己构造的字段一定齐备，未知字段仍按容错口径忽略。
+fn schema_for(name: &str) -> Schema {
+    let required: &[&str] = match name {
+        "semantic.title" | "semantic.heading" | "semantic.block" => &["text"],
+        "semantic.link" => &["href"],
+        _ => &[],
+    };
+    Schema {
+        name: name.to_string(),
+        version: 1,
+        fields: required
+            .iter()
+            .map(|field| FieldSpec { name: (*field).to_string(), kind: FieldKind::Str, required: true })
+            .collect(),
+    }
+}

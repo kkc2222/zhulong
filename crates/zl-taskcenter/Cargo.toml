@@ -9,6 +9,7 @@ license.workspace = true
 zl-kernel.workspace = true
 zl-task.workspace = true
 zl-principal.workspace = true
+zl-semantic.workspace = true
 zl-engine.workspace = true
 zl-dom.workspace = true
 zl-geom.workspace = true

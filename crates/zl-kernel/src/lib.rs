@@ -22,6 +22,7 @@
 
 pub mod events;
 pub mod headless;
+pub mod kb_bridge;
 pub mod kernel;
 mod r#loop;
 pub mod loader;
@@ -31,6 +32,8 @@ pub mod takeover;
 
 pub use events::KernelEvent;
 pub use headless::{HeadlessOutcome, HeadlessRenderer, VisualRequest};
+// M7 批次 C：快照入知识库的桥接器。
+pub use kb_bridge::KbBridge;
 pub use kernel::{Kernel, KernelConfig, KernelError, TaskFilter, TaskSummary, TaskView};
 pub use loader::{resolve_url, DocumentLoader, LoadError, LoadedDocument};
 // M6：脚本会话对外只暴露状态与事件缓冲，内核侧不出现引擎类型。

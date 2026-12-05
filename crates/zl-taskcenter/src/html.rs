@@ -5,10 +5,22 @@
 //! `data:` / `http:` 资源与 Unicode 符号区段字符。禁用元素仍渲染，但带
 //! `data-disabled="1"` 与中文原因。
 
+use crate::semantic::SemanticPanelSnapshot;
 use crate::view::{FooterAction, SemanticPanelState, TaskCenterView, TaskRow};
 
-/// 生成任务中心整页 HTML。
+/// 生成任务中心整页 HTML（旧签名，行为与 M5 完全一致）。
+///
+/// 没有快照时 [`render_html_with_snapshots`] 走同一条分支，因此字节产物
+/// 与基线逐字相同（B10 PNG 不受影响）。
 pub fn render_html(view: &TaskCenterView) -> String {
+    render_html_with_snapshots(view, &[])
+}
+
+/// 带语义快照生成整页 HTML（G15 / U-06）。
+///
+/// `SemanticPanelState` 与 `TaskCenterView` 不变；快照由 `TaskCenterApp` 私有
+/// 持有，只有非空时才在语义面板追加九分组、来源展开与升级/降级行。
+pub fn render_html_with_snapshots(view: &TaskCenterView, snapshots: &[SemanticPanelSnapshot]) -> String {
     let mut out = String::new();
     out.push_str("<div class=\"page\">");
     out.push_str("<div class=\"title\">任务中心</div>");
@@ -40,11 +52,56 @@ pub fn render_html(view: &TaskCenterView) -> String {
 
     out.push_str("<div class=\"semantic\">");
     out.push_str("<div class=\"semantic-title\">语义结果</div>");
-    match &view.semantic_panel {
-        SemanticPanelState::Empty { message } => {
-            out.push_str("<div class=\"empty\">");
-            out.push_str(&escape(message));
+    if snapshots.is_empty() {
+        match &view.semantic_panel {
+            SemanticPanelState::Empty { message } => {
+                out.push_str("<div class=\"empty\">");
+                out.push_str(&escape(message));
+                out.push_str("</div>");
+            }
+        }
+    } else {
+        for panel in snapshots {
+            out.push_str("<div class=\"snapshot\" data-task=\"T-");
+            out.push_str(&panel.task.0.to_string());
+            out.push_str("\" data-doc=\"");
+            out.push_str(&panel.doc.0.to_string());
+            out.push_str("\">");
+            line(&mut out, "任务", &format!("T-{}", panel.task.0));
+            line(&mut out, "文档", &format!("D-{}", panel.doc.0));
+            line(&mut out, "页面", &panel.url);
+            for group in &panel.groups {
+                out.push_str("<div class=\"semantic-group\">");
+                line(&mut out, "分组", &group.name);
+                if group.rows.is_empty() {
+                    out.push_str("<div class=\"empty\">本分组暂无数据</div>");
+                }
+                for item in &group.rows {
+                    out.push_str("<div class=\"semantic-row\">");
+                    line_inline(&mut out, "内容", &item.summary);
+                    if let Some(source) = &item.source {
+                        out.push_str("<div class=\"source\" data-expand=\"1\">");
+                        line_inline(&mut out, "来源任务", &source.task);
+                        line_inline(&mut out, "来源快照", &source.snapshot);
+                        line_inline(&mut out, "来源地址", &source.url);
+                        line_inline(&mut out, "来源节点", &source.node);
+                        line_inline(&mut out, "提取器", &source.extractor);
+                        out.push_str("</div>");
+                    }
+                    out.push_str("</div>");
+                }
+                out.push_str("</div>");
+            }
             out.push_str("</div>");
+        }
+        // 时间线中的升级 / 降级行，只在实际有语义快照时追加。
+        for event in &view.timeline {
+            let text = format!("{} {}", event.kind, event.summary);
+            if text.contains("Elevation") || text.contains("Demotion") || text.contains("升级") || text.contains("降级") {
+                out.push_str("<div class=\"level-event\">");
+                out.push_str(&escape(&format!("第 {} 条 / {}", event.seq, text)));
+                out.push_str("</div>");
+            }
         }
     }
     out.push_str("</div>");
@@ -120,7 +177,7 @@ fn render_footer(out: &mut String, action: &FooterAction) {
     out.push_str(" style=\"display:inline-block;vertical-align:top\">");
     out.push_str(&escape(&action.label));
     if action.disabled {
-        out.push_str("（");
+        out.push('（');
         out.push_str(&escape(&action.disabled_reason));
         out.push(')');
     }

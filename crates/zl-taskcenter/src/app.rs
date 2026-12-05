@@ -7,7 +7,8 @@ use zl_principal::ApprovalOutcome;
 use zl_text::TextEngine;
 
 use crate::actions::{hit_action, UiAction};
-use crate::html::render_html;
+use crate::html::render_html_with_snapshots;
+use crate::semantic::SemanticPanelSnapshot;
 use crate::view::TaskCenterView;
 
 /// 任务中心页面固定视口（快照基线也用它）。
@@ -21,6 +22,8 @@ pub struct TaskCenterApp {
     html: String,
     /// 当前整页的解析 + 样式文档（命中测试用）。
     styled: StyledDocument,
+    /// 最新语义快照（U-06：私有持有，不改 `TaskCenterView` 形状）。
+    snapshots: Vec<SemanticPanelSnapshot>,
 }
 
 impl std::fmt::Debug for TaskCenterApp {
@@ -37,9 +40,10 @@ impl TaskCenterApp {
     /// 从内核当前状态构造应用。
     pub fn new(kernel: &Kernel) -> TaskCenterApp {
         let view = TaskCenterView::from_kernel(kernel);
-        let html = render_html(&view);
+        let snapshots = collect_snapshots(kernel);
+        let html = render_html_with_snapshots(&view, &snapshots);
         let styled = StyledDocument::load(html.as_bytes(), VIEWPORT);
-        TaskCenterApp { view, html, styled }
+        TaskCenterApp { view, html, styled, snapshots }
     }
 
     /// 当前整页 HTML。
@@ -50,6 +54,11 @@ impl TaskCenterApp {
     /// 当前视图模型（只读）。
     pub fn view(&self) -> &TaskCenterView {
         &self.view
+    }
+
+    /// 当前语义面板快照（只读）。
+    pub fn snapshots(&self) -> &[SemanticPanelSnapshot] {
+        &self.snapshots
     }
 
     /// 处理一个窗口事件。
@@ -79,7 +88,7 @@ impl TaskCenterApp {
             }
             UiAction::Select { task } => {
                 self.view.select(kernel, *task);
-                self.html = render_html(&self.view);
+                self.html = render_html_with_snapshots(&self.view, &self.snapshots);
                 self.styled = StyledDocument::load(self.html.as_bytes(), VIEWPORT);
                 return Some(action);
             }
@@ -99,7 +108,7 @@ impl TaskCenterApp {
                     },
                 };
                 self.view.filter(kernel, filter);
-                self.html = render_html(&self.view);
+                self.html = render_html_with_snapshots(&self.view, &self.snapshots);
                 self.styled = StyledDocument::load(self.html.as_bytes(), VIEWPORT);
                 return Some(action);
             }
@@ -112,7 +121,8 @@ impl TaskCenterApp {
     /// 按内核当前状态重建整页（全量重排，不用增量）。
     pub fn refresh(&mut self, kernel: &Kernel) {
         self.view = TaskCenterView::from_kernel(kernel);
-        self.html = render_html(&self.view);
+        self.snapshots = collect_snapshots(kernel);
+        self.html = render_html_with_snapshots(&self.view, &self.snapshots);
         self.styled = StyledDocument::load(self.html.as_bytes(), VIEWPORT);
     }
 
@@ -142,6 +152,15 @@ impl TaskCenterApp {
         let fragment = fragments.iter().find(|fragment| fragment.node == Some(target))?;
         Some((fragment.rect.x + fragment.rect.width / 2.0, fragment.rect.y + fragment.rect.height / 2.0))
     }
+}
+
+/// 从内核读取全部最新语义快照，投影为面板视图模型。
+fn collect_snapshots(kernel: &Kernel) -> Vec<SemanticPanelSnapshot> {
+    kernel
+        .semantic_snapshots()
+        .into_iter()
+        .map(|(_, _, snapshot)| SemanticPanelSnapshot::from_snapshot(snapshot))
+        .collect()
 }
 
 fn parse_state(value: &str) -> Option<zl_task::TaskState> {

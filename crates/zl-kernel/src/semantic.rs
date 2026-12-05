@@ -1,10 +1,14 @@
 //! Semantic 步执行器（G07–G09）：步前判定、按需升级、提取、步末降级。
 
+use zl_engine::Viewport;
 use zl_json::Value;
 use zl_principal::ElevationPolicy;
 use zl_sched::{execute_step, StepReport};
-use zl_semantic::{extract, ExtractOptions, SemanticSnapshot};
-use zl_task::{render_need, Artifact, DocId, LevelChange, RenderLevel, RenderNeed, Step, TaskId, TimelineKind};
+use zl_semantic::{apply_template_with, extract_with_context, ExtractTemplate, SemanticSnapshot};
+use zl_task::{
+    render_need, Artifact, DocId, Goal, LevelChange, RenderLevel, RenderNeed, Step, Task, TaskId,
+    TimelineKind,
+};
 
 use crate::kernel::{Kernel, KernelError};
 
@@ -122,7 +126,23 @@ impl<'a> SemanticExecutor<'a> {
     }
 
     /// 提取快照并落痕；不写布局树与帧时导出里不会出现对应产物（M-01）。
+    /// 模板与模型编排走 [`Self::extract_and_store_with`]，两个参数都为空时行为不变。
     pub fn extract_and_store(&mut self, id: TaskId, doc: DocId) -> Result<SemanticSnapshot, KernelError> {
+        self.extract_and_store_with(id, doc, None, None)
+    }
+
+    /// 带模板与目标判断的完整提取（T05 必修）。
+    ///
+    /// - 视口优先取 `TaskSpec.viewport`，无任务规格才回退 `KernelConfig.nominal_viewport`（D-19）；
+    /// - 三个模型调用点由 `extract_with_context` 统一编排，`NoModel` 下零请求零时间线（D-24）；
+    /// - 模板结果走 `apply_template_with`，`Source` 填真实任务 / 文档 / 地址 / 节点（K-A2）。
+    pub fn extract_and_store_with(
+        &mut self,
+        id: TaskId,
+        doc: DocId,
+        template: Option<&ExtractTemplate>,
+        goal: Option<&str>,
+    ) -> Result<SemanticSnapshot, KernelError> {
         let (task_id, url) = {
             let task = self.kernel.state.tasks.get(&id.0).ok_or(KernelError::NotFound(id))?;
             let entry = task
@@ -132,20 +152,56 @@ impl<'a> SemanticExecutor<'a> {
                 .ok_or(KernelError::NotFound(id))?;
             (task.id, entry.url.clone())
         };
-        let (dom, styles, revision) = {
+        let viewport = self.effective_viewport(id);
+        let (dom, styles, revision, layout) = {
             let document = self
                 .kernel
                 .state
                 .documents
-                .get(&(id.0, doc.0))
+                .get_mut(&(id.0, doc.0))
                 .ok_or(KernelError::NotFound(id))?;
+            document.set_viewport(viewport);
             let revision = u32::try_from(document.styled().dom().revision()).unwrap_or(u32::MAX);
-            (document.styled().dom().clone(), document.styled().styles().clone(), revision)
+            let layout = document.layout().map(|tree| (**tree).clone());
+            (document.styled().dom().clone(), document.styled().styles().clone(), revision, layout)
         };
         let base = zl_net::parse(&url).unwrap_or_else(|_| {
             zl_net::parse("about:blank").expect("关于空白地址必须可解析")
         });
-        let snapshot = extract(&dom, &styles, &base, task_id, doc, &ExtractOptions::default());
+        // 借用同一 Kernel 的两个不相交字段：时间线与模型闸门。
+        let now_ns = self.kernel.monotonic_ns();
+        let snapshot = {
+            let timeline = &mut self
+                .kernel
+                .state
+                .tasks
+                .get_mut(&id.0)
+                .ok_or(KernelError::NotFound(id))?
+                .timeline;
+            extract_with_context(
+                &dom,
+                &styles,
+                &base,
+                task_id,
+                doc,
+                &zl_semantic::ExtractOptions::default(),
+                &self.kernel.model_gate,
+                timeline,
+                now_ns,
+                template,
+                goal,
+            )
+        };
+        // 模板的纯选择器字段走带上下文的包装入口，保证每条记录可回溯。
+        let mut snapshot = snapshot;
+        if let Some(tpl) = template {
+            let doc_ref = zl_semantic::DocRef { task_id, doc_id: doc, revision };
+            match apply_template_with(&dom, &styles, layout.as_ref(), tpl, &doc_ref, &url) {
+                Ok(records) => snapshot.extras.extend(records),
+                // `NeedsLayout` 是升级信号（D-23）：升级已在步前完成，这里不重复报错。
+                Err(zl_semantic::ExtractError::NeedsLayout { .. }) => {}
+            }
+        }
         let snapshot_id = format!("snap-{}-r{}-s{}", task_id.0, revision, self.step_seq);
         let now = self.kernel.monotonic_ns();
         let mut data = Value::object();
@@ -153,6 +209,10 @@ impl<'a> SemanticExecutor<'a> {
         data.insert("snapshot_id", Value::String(snapshot_id));
         data.insert("doc", Value::Int(i64::from(doc.0)));
         data.insert("revision", Value::Int(i64::from(snapshot.doc.revision)));
+        data.insert(
+            "viewport",
+            Value::String(format!("{}x{}", viewport.width as u32, viewport.height as u32)),
+        );
         self.push_event(id, data, now);
         self.kernel.record_semantic_snapshot(id, doc, snapshot.clone());
         Ok(snapshot)
@@ -201,30 +261,47 @@ impl<'a> SemanticExecutor<'a> {
     pub fn run_step(&mut self, id: TaskId, step: Step) -> Result<StepReport, KernelError> {
         let need = self.prepare(id, &step)?;
         let _change = self.elevate(id, &need)?;
-        let docs: Vec<DocId> = self
-            .kernel
-            .state
-            .tasks
-            .get(&id.0)
-            .ok_or(KernelError::NotFound(id))?
-            .documents
-            .iter()
-            .map(|entry| entry.doc_id)
-            .collect();
+        let (docs, template, goal) = {
+            let task = self.kernel.state.tasks.get(&id.0).ok_or(KernelError::NotFound(id))?;
+            let template = step.template.as_ref().map(zl_semantic::from_task_template);
+            (
+                task.documents.iter().map(|entry| entry.doc_id).collect::<Vec<_>>(),
+                template,
+                goal_text(task),
+            )
+        };
         let monotonic = self.kernel.monotonic_ns();
-        let report = execute_step(self.kernel, id, step, &|| monotonic)
-            .map_err(KernelError::Sched)?;
+        let report = execute_step(self.kernel, id, step, &|| monotonic).map_err(KernelError::Sched)?;
         for doc in docs {
-            let _ = self.extract_and_store(id, doc)?;
+            let _ = self.extract_and_store_with(id, doc, template.as_ref(), goal.as_deref())?;
         }
         self.finish(id)?;
         Ok(report)
+    }
+
+    /// D-19：优先任务规格的视口，没有任务规格时回退内核标称视口。
+    fn effective_viewport(&self, id: TaskId) -> Viewport {
+        self.kernel
+            .state
+            .tasks
+            .get(&id.0)
+            .map(|task| task.viewport)
+            .unwrap_or_else(|| self.kernel.config().nominal_viewport)
     }
 
     fn push_event(&mut self, id: TaskId, data: Value, now: u64) {
         if let Some(task) = self.kernel.state.tasks.get_mut(&id.0) {
             task.timeline.push(TimelineKind::NetEvent, data, now, None);
         }
+    }
+}
+
+/// 目标里带「完成判断」时才调用 `assess_goal`（D-24 触发条件）。
+fn goal_text(task: &Task) -> Option<String> {
+    match task.goal {
+        Goal::Script => Some("脚本目标应当在步骤完成后判断是否达成".to_string()),
+        Goal::Natural => Some("自然语言目标应当判断是否达成".to_string()),
+        Goal::Driven => None,
     }
 }
 

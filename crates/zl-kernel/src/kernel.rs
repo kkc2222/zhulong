@@ -26,7 +26,7 @@ use zl_principal::{
     Principal, PrincipalId, PrincipalKind, PrincipalRegistry, Scope, TaskRef, verify_approval,
 };
 use zl_sched::{execute_step, ReadyQueue, SchedError, StepContext, StepReport};
-use zl_semantic::SemanticSnapshot;
+use zl_semantic::{ModelGate, SemanticSnapshot};
 use zl_task::{
     export_task, Action, Artifact, DocId, Document, DocumentEntry, FailReason, Mode,
     NodeRef, Step, StepEvent, Task, TaskError, TaskExport, TaskId, TaskSpec, TaskState,
@@ -267,6 +267,8 @@ pub struct Kernel {
     pub(crate) step_event_buffer: Vec<(TaskId, StepEvent)>,
     /// 最新语义快照：键为（任务号，文档号），供任务中心只读回看。
     pub(crate) semantic_snapshots: BTreeMap<(u64, u32), SemanticSnapshot>,
+    /// 语言模型闸门：默认 `NoModel`、策略关闭，三个调用点零请求零时间线（D-24）。
+    pub(crate) model_gate: ModelGate,
 }
 
 impl fmt::Debug for Kernel {
@@ -320,6 +322,7 @@ impl Kernel {
             script_sessions: BTreeMap::new(),
             step_event_buffer: Vec::new(),
             semantic_snapshots: BTreeMap::new(),
+            model_gate: ModelGate::new(None, false, 0),
         }
     }
 
@@ -618,14 +621,14 @@ impl Kernel {
         self.authorize(who, Capability::CreateTask, Some(id), "挂载文档")?;
         let doc_id = DocId(self.state.next_doc_id);
         self.state.next_doc_id = self.state.next_doc_id.saturating_add(1);
-        let viewport = self.cfg.nominal_viewport;
-        let semantic = self
-            .state
-            .tasks
-            .get(&id.0)
-            .ok_or(KernelError::NotFound(id))?
-            .mode
-            == Mode::Semantic;
+        let (semantic, viewport) = {
+            let task = self.state.tasks.get(&id.0).ok_or(KernelError::NotFound(id))?;
+            let semantic = task.mode == Mode::Semantic;
+            // D-19：Semantic 优先取 TaskSpec.viewport（由 create_task 带入），
+            // 只有没有任务规格的场景才回退内核配置的标称视口。
+            let viewport = if semantic { task.viewport } else { self.cfg.nominal_viewport };
+            (semantic, viewport)
+        };
         let task = self.state.tasks.get_mut(&id.0).ok_or(KernelError::NotFound(id))?;
         task.attach_document(DocumentEntry { doc_id, url: url.to_string() })
             .map_err(|error| KernelError::TaskAt(id, error))?;
@@ -661,6 +664,25 @@ impl Kernel {
     /// 只读查询任务的最新语义快照。
     pub fn semantic_snapshot(&self, id: TaskId, doc: DocId) -> Option<&SemanticSnapshot> {
         self.semantic_snapshots.get(&(id.0, doc.0))
+    }
+
+    /// 全部最新语义快照（按任务号、文档号升序），供任务中心语义面板只读回看。
+    pub fn semantic_snapshots(&self) -> Vec<(TaskId, DocId, &SemanticSnapshot)> {
+        self.semantic_snapshots
+            .iter()
+            .map(|((task, doc), snapshot)| (TaskId(*task), DocId(*doc), snapshot))
+            .collect()
+    }
+
+    /// 注入语言模型闸门；不调用时内核恒为 `NoModel`（D-24）。
+    pub fn set_model_gate(&mut self, gate: ModelGate) {
+        self.model_gate = gate;
+    }
+
+    /// 知识库能力判定：读对应 `KbRead`，写对应 `KbWrite`。
+    pub fn kb_authorize(&self, who: PrincipalId, write: bool) -> Result<(), KernelError> {
+        let capability = if write { Capability::KbWrite } else { Capability::KbRead };
+        self.authorize(who, capability, None, if write { "写入知识库" } else { "读取知识库" })
     }
 
     /// 记录一次语义快照；只保留最新一份。
@@ -734,7 +756,7 @@ impl Kernel {
         let Some(request) = self.state.approval_requests.get(&approval.0).cloned() else {
             return Err(KernelError::Approval(ApprovalError::NotFoundOrDecided(approval)));
         };
-        let task_id = parse_task_ref(&request.task).ok_or_else(|| {
+        let task_id = parse_task_ref(&request.task).ok_or({
             KernelError::Approval(ApprovalError::NotFoundOrDecided(approval))
         })?;
         // 关键顺序：权限判定在写审批记录之前。

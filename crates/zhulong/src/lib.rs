@@ -262,6 +262,10 @@ fn is_absolute_url(text: &str) -> bool {
 #[derive(Debug)]
 pub struct Session {
     /// 内核雏形（持有主体表与上下文表）。
+    ///
+    /// 会话只在当前线程使用，内核里的时钟 trait 对象不要求 `Send + Sync`；
+    /// 这里的 `Arc` 只为共享所有权，不存在跨线程发送的场景。
+    #[allow(clippy::arc_with_non_send_sync)]
     kernel: Arc<Kernel>,
     /// 这个会话用的网络上下文。
     context: NetworkContextId,
@@ -280,6 +284,7 @@ impl Session {
     }
 
     /// 用指定的名字新建会话。
+    #[allow(clippy::arc_with_non_send_sync)]
     pub fn with_name(name: &str) -> Session {
         let mut kernel = Kernel::new();
         let human = kernel.human();

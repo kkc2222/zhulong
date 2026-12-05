@@ -17,6 +17,7 @@ zl-kernel.workspace = true
 zl-task.workspace = true
 zl-taskcenter.workspace = true
 zl-principal.workspace = true
+zl-kb.workspace = true
 zl-json.workspace = true
 zl-paint.workspace = true
 zl-platform.workspace = true
