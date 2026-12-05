@@ -3,7 +3,7 @@
 一个用 Rust 从零编写的浏览器渲染内核。目标是**用更少的复杂度做出更安全、更容易看懂的内核**，
 而不是在现有内核上打补丁。
 
-> 当前状态：**M0–M5 全部完成；M6「脚本骨架」完成**（均 QA `ROUTE: NoOne` 结项；引擎本体待批准依赖后接入）。
+> 当前状态：**M0–M7 全部完成**（均 QA `ROUTE: NoOne` 结项；M6 引擎本体与 M7 远端模型客户端待批准/排期）。
 > 完整渲染流水线、带工具栏与历史栈的最小浏览器窗口、自研 TrueType/CFF 文本引擎、
 > HTTP/1.1 客户端与按主体隔离的网络上下文（Cookie / 缓存 / HSTS / 重定向）、GB18030/GBK 解码、
 > Windows SChannel TLS 后端、无窗口 headless 降级、跨平台静态护栏，以及
@@ -16,6 +16,9 @@
 > M6 已落地：脚本独立进程 + 自研 13 字节帧 IPC（`zl-ipc`）、可注入 `ScriptEngine` trait + 诚实桩（`zl-js`）、
 > Web API 绑定与 R-L1-a 布局依赖标注（`zl-webapi`）、脚本宿主进程（`zhulong-script`）、崩溃隔离；
 > 当前仅 `stub|fake` 实现，不执行真实 JavaScript，引擎选型待用户批准。
+> M7 已落地：自研语义快照与规则提取（`zl-semantic`）、`render_need` 升级规则与 Semantic 执行器、
+> 模型注入闸门（`NoModel` 默认，不接真实大模型）、按主体隔离的追加式知识库（`zl-kb`）、
+> 任务中心语义面板与 `zhulong kb query/export`；语义模式默认跳过布局与绘制。
 > 当前进度、实测与遗留问题见 [docs/03-progress.md](docs/03-progress.md) 与
 > [docs/07-m0-m5-open-issues.md](docs/07-m0-m5-open-issues.md)。
 
@@ -50,10 +53,10 @@ target/release/zhulong dom    examples/demo.html
 target/release/zhulong layout examples/demo.html --width 800
 ```
 
-运行测试：`cargo test --workspace --offline`（含 3 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手）。窗口上屏自检需要桌面会话：
+运行测试：`cargo test --workspace --offline`（含 6 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手等）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 1780 通过 / 0 失败 / 6 忽略（运行时实测，三方独立求和一致；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 1912 通过 / 0 失败 / 6 忽略（运行时实测，三方独立求和一致；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -87,8 +90,8 @@ target/release/zhulong layout examples/demo.html --width 800
 
 | 短板 | 做法 | 落实方式 |
 | --- | --- | --- |
-| 内存安全靠人 | **核心里不允许 `unsafe`** | 15 个 crate 的源码里都有 `#![forbid(unsafe_code)]`（`zl-platform` 的抽象层另加 `deny`）；真实 `unsafe` 只在平台实现层的两个文件：`zl-platform/src/win32.rs`（11 处）与 `zl-platform/src/schannel.rs`（12 处，每处带 `// SAFETY:`） |
-| 依赖树失控 | **零第三方依赖** | HTML、CSS、字体、布局、光栅化、PNG 编码全部手写；`Cargo.lock` 里只有自己的 15 个包 |
+| 内存安全靠人 | **核心里不允许 `unsafe`** | 25 个 crate 的源码里都有 `#![forbid(unsafe_code)]`（`zl-platform` 的抽象层另加 `deny`）；真实 `unsafe` 只在平台实现层的两个文件：`zl-platform/src/win32.rs`（24 处）与 `zl-platform/src/schannel.rs`（14 处，每处带 `// SAFETY:`） |
+| 依赖树失控 | **零第三方依赖** | HTML、CSS、字体、布局、光栅化、PNG 编码全部手写；`Cargo.lock` 里只有自己的 25 个包，`source =` 0 行 |
 | 状态纠缠、难以并行 | **每个阶段都是输入的纯函数** | 样式、布局都不修改 DOM、不保存可变状态；同一份样式树可以用不同视口在多个线程上并行布局 |
 | 出问题时看不到中间结果 | **每个阶段的产物都是不可变快照，可导出** | `Page::dom()` / `styles()` / `layout()` / `snapshot()`，命令行可直接打印 DOM 树与布局树 |
 
@@ -137,7 +140,10 @@ M6 新增 crate（同样零第三方依赖、`forbid(unsafe_code)`）：`zl-ipc`
 `zl-webapi`（绑定元数据 + `bindings!` 三道防线 + R-L1-a 布局依赖标注）、
 `zl-scripthost`（bin `zhulong-script`：握手 → 装桩 → 桩指令）。
 `zl-kernel` 接入脚本会话与崩溃隔离；`zhulong` 增加 `ipc --trace` / `webapi --list` 子命令。
-共 23 个自有 crate，`Cargo.lock` 里 `source =` 0 行。
+M7 新增两个同样零依赖的 crate：`zl-semantic`（语义快照 v1 / 八组规则提取 / 模板提取 / `LanguageModel` trait + `NoModel` + `ModelGate`）、
+`zl-kb`（Schema 校验 / 追加式 JSONL / 启动重建索引 / 查询鉴权导出）；`zl-task` 增加 `render_need`，
+`zl-kernel` 增加 Semantic 执行器、人接管与知识库桥接，`zl-taskcenter` 增加语义面板，
+`zhulong` 增加 `kb query/export`。共 25 个自有 crate，`Cargo.lock` 里 `source =` 0 行。
 
 依赖方向严格单向：下层对上层一无所知。文本引擎通过 trait 注入，布局与绘制只认 `TextEngine`，
 所以点阵字体、TrueType 与 CFF 引擎可以互换，将来换别的解析器也不需要改布局代码。
@@ -196,6 +202,19 @@ M6 新增 crate（同样零第三方依赖、`forbid(unsafe_code)`）：`zl-ipc`
   /`caps`（能力），`zhulong webapi --list` 可查；R-L1-a 布局依赖全名单标注，几何调用
   （`getBoundingClientRect` 等 19 项）在内核留痕（`LayoutDependency` + 原因码，M7 语义引擎的输入）；
   **脚本进程崩溃不影响内核与 GUI**（QA 真实 kill 进程实测），Job Object 挂载失败自动降级普通子进程
+- **语义引擎（M7）**：`SemanticSnapshot` v1 九分组（`title/landmarks/headings/blocks/links/forms/tables/images/extras`），
+  每条数据带 `NodeLocator{doc,node,revision,path}` 可回链 DOM 节点；规则提取是纯函数、不接大模型，
+  三类隐藏元素（`display:none`/`visibility:hidden`/`aria-hidden`）均保留并标 `hidden_reason`，
+  `ExtractOptions` 默认剔除前两者、保留 `visibility:hidden`；语义文档入口 `parse_document()` 补全
+  `html/head/body`（默认 `parse()` 行为不变）。`render_need` 按 R-L1-a~e / R-L2-a~c 八条规则决定临时升级到布局级，
+  步末自动降级，连续升级给改模式建议；几何 API 在 `deny` 策略下报中文错、不伪造零尺寸。
+  `LanguageModel` trait 可注入，默认 `NoModel`（三处调用点零请求零时间线），`ModelGate` 每步独立预算、
+  网页文本包在「不可信网页内容」分隔符里；不接真实大模型，远端客户端（G11）未做。
+  知识库按 `(主体, 命名空间)` 隔离，追加式 JSONL + 启动重建索引，支持插入/查询/更新/删除/导出、
+  跨主体读写被拒、截断半行可恢复；`zhulong kb query/export` 可查可导，
+  每条记录回链快照编号、URL 与节点路径。任务中心语义面板按 schema 分组、可展开来源，
+  「在窗口中打开」可从 Semantic 接管到 GUI 且状态与 DOM 快照不变。
+  Semantic 模式默认跳过布局与绘制，不触发规则的页面导出无 `layout.json`/`frame.png`
 
 ## 平台支持现状
 
@@ -250,7 +269,7 @@ M6 新增 crate（同样零第三方依赖、`forbid(unsafe_code)`）：`zl-ipc`
   **本机没有真实 CFF 中文字体可做验证（R31）**，Linux / 国产 OS 真机上能否加载
   Noto Sans CJK / 思源黑体仍需实机确认；过渡期改用 TrueType 轮廓的中文字体
   （例如文泉驿），或用 `--font` 显式指定一个 `.ttf` 文件。
-- 解析器是片段模式：不会像浏览器那样自动补全 `<html>/<head>/<body>`。
+- 默认解析器是片段模式：不会自动补全 `<html>/<head>/<body>`；语义模式走 `parse_document()` 并列入口补全结构（不改变默认行为）。
 - 布局不支持：`grid`、**表格**（`table/tr/td` 只按普通块级盒子排列，`rowspan/colspan` 不生效）、
   多层 flex 的交叉轴覆盖（`align-self`）、真正的滚动条拖拽与横向滚动交互。
 - `overflow: auto/scroll` 只画滚动条占位，不提供拖动与滚动容器内的独立滚动；页面级滚动由窗口负责。
@@ -288,7 +307,12 @@ M6 新增 crate（同样零第三方依赖、`forbid(unsafe_code)`）：`zl-ipc`
   设计见 `docs/09-m6-design.md`（含 D-15~D-18 裁定），PRD 见 `docs/08-m6-prd.md`。
   **待批准**：JS 引擎本体（Boa / QuickJS / 自研三选一）= M6-19（P2），须逐项批准依赖后接入，
   届时页面 `<script>` 执行（M6-20）与引擎兼容性冒烟（M6-21）随之解锁。
-- **M7 语义**（未开工）：Semantic 模式、语义快照、知识库；M6 的 `LayoutDependency` 留痕是其规则引擎输入
+- **M7 语义**（已完成，2026-12-05，基线 1912 / 0 / 6，QA Round 1 抓 5 缺陷修复后 Round 2 `ROUTE: NoOne`）：
+  语义快照 v1 与 DOM 路径互转（`zl-semantic`）、八组规则提取与模板、模型闸门（`NoModel` 默认）、
+  `render_need` 八规则与 Semantic 执行器、人机接管、追加式知识库（`zl-kb`）、面板与 `zhulong kb query/export`。
+  PRD 见 `docs/10-m7-prd.md`（14 P0），设计见 `docs/11-m7-design.md`（D-19~D-29 裁定）。
+  **未做**：G11 远端模型客户端与 `zhulong model test`（P2，本轮不接真实大模型）；
+  快照编号为内存态、每 `(task,doc)` 只留最新值且不持久化，重启后回链/历史步查询需另做持久化
 - **M8 扩展**（未开工）：本地 API、MCP、Wasm 组件（需批准 Wasm 运行时）
 - **M9 云端**（未开工）：节点注册、任务迁移、分布式调度
 
