@@ -399,7 +399,7 @@ pub fn extract(dom: &Dom, styles: &StyleTree, base_url: &Url, opts: &ExtractOpti
 | `title` | `<title>` 非空 → 第一个 `h1` → 第一个 ≥ 20 字的文本块 | `NodeLocator` |
 | `landmarks` | `<header>/<main>/<nav>/<aside>/<footer>/<search>` + `role=` 属性；`aria-label`/`aria-labelledby` 作标签 | 节点 |
 | `headings` | `h1..h6` 组成的大纲树（层级按序号栈计算） | 节点 |
-| `blocks` | 正文块：剔除 `nav/aside/footer/script/style/noscript`、`display:none`、`visibility:hidden`（需补该属性，B02）、`aria-hidden=true`；候选 = `p/li/blockquote/pre/td/dd/dt/figcaption` + 直接含文本的 `div/section/article`；**密度启发式**：链接文本占比高的块降为 boilerplate，`<article>` 内加权 | 节点 |
+| `blocks` | 正文块：三类隐藏元素（`display:none` / `visibility:hidden` / `aria-hidden=true`）**一律保留在快照中**并标 `hidden: true` + `hidden_reason`；是否从正文候选中剔除由 `ExtractOptions` 决定，**默认剔除 `display:none` 与 `aria-hidden=true`、保留 `visibility:hidden`**（AI 可读）；另剔除 `nav/aside/footer/script/style/noscript`；候选 = `p/li/blockquote/pre/td/dd/dt/figcaption` + 直接含文本的 `div/section/article`；**密度启发式**：链接文本占比高的块降为 boilerplate，`<article>` 内加权。**裁定 D-22，见 `docs/10-m7-prd.md` §6 C-01 与 §7** | 节点 |
 | `links` | `<a href>`：文本、绝对化 URL、`rel`、是否同源、是否下载 | 节点 |
 | `forms` | `<form>` → `action/method`；字段 = `input/select/textarea/button`：`name/type/required/placeholder/autocomplete`，label 关联（`for`/`id`、包裹 label、`aria-label`），`option` 值与文本 | 节点 |
 | `tables` | `<table>`：`th`/`thead`/首行启发式识别表头；`rowspan/colspan` 记录但不展开 | 行首节点 |
@@ -581,8 +581,8 @@ pub trait HostContext {
 | `zl-js-boa` | Boa 适配器：`engine.rs`、`handles.rs`、`convert.rs` | `zl-js` | **`boa_engine`（需用户批准）** | M6 |
 | `zl-webapi` | 绑定层：`meta.rs`、`registry.rs`、`dom.rs`、`geometry.rs`、`events.rs`、`timer.rs`、`fetch.rs`、`navigation.rs` | `zl-js`、`zl-ipc`、`zl-json` | 无 | M6 |
 | `zl-scripthost` | 脚本进程（bin `zhulong-script`）：`main.rs`、`session.rs` | `zl-ipc`、`zl-js`、`zl-js-boa`、`zl-webapi`、`zl-json` | 间接经 `zl-js-boa` | M6 |
-| `zl-semantic` | `snapshot.rs`、`locator.rs`、`extract/*`、`model.rs`、`model/{gate,remote}.rs`、`SCHEMA.md` | `zl-dom`、`zl-css`、`zl-layout`、`zl-json`、`zl-net` | 无（模型是远端接口） | M7 |
-| `zl-kb` | `record.rs`、`schema.rs`、`store.rs`、`index.rs`、`query.rs` | `zl-json`、`zl-principal` | 无 | M7 → M8 |
+| `zl-semantic` | `snapshot.rs`、`locator.rs`、`extract/*`、`model.rs`、`model/{gate,remote}.rs`、`SCHEMA.md` | `zl-dom`、`zl-css`、`zl-layout`、`zl-json`、`zl-net`、`zl-task`（**裁定 D-25**：`TaskId`/`DocId`/`ExtractTemplate` 由任务层提供；主理人已核实无环，见 `docs/11-m7-design.md` §11） | 无（模型是远端接口） | M7 |
+| `zl-kb` | `record.rs`、`schema.rs`、`store.rs`、`index.rs`、`query.rs` | `zl-json`、`zl-principal`、`zl-semantic`（**裁定 D-25**：复用语义层 `Source`/`NodeLocator`，避免双份 schema；主理人已核实无环，见 `docs/11-m7-design.md` §11） | 无 | M7 → M8 |
 | `zl-api` | `methods.rs`、`dispatch.rs`、`errors.rs`、`tokens.rs`、`local_server.rs` | `zl-kernel`、`zl-json`、`zl-principal`、`zl-ipc` | 无 | M8 |
 | `zl-mcp` | `jsonrpc.rs`、`server.rs`、`tools.rs`；bin `zhulong-mcp` | `zl-api`、`zl-json` | 无（依赖 Q9） | M8 |
 | `zl-wasm` | `host.rs`、`component.rs`、`meter.rs` | `zl-json`、`zl-semantic`、`zl-task` | **`wasmi`（需用户批准）** | M8 |
@@ -1963,7 +1963,7 @@ sequenceDiagram
 | --- | --- | --- | --- | --- | --- |
 | G01 | 快照结构与定位 | `zl-semantic/src/{snapshot,locator}.rs`、`SCHEMA.md`、`zl-dom/src/path.rs` | `SemanticSnapshot` v1、`NodeLocator`、`node_path/resolve_path`、`to_json()` | K-01：字段完整；测试从 `SCHEMA.md` 表格生成并校验结构一致 | E07 F15 |
 | G02 | 标题、landmark、大纲 | `zl-semantic/src/extract/{mod,title_landmarks}.rs`、`tests/fixtures/*.html` | 规则见 §2.6 | 5 个夹具页断言结果 | G01 |
-| G03 | 正文块 | `zl-semantic/src/extract/blocks.rs` | 密度启发式、剔除隐藏/导航区域（`display:none`、`visibility:hidden`） | 夹具：导航与页脚不被当正文；隐藏元素不出现 | G02 B02 |
+| G03 | 正文块 | `zl-semantic/src/extract/blocks.rs` | 密度启发式；剔除 `nav/aside/footer/script/style/noscript`；三类隐藏元素（`display:none`/`visibility:hidden`/`aria-hidden=true`）**一律保留在快照中**并标 `hidden: true` + `hidden_reason`，是否剔除由 `ExtractOptions` 决定，默认剔除 `display:none` 与 `aria-hidden=true`、保留 `visibility:hidden`（**裁定 D-22**，见 `docs/10-m7-prd.md` §6 C-01） | 夹具：导航与页脚不被当正文；三类隐藏元素在快照中均可回读 `hidden_reason`；默认口径下 `visibility:hidden` 块仍可读、另两类不进正文 | G02 B02 |
 | G04 | 链接、表单、图片 | `zl-semantic/src/extract/links_forms.rs` | URL 绝对化、同源、`rel`；label 关联三种方式；字段类型 | 夹具断言 | G02 C02 |
 | G05 | 表格 | `zl-semantic/src/extract/tables.rs` | 表头识别启发式 | 夹具断言 | G02 |
 | G06 | 模板提取 | `zl-semantic/src/extract/template.rs`、`zl-css/src/selector.rs`（公开 `parse_selector`） | `ExtractTemplate`：选择器字段、属性/文本取值、`requires_geometry` 传播（字段 → 模板） | 测试：带几何字段的模板在无布局时返回 `ExtractError::NeedsLayout` | G04 |
@@ -3021,15 +3021,15 @@ QA 复核暴露的 10 条缺陷多数源于「同一份几何被多处按不同�
 | --- | --- | --- | --- |
 | N1 | 是否允许第二个含 `unsafe` 的文件（如 `zl-platform/src/win32_quota.rs`） | `win32.rs` 预计增至约 700 行；若用户选择 QuickJS 则 FFI 必须有新文件 | 暂不拆，仍只在 `win32.rs`；超过 1000 行再议；QuickJS 的 FFI 若采用，单独批准一个文件 |
 | N2 | Task 是否从 M5 起就运行在独立工作进程（硬配额）而不是线程 | 决定 S-A2 能否对内存硬保证，以及 IPC 是否要提前到 M5 | M5 用线程 + 阶段边界检查；M6 脚本进 Job Object；M9 整体进程化。若用户要求 M5 就硬保证，则把 F01–F04（IPC 基础）提前到 M5，M5 工作量约 +30% |
-| N3 | Semantic 模式的**标称视口**默认值 | 影响 `vw/vh`、`innerWidth`、升级后的布局结果 | 1280×800（常见笔记本可视区）；写在 `KernelConfig`，可按 Task 覆盖 |
+| N3 | Semantic 模式的**标称视口**默认值 | 影响 `vw/vh`、`innerWidth`、升级后的布局结果 | 1280×800（常见笔记本可视区）；写在 `KernelConfig`，可按 Task 覆盖。**【已裁定 D-19】**主理人采纳本建议，M7 按此执行；详见 `docs/10-m7-prd.md` §7 与 `docs/11-m7-design.md` §5.8 |
 | N4 | TLS 路线：`rustls`+`ring`（含原生代码）还是 SChannel（零依赖、仅 Windows、多约 400 行 `unsafe`） | 决定能否开 HTTPS 站点、M7 远端模型 | **【v1.3 已裁定】抽象先行 + Windows SChannel，Linux 后端后置。** 用户本轮的原话选项：「TLS 走『抽象先行』：定义 TLS Provider 抽象层（trait），Windows 后端用 SChannel，**Linux 后端本轮留明确报错**，等跨平台 TLS 方案（`rustls`+`ring` 或其他）单独批准后再实现」。**含义**：M3 的 `https://` 只在 Windows 上可用，Linux 上给出清晰的「当前平台暂不支持 TLS」错误——这是**有意识的取舍，不是遗漏**。**边界**：SChannel 的 FFI 放在 `zl-platform`（唯一允许 `unsafe` 的 crate），`zl-net` 只持有 trait 与纯逻辑，「unsafe 不进业务 crate」的边界不变。**后续触发条件**：需要国产环境/ Linux 上的 HTTPS，或用户批准跨平台 TLS 方案时，启动 P06 的后置部分（换 `TlsProvider` 实现，`zl-net` 协议层零改动）。**详见 §3.4.3、§7.10 P06、R27** |
 | N5 | 令牌所需的随机数来源 | 第三方依赖 vs 平台层 `unsafe` | `zl_platform::entropy`（`win32.rs`，约 20 行）；备选 `getrandom`（需批准） |
-| N6 | 数据目录位置与知识库文件布局 | 持久化的网络上下文、知识库、导出都要落盘 | `%LOCALAPPDATA%\zhulong\`，`ZHULONG_DATA_DIR` 可覆盖；布局见 §9.8 |
+| N6 | 数据目录位置与知识库文件布局 | 持久化的网络上下文、知识库、导出都要落盘 | `%LOCALAPPDATA%\zhulong\`，`ZHULONG_DATA_DIR` 可覆盖；布局见 §9.8。**【已裁定 D-20】**主理人采纳本建议并补跨平台：非 Windows 用 `$XDG_DATA_HOME/zhulong`（未设则 `~/.local/share/zhulong`）；KB 落 `<数据根>/kb/<十进制 PrincipalId>/<namespace>.jsonl`（人 = `0`），导出落 `<数据根>/exports/<task_id>/`；详见 `docs/10-m7-prd.md` §7 与 `docs/11-m7-design.md` §9.4 |
 | N7 | 脚本访问 DOM 的方式：每次 IPC 往返 vs 内核给脚本进程只读镜像 | 性能与一致性 | v1 用往返（正确、简单），F08 后做基准；超过阈值再做镜像 |
 | N8 | 脚本进程粒度：每 Task 一个还是每文档一个 | 配额归属与开销 | 每 Task 一个（配额可直接归到 Task；文档用 `doc_id` 多路复用） |
 | N9 | M-04「Headless 截图与 GUI 截图逐像素一致」的度量口径 | DPI 拉伸与合成器会让屏幕像素不可控 | 口径改为「同一 `Canvas` 字节」；窗口只做抽样（E15） |
 | N10 | HTML 解析器是片段模式（不补全 `<html>/<head>/<body>`） | 影响语义提取（`<head>` 内的 `<title>` 判定）与真实站点兼容 | 在 G01 前加一个小任务：`zl-html` 补全基本文档结构（约 100 行）；或语义提取对无 `<head>` 的树做兼容。建议前者，列为 G01 的前置 |
-| N11 | `visibility:hidden` 与 `aria-hidden` 的语义可见性口径 | Semantic 判断「元素是否对用户可见」 | B02 补 `visibility`；`visibility:hidden` 的元素保留在快照里但标 `hidden: true`（AI 常需要读隐藏内容），`display:none` 同样保留但标注；是否剔除由 `ExtractOptions` 决定 |
+| N11 | `visibility:hidden` 与 `aria-hidden` 的语义可见性口径 | Semantic 判断「元素是否对用户可见」 | **【已裁定 D-22】**三类隐藏元素（`display:none` / `visibility:hidden` / `aria-hidden=true`）一律**保留在快照中**并标 `hidden: true` + `hidden_reason`；`ExtractOptions` 决定是否剔除；**默认剔除 `display:none` 与 `aria-hidden=true`、保留 `visibility:hidden`**（AI 可读）。B02 的 `visibility` 解析已在 `zl-css/src/position.rs` 落地。落地口径见 `docs/10-m7-prd.md` §6 C-01、§7 与本设计 `docs/11-m7-design.md` |
 | N12 | 网页存储（`localStorage`/`sessionStorage`）v1 是否提供 | 依赖 Q5 为「不替代」，但网页脚本普遍调用 `localStorage`，缺失会抛异常 | v1 提供内存实现（Task 结束即丢，挂在 `NetworkContext` 下按源分区），持久化留 M8 之后；否则大量站点脚本在首行就中断 |
 | N13 | 时间线产物的保留上限与「落盘即丢」策略 | 长任务内存 | 默认 64 MiB，超出只记摘要；`TaskSpec.timeline_policy` 可配 |
 | N14 | Boa 版本钉死与工具链要求（crates.io 标注 MSRV 1.91.0；Boa 仓库 workspace 自身要求 Rust ≥ 1.95 / edition 2024——两个数字不同，前者才是依赖下限） | 影响 CI 与依赖策略 | 钉 `=0.22.0`；本机 1.100 满足；CI 以 crates.io 的 1.91 为下限、实际用本机工具链；记录到 `docs/dependencies.md` |
