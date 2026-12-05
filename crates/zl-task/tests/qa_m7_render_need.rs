@@ -209,7 +209,7 @@ fn 拒绝策略保留原因但级别归零且原因文案为中文() {
     assert!(need.reasons.iter().any(|reason| matches!(reason, ElevationReason::RL2a { .. })));
     for reason in &need.reasons {
         let label = zl_task::render_need::reason_label(reason);
-        assert!(label.chars().any(|ch| ch.is_ascii() == false), "原因必须是可读中文：{label}");
+        assert!(!label.is_ascii(), "原因必须是可读中文：{label}");
         assert!(!label.contains("ElevationReason"), "不得裸抛枚举名：{label}");
     }
 }

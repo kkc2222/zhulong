@@ -44,8 +44,7 @@ fn geometric_template() -> zl_task::ExtractTemplate {
 #[test]
 fn 几何模板在步末降级后仍可随快照入账且来源真实() {
     let dir = root();
-    let mut cfg = KernelConfig::default();
-    cfg.data_root = Some(dir.clone());
+    let cfg = KernelConfig { data_root: Some(dir.clone()), ..KernelConfig::default() };
     let mut kernel = Kernel::with_config_and_clock(cfg, Arc::new(FixedClock::new(2_090_000)));
     let id: TaskId = kernel.create_task(
         PrincipalId::HUMAN,

@@ -34,8 +34,7 @@ const QA_HTML_FULL: &str = concat!(
 );
 
 fn kernel(data_root: Option<PathBuf>) -> Kernel {
-    let mut cfg = KernelConfig::default();
-    cfg.data_root = data_root;
+    let cfg = KernelConfig { data_root, ..KernelConfig::default() };
     Kernel::with_config_and_clock(cfg, Arc::new(FixedClock::new(2_070_000)))
 }
 
@@ -263,12 +262,15 @@ fn 两个任务交错的布局依赖事件按任务号归属不串线() {
     assert_eq!(k.script_step_events().len(), 2, "总体缓冲应保留两条事件");
 
     // 步前只消费甲的事件；乙的事件必须原样留在缓冲里。
-    let mut executor = SemanticExecutor::new(&mut k, 0);
-    let need = executor.prepare(first, &Step { seq: 1, actions: Vec::new(), template: None }).unwrap();
+    let need = {
+        let mut executor = SemanticExecutor::new(&mut k, 0);
+        let need = executor.prepare(first, &Step { seq: 1, actions: Vec::new(), template: None }).unwrap();
+        assert_eq!(need.level, zl_task::RenderLevel::L1);
+        assert!(need.reasons.iter().any(|reason| matches!(reason,
+            zl_task::ElevationReason::RL1a { api } if api == "getBoundingClientRect")));
+        need
+    };
     assert_eq!(need.level, zl_task::RenderLevel::L1);
-    assert!(need.reasons.iter().any(|reason| matches!(reason,
-        zl_task::ElevationReason::RL1a { api } if api == "getBoundingClientRect")));
-    drop(executor);
     assert!(k.script_step_events_for(first).is_empty(), "甲的事件应被消费");
     assert_eq!(api_of(&k.script_step_events_for(second)), "elementFromPoint", "乙的事件不得被串走");
 }
@@ -314,13 +316,14 @@ fn 拒绝策略下几何查询不伪造零尺寸且时间线记录策略() {
     assert_eq!(dependency[0].get("policy").and_then(Value::as_str), Some("deny"));
     assert!(dependency[0].get("geometry").is_none());
 
-    let mut executor = SemanticExecutor::new(&mut k, 0);
-    let need = executor.prepare(id, &Step { seq: 1, actions: Vec::new(), template: None }).unwrap();
-    assert_eq!(need.level, zl_task::RenderLevel::L0, "Deny 下 render_need 级别应归零");
-    assert!(!need.reasons.is_empty(), "被拒原因必须保留");
-    let change = executor.elevate(id, &need).unwrap();
-    assert!(!change.did_layout && !change.did_paint, "Deny 下不得真的布局或绘制");
-    drop(executor);
+    {
+        let mut executor = SemanticExecutor::new(&mut k, 0);
+        let need = executor.prepare(id, &Step { seq: 1, actions: Vec::new(), template: None }).unwrap();
+        assert_eq!(need.level, zl_task::RenderLevel::L0, "Deny 下 render_need 级别应归零");
+        assert!(!need.reasons.is_empty(), "被拒原因必须保留");
+        let change = executor.elevate(id, &need).unwrap();
+        assert!(!change.did_layout && !change.did_paint, "Deny 下不得真的布局或绘制");
+    }
     assert!(k.document(id, doc).unwrap().layout().is_none(), "不得伪造零尺寸布局树");
     assert!(!categories(&k, id).iter().any(|category| category == "Elevation"), "不得产生升级事件");
     assert_eq!(timeline_events(&k, id, "LayoutDependency").len(), 1, "只有脚本查询时那一条拒绝痕");
