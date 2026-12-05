@@ -203,6 +203,9 @@ pub struct Task {
     pub consecutive_elevations: u32,
     /// 时间线保留策略。
     pub timeline_policy: TimelinePolicy,
+    /// 语义提取器挂载规格（H05；`None` 默认——不带提取器的任务行为与导出字节
+    /// 与 M7 完全一致，E-A1 只在有提取器时生效）。
+    pub extractor: Option<crate::extractor::ExtractorBinding>,
     /// 创建校验失败的原因；`Some` 表示任务应当被视为 `Rejected`。
     rejection_reason: Option<FailReason>,
 }
@@ -235,6 +238,7 @@ impl Task {
             node: NodeRef::Local,
             consecutive_elevations: 0,
             timeline_policy: spec.timeline_policy,
+            extractor: None,
             rejection_reason: None,
         };
         if spec.goal == Goal::Natural {

@@ -29,6 +29,7 @@ pub mod loader;
 pub mod script_host;
 pub mod semantic;
 pub mod takeover;
+pub mod wasm_bridge;
 
 pub use events::KernelEvent;
 pub use headless::{HeadlessOutcome, HeadlessRenderer, VisualRequest};

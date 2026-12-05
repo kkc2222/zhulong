@@ -310,6 +310,15 @@ pub fn export_task(
         })
         .collect();
     task_json.insert("documents", Value::Array(documents));
+    // E-A1：仅当任务携带提取器时导出该字段；`None` 时字节与 M7 完全一致。
+    if let Some(binding) = &task.extractor {
+        let mut extractor = Value::object();
+        extractor.insert("name", Value::String(binding.name.clone()));
+        extractor.insert("version", Value::String(binding.version.clone()));
+        extractor.insert("wasm_path", Value::String(binding.wasm_path.clone()));
+        extractor.insert("schema_name", Value::String(binding.schema_name.clone()));
+        task_json.insert("extractor", extractor);
+    }
     manifest.insert("task", task_json);
 
     manifest.insert("created_at_mono_ns", Value::Int(created_at_mono_ns as i64));

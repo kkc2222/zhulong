@@ -16,6 +16,7 @@
 pub mod action;
 pub mod budget;
 pub mod document;
+pub mod extractor;
 pub mod export;
 pub mod id;
 pub mod level;

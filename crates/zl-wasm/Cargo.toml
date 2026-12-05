@@ -1,0 +1,16 @@
+[package]
+name = "zl-wasm"
+description = "Zhulong 浏览器内核 - Wasm 提取器宿主（wasmi）与白名单、计量"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+zl-json.workspace = true
+zl-task.workspace = true
+# D-30/D-37：全仓唯一第三方依赖，只允许出现在本文件（C1/R2 判定口径）。
+wasmi = "=0.32.3"
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true

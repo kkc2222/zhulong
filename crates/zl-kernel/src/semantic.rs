@@ -209,7 +209,30 @@ impl<'a> SemanticExecutor<'a> {
                 Err(zl_semantic::ExtractError::NeedsLayout { .. }) => {}
             }
         }
+        // H05/E-A1：任务挂了提取器就在语义步末执行一次 Wasm 提取；输出并入
+        // extras 并标注来源（Source.extractor = "wasm:<名>"），失败降级为时间
+        // 线事件，不影响快照其余分组（D-34 组件级，任务不必然失败）。
         let snapshot_id = format!("snap-{}-r{}-s{}", task_id.0, revision, self.step_seq);
+        if self
+            .kernel
+            .state
+            .tasks
+            .get(&id.0)
+            .and_then(|task| task.extractor.clone())
+            .is_some()
+        {
+            let dom_json = zl_json::to_string(&dom.to_json());
+            let records = crate::wasm_bridge::run_for_task(
+                self.kernel,
+                id,
+                doc,
+                &dom_json,
+                revision,
+                &snapshot_id,
+                &url,
+            );
+            snapshot.extras.extend(records);
+        }
         let now = self.kernel.monotonic_ns();
         let mut data = Value::object();
         data.insert("category", Value::String("SemanticExtract".to_string()));
