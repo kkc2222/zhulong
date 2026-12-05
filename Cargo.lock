@@ -11,6 +11,7 @@ dependencies = [
  "zl-geom",
  "zl-ipc",
  "zl-json",
+ "zl-kb",
  "zl-kernel",
  "zl-paint",
  "zl-platform",
@@ -90,8 +91,10 @@ name = "zl-kb"
 version = "0.1.0"
 dependencies = [
  "zl-json",
+ "zl-platform",
  "zl-principal",
  "zl-semantic",
+ "zl-task",
 ]
 
 [[package]]
@@ -103,6 +106,7 @@ dependencies = [
  "zl-geom",
  "zl-ipc",
  "zl-json",
+ "zl-kb",
  "zl-net",
  "zl-netctx",
  "zl-paint",
@@ -223,6 +227,7 @@ dependencies = [
  "zl-paint",
  "zl-platform",
  "zl-principal",
+ "zl-semantic",
  "zl-task",
  "zl-text",
 ]

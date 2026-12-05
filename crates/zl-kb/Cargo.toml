@@ -1,6 +1,6 @@
 [package]
 name = "zl-kb"
-description = "Zhulong 浏览器内核 - M7 语义知识库（本批只建骨架）"
+description = "Zhulong 浏览器内核 - M7 语义知识库（追加式 JSONL、索引、查询与鉴权）"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,10 @@ license.workspace = true
 zl-json.workspace = true
 zl-principal.workspace = true
 zl-semantic.workspace = true
+zl-task.workspace = true
+
+[dev-dependencies]
+zl-platform.workspace = true
 
 # 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 [lints]
