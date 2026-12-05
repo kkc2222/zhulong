@@ -5,7 +5,7 @@
 | 文档版本 | v1.0（2026-12-05） |
 | 作者 | 高见远（架构师） |
 | 文档性质 | **增量设计**。上位文档为 `docs/02-architecture.md`（架构 v1.3）与 `docs/12-m8-prd.md`（PRD v1.1）。本文件不重写上位文档，只写 M8 相对 M7 基线（HEAD `d8a0785`，1912 通过 / 0 失败 / 6 忽略）的增量实现方案与任务分解。 |
-| 裁定状态 | PRD 第 6.1 节 **D-30~D-36 七项裁定全部落地对照**见 §1.2；规格歧义 A–E 的细节定稿结论见 §1.3；本设计新发现的 5 项待明确事项（原 U-01~U-05）已由主理人于 2026-12-05 全部裁定为 **D-37~D-41**（对照表见 §11），**无遗留阻塞项**。 |
+| 裁定状态 | PRD 第 6.1 节 **D-30~D-36 七项裁定全部落地对照**见 §1.2；规格歧义 A–E 的细节定稿结论见 §1.3；本设计新发现的 5 项待明确事项（原 U-01~U-05）已由主理人于 2026-12-05 全部裁定为 **D-37~D-41**（对照表见 §11）；Wasm ABI 因工程师 T04 实证发现的规格冲突修订为 **i64 打包返回**（裁定 **D-42**，见 §5.6），**无遗留阻塞项**。 |
 | 语言 | 简体中文（文档、注释、CLI 输出、错误文案一律简体中文） |
 | 阅读对象 | 主理人、工程师、QA |
 
@@ -21,6 +21,7 @@
 | --- | --- |
 | v1.0 | 首版：九项 H 任务的设计定稿、wasmi 0.32.3 版本方案、三个新 crate 文件清单、5 任务分解与依赖图。 |
 | v1.1 | 主理人裁定 D-37~D-41 回写（原 U-01~U-05 全部落定）：wasmi `=0.32.3` 批准、`win32.rs` N1 阈值豁免一轮、TCP 串行 P0 口径显式约束、`Capability::StepTask` 批准、`.wasm` 夹具产出方式批准；§11 改为裁定对照表。 |
+| v1.2 | 主理人裁定 **D-42** 回写：Wasm ABI 由「多值返回 `(out_ptr, out_len)`」修订为「`extract(in_ptr, in_len) -> i64`，返回值打包 `(out_ptr << 32) | out_len`（两值均按 u32 语义解释）」。**实证依据（工程师 T04）**：wasm32-unknown-unknown 稳定工具链下，`extern "C" fn extract(i32,i32) -> (i32,i32)` 被 rustc 降级为 sret 隐藏指针约定（导出签名实为 `params [i32,i32,i32] results []`）；Rust 对 wasm 多值返回的支持（rust-lang/rust#90130）至今未落地稳定版——原设计与 D-41「rustc 一次性编译夹具」无法同时满足。方案 A（依赖 rustc sret 内部约定，跨版本不稳）与方案 C（手写字节夹具，违背 D-41 意图）已否决；组件导出面不变（`memory/alloc/extract`），宿主调用从「多值返回」改为「i64 打包解包」 |
 
 ---
 
@@ -62,7 +63,7 @@ M8 是**接线与暴露**，不是重写：审批流复用 `zl-principal` 的 `A
 | --- | --- | --- |
 | 外部接入面从零到一，且权限要与 M5 矩阵同源 | 方法表宏 + 唯一 `dispatch(kernel, principal, method, params)`；令牌 → `Principal(Program)` + `Grant`，判定走既有 `decide()` 三态（Allow/NeedApproval/Deny） | 若 API 自建一套权限判断，33 条矩阵规则会在两处分叉——M5 的 `decide` 是纯函数，直接复用 |
 | 审批的同步/异步形态（PRD §4.2 留给架构师） | **异步**：`dispatch` 遇 `NeedApproval` 时登记 `ApprovalLog::request` 并立即返回 `E_APPROVAL_REQUIRED`（附 `approval_id`），调用方轮询 `task.get` / `approval.list`；人经任务中心（既有 `Kernel::decide`）裁决 | 与 PRD §4.1 样例报文逐字段一致（`ok:false + error.code=E_APPROVAL_REQUIRED + approval_id`）；同步阻塞会占死单线程服务循环 |
-| Wasm 字符串 ABI（线性内存 + 长度对 vs UTF-8 JSON 字符串） | **线性内存 + 长度对**：数据一律 UTF-8 JSON 字节；组件必须导出 `memory`、`alloc(len: i32) -> i32`、`extract(in_ptr: i32, in_len: i32) -> (out_ptr: i32, out_len: i32)`（多值返回，wasmi 自 0.14 起支持 multi-value）；宿主写输入、读输出均做越界检查，越界按 trap 处理 | 长度对避免了「宿主猜输出缓冲大小」的往返；多值返回让 `(ptr, len)` 一次带回，不需要第二个导出函数 |
+| Wasm 字符串 ABI（线性内存 + 长度对 vs UTF-8 JSON 字符串） | **线性内存 + 长度对 + i64 打包返回**（裁定 D-42）：数据一律 UTF-8 JSON 字节；组件必须导出 `memory`、`alloc(len: i32) -> i32`、`extract(in_ptr: i32, in_len: i32) -> i64`，返回值打包 `(out_ptr << 32) | out_len`（两值均按 u32 语义解释）；宿主写输入、读输出均做越界检查，越界按 trap 处理 | 长度对避免了「宿主猜输出缓冲大小」的往返；i64 打包让 `(ptr, len)` 一次带回且**可被稳定版 rustc 直接产出**（多值返回在 wasm32-unknown-unknown 稳定工具链下被 rustc 降级为 sret 约定，见 §5.6 与 D-42） |
 | 组件级与 Task 级两级计量（D-34） | 组件级用 wasmi 内建 **fuel**（每条指令近似 1 fuel）+ `StoreLimits` 线性内存上限，超限 → trap；Task 级 CPU 用既有 `PlatformMeter::thread_cpu_time` 精确读数（组件运行在同一线程），内存峰值与 fuel 消耗在步边界折算进 `Task.usage` 走 `QuotaGuard::checkpoint` | fuel 是**组件级守门**手段，不冒充 CPU 精确计量；Task 级口径诚实标注：CPU = 线程 CPU 时间（E12 既有），内存 = 线性内存字节数估算。不写任何未实测的性能数字 |
 | schema 版本冲突（D-36） | `KnowledgeBase` 打开时从既有记录重建「schema 名 → 最新版本」映射；写入时版本不符 → `KbError::SchemaConflict`（含字段差异摘要 + 迁移指引）；`Migration` 钩子只落签名 | 冲突检测不需要新存储——JSONL 记录自带 `schema_version`，索引重建顺手收集 |
 | 网络上下文导出/导入 | `NetworkContext` 增 `export_json()` / `import_json()`（jar 带分区键 / cache / hsts / identity / policy / log），`Registry` 增 `export_context / import_context`；导出落 `<数据根>/exports/netctx/<上下文 id>.json` | 既有 `snapshot_cookies_with_partitions / restore_cookies / restore_cache / export_log` 已齐（`zl-netctx/src/context.rs:375-425`），缺的只是「整体 JSON 组装 + 落盘 + 审批接线」 |
@@ -435,10 +436,12 @@ pub const INVALID_PARAMS: i64 = -32602;     // tools/call 缺 name / arguments �
 
 | 项 | 形态 | 说明 |
 | --- | --- | --- |
-| 必需导出 | `memory`、`alloc(len: i32) -> i32`、`extract(in_ptr: i32, in_len: i32) -> (out_ptr: i32, out_len: i32)` | 多值返回；`alloc` 供宿主写输入缓冲 |
+| 必需导出 | `memory`、`alloc(len: i32) -> i32`、`extract(in_ptr: i32, in_len: i32) -> i64`（裁定 D-42） | `alloc` 供宿主写输入缓冲；`extract` 返回值打包 `(out_ptr << 32) | out_len`——`out_ptr`/`out_len` 两值均按 **u32 语义**解释（高 32 位 = `out_ptr as u32`，低 32 位 = `out_len as u32`），宿主解包后照常做越界检查；输出长度上限沿用 §5.4 的单行上限口径（1 MiB） |
 | 可导入（白名单） | `zhulong_clock_ms() -> i64` | D-33 首版**仅此一项**（只读时钟，读内核注入时钟，保证冻结时钟下测试可复现）；**无任何 zl-kb 入口** |
 | 未注册导入 | 实例化即失败（`Linker` 只定义白名单项） | E-A2 反例：拒绝 + 时间线事件 |
 | 越界访问 | trap → 提取失败 | 宿主读写缓冲前做长度校验 |
+
+> **为什么不用多值返回（裁定 D-42，工程师 T04 实证）**：wasm32-unknown-unknown 稳定工具链下，`extern "C" fn extract(i32,i32) -> (i32,i32)` 会被 rustc 降级为 **sret 隐藏指针约定**（组件实际导出签名变成 `params [i32,i32,i32] results []`，与契约不符）；Rust 对 wasm 多值返回的支持（rust-lang/rust#90130）至今未落地稳定版。依赖 sret 内部约定跨版本不稳，手写字节夹具违背 D-41 意图，故统一改为 **i64 打包返回**——组件侧（rustc 编译）与宿主侧（wasmi `TypedFunc<i32, i32>`）都是稳定面，`u32` 语义解释保证两端位宽一致。
 
 ```rust
 // crates/zl-wasm/src/lib.rs
@@ -739,7 +742,7 @@ sequenceDiagram
     Note over K: Task 不必然失败（提取器是可选增强）
 
     alt 提取成功
-        W-->>E: (out_ptr, out_len)
+        W-->>E: i64 打包返回（(out_ptr << 32) | out_len，D-42）
         E->>E: 读出 records_json（越界检查）
         E->>B: records_json + WasmUsage{fuel 消耗, 内存峰值}
         B->>B: zl-kb validate() 逐条校验（不合规 → 整批拒绝 + wasm_extract 失败事件）
@@ -907,7 +910,7 @@ graph TD
 | **D-39** | U-03 | **批准**：TCP P0 逐连接串行服务（单线程 Kernel 不变式优先），并发列 M9。**「串行是 P0 口径」写为显式约束**，防止 QA 误报「多客户端同时连接时串行等待」为缺陷 | §2.3、§5.4 纪律 ④ |
 | **D-40** | U-04 | **批准**新增 `Capability::StepTask` 变体；落地后**必须跑 M5 权限矩阵全量回归**并写进 T02 验收 | §5.2、T02 验收 |
 | **D-41** | U-05 | **批准**：工程师本机一次性 `rustc --target wasm32-unknown-unknown` 编译产出 `.wasm` 字节入库，**提交信息注明来源与编译命令**保证可复现；不入库 `.rs` 源码之外的构建脚本 | §4.3（fixtures 行）、§9.5 |
-| — | 两处定稿确认 | 审批走**异步**（`E_APPROVAL_REQUIRED` + `approval_id` 立即返回、调用方轮询 `approval.list`）与 Wasm ABI（线性内存 + 长度对 + 多值返回，导出 `memory/alloc/extract`，白名单仅 `zhulong_clock_ms`）均按本设计 §5.5/§5.6 定稿执行，无需再批 | §5.5、§5.6 |
+| — | 两处定稿确认 | 审批走**异步**（`E_APPROVAL_REQUIRED` + `approval_id` 立即返回、调用方轮询 `approval.list`）与 Wasm ABI（线性内存 + 长度对 + **i64 打包返回**——原「多值返回」定稿经裁定 **D-42** 修订，见修订记录 v1.2；导出 `memory/alloc/extract`，白名单仅 `zhulong_clock_ms`）均按本设计 §5.5/§5.6 定稿执行，无需再批 | §5.5、§5.6 |
 
 ### 11.1 对上位文档的回写（本次一并完成）
 
