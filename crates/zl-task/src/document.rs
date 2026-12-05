@@ -104,6 +104,23 @@ impl Document {
         &self.styled
     }
 
+    /// 按任务规格对齐视口（D-19）。视口变化时重算样式，保证 `vw/vh`
+    /// 与语义提取看到的是同一份计算样式；已有布局/帧保持不变，由调用方
+    /// 在步末按降级策略处置。
+    pub fn set_viewport(&mut self, viewport: Viewport) {
+        if self.styled.viewport() == viewport {
+            return;
+        }
+        self.styled.set_viewport(viewport);
+        self.styled.restyle();
+        self.revision = self.styled.dom().revision() as u32;
+    }
+
+    /// 当前视口。
+    pub fn viewport(&self) -> Viewport {
+        self.styled.viewport()
+    }
+
     /// 当前滚动位置。
     pub fn scroll(&self) -> (f32, f32) {
         self.scroll

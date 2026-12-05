@@ -45,17 +45,9 @@ pub fn extract_tables(
                 body_start = 0;
             }
         } else if let Some(first) = rows.first() {
-            let first_cells = cells(dom, *first);
-            let has_th = dom
-                .descendants(*first)
-                .any(|id| dom.tag(id) == Some("th"));
-            if has_th {
-                headers = first_cells;
-                body_start = 1;
-            } else {
-                headers = first_cells;
-                body_start = 1;
-            }
+            // 无 `thead` 时首行即表头；无论有没有 `th` 都按同一口径处理。
+            headers = cells(dom, *first);
+            body_start = 1;
         }
 
         // 策略三（首行启发式）在无 `th` 与无 `thead` 时已由上面的分支覆盖。

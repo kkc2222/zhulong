@@ -142,7 +142,7 @@ pub struct InvalidTransition {
 
 impl fmt::Display for InvalidTransition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "任务状态不允许从「{}」经 {} 迁移", self.from.label(), format!("{:?}", self.trigger))
+        write!(f, "任务状态不允许从「{}」经 {} 迁移", self.from.label(), format_args!("{:?}", self.trigger))
     }
 }
 

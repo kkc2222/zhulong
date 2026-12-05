@@ -98,16 +98,15 @@ pub fn render_need(task: &Task, step: &Step, events: &[StepEvent]) -> RenderNeed
             if field.requires_geometry {
                 push_unique(&mut reasons, ElevationReason::RL1c { field: field.name.clone() });
             }
-            if medium_selector(&field.name).is_some()
-                || field.selector.as_deref().is_some_and(medium_selector_is)
+            if (medium_selector(&field.name).is_some()
+                || field.selector.as_deref().is_some_and(medium_selector_is))
+                && requires_medium_understanding(task, &template.schema)
             {
-                if requires_medium_understanding(task, &template.schema) {
-                    let selector = field.selector.clone().unwrap_or_else(|| field.name.clone());
-                    push_unique(&mut reasons, ElevationReason::RL2b {
-                        selector,
-                        medium: "screen".to_string(),
-                    });
-                }
+                let selector = field.selector.clone().unwrap_or_else(|| field.name.clone());
+                push_unique(&mut reasons, ElevationReason::RL2b {
+                    selector,
+                    medium: "screen".to_string(),
+                });
             }
         }
     }

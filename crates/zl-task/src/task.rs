@@ -185,6 +185,8 @@ pub struct Task {
     pub policy: TaskPolicy,
     /// 优先级（C-13）。
     pub priority: i32,
+    /// 标称视口（D-19）：由 `TaskSpec.viewport` 带入，Semantic 执行器优先用它。
+    pub viewport: Viewport,
     /// 是否处于一步之中（C-14）。
     pub step_in_progress: bool,
     /// 内核注入的单调纳秒绝对值（D-06）。默认 0 = 尚未注入（D-07 构造期合法）。
@@ -224,6 +226,7 @@ impl Task {
             state: TaskState::Created,
             policy: spec.policy,
             priority: spec.priority,
+            viewport: spec.viewport,
             step_in_progress: false,
             clock_ns: 0,
             documents: Vec::new(),

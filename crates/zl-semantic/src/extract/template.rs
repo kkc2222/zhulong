@@ -7,7 +7,7 @@ use zl_layout::LayoutTree;
 use zl_task::{DocId, TaskId};
 
 use super::{locator, node_text};
-use crate::{ExtraRecord, Source};
+use crate::{DocRef, ExtraRecord, Source};
 
 /// 字段取值方式。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +102,30 @@ pub fn apply_template(
     tpl: &ExtractTemplate,
 ) -> Result<Vec<ExtraRecord>, ExtractError> {
     Ok(apply_template_report(dom, styles, layout, tpl)?.0)
+}
+
+/// 带上下文的包装入口（T05 必修）：保持 [`apply_template`] 的纯函数签名不变，
+/// 但把每条记录的 `Source` 与 `NodeLocator` 填成真实的任务、文档、地址与节点。
+///
+/// 快照组装与知识库桥接必须走这里，避免 `TaskId(0)/DocId(0)/空 url` 的兜底
+/// 值让提取结果无法回溯（K-A2）。
+pub fn apply_template_with(
+    dom: &Dom,
+    styles: &StyleTree,
+    layout: Option<&LayoutTree>,
+    tpl: &ExtractTemplate,
+    doc_ref: &DocRef,
+    url: &str,
+) -> Result<Vec<ExtraRecord>, ExtractError> {
+    let mut records = apply_template_report(dom, styles, layout, tpl)?.0;
+    for record in &mut records {
+        record.source.task_id = doc_ref.task_id;
+        record.source.url = url.to_string();
+        record.node.doc = doc_ref.doc_id;
+        record.node.revision = doc_ref.revision;
+        record.source.node = record.node.clone();
+    }
+    Ok(records)
 }
 
 /// 与 [`apply_template`] 相同，但额外返回被跳过的字段数。

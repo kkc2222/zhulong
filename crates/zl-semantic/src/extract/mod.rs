@@ -20,8 +20,8 @@ use crate::{
 };
 
 pub use template::{
-    apply_template, apply_template_report, from_task_template, ExtractError, ExtractTemplate, FieldAttr,
-    FieldKind, TemplateField,
+    apply_template, apply_template_report, apply_template_with, from_task_template, ExtractError,
+    ExtractTemplate, FieldAttr, FieldKind, TemplateField,
 };
 pub use visibility::{classify_hidden, should_include, HiddenReason as ExtractHiddenReason};
 
@@ -72,7 +72,7 @@ pub fn extract(
     doc_id: DocId,
     opts: &ExtractOptions,
 ) -> SemanticSnapshot {
-    build_snapshot(dom, styles, base_url, task_id, doc_id, opts, None, &mut Timeline::default(), 0)
+    build_snapshot(dom, styles, base_url, task_id, doc_id, opts, None, &mut Timeline::default(), 0, None, None)
 }
 
 /// 注入模型时的编排入口；`NoModel` 下委托 [`extract`] 且零请求、零时间线。
@@ -92,7 +92,9 @@ pub fn extract_with_model(
         return extract(dom, styles, base_url, task_id, doc_id, opts);
     }
     let before = timeline.len();
-    let snapshot = build_snapshot(dom, styles, base_url, task_id, doc_id, opts, Some(gate), timeline, now_ns);
+    let snapshot = build_snapshot(
+        dom, styles, base_url, task_id, doc_id, opts, Some(gate), timeline, now_ns, None, None,
+    );
     if timeline.len() > before {
         // 调用方拿到的是快照；模型名由 model 字段在完整链路上注入（T05）。
         let _ = gate.model_name();
@@ -100,6 +102,34 @@ pub fn extract_with_model(
     snapshot
 }
 
+/// 完整编排入口（T05 必修）：在 [`extract_with_model`] 的正文分类之外，
+/// 再接上模板自由字段与目标完成判断两个调用点。
+///
+/// `NoModel` 下三个适配器都自行短路，所以这里仍是零请求、零时间线；
+/// 有模型时每条请求都经 [`ModelGate::complete`] 写 `ModelCall` 时间线。
+#[allow(clippy::too_many_arguments)]
+pub fn extract_with_context(
+    dom: &Dom,
+    styles: &StyleTree,
+    base_url: &Url,
+    task_id: TaskId,
+    doc_id: DocId,
+    opts: &ExtractOptions,
+    gate: &ModelGate,
+    timeline: &mut Timeline,
+    now_ns: u64,
+    template: Option<&ExtractTemplate>,
+    goal: Option<&str>,
+) -> SemanticSnapshot {
+    if !gate.is_enabled() {
+        return extract(dom, styles, base_url, task_id, doc_id, opts);
+    }
+    build_snapshot(
+        dom, styles, base_url, task_id, doc_id, opts, Some(gate), timeline, now_ns, template, goal,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_snapshot(
     dom: &Dom,
     styles: &StyleTree,
@@ -110,6 +140,8 @@ fn build_snapshot(
     gate: Option<&ModelGate>,
     timeline: &mut Timeline,
     now_ns: u64,
+    template: Option<&ExtractTemplate>,
+    goal: Option<&str>,
 ) -> SemanticSnapshot {
     let root = dom.document();
     let (title, title_locator, title_hidden, title_hidden_reason) =
@@ -118,8 +150,68 @@ fn build_snapshot(
     let headings = title_landmarks::extract_headings(dom, styles, task_id, doc_id);
     let (mut blocks, excluded_hidden) =
         blocks::extract_blocks(dom, styles, task_id, doc_id, opts);
+    let mut extras: Vec<ExtraRecord> = Vec::new();
     let model_name = if let Some(gate) = gate {
+        // 调用点一：正文候选分类（D-24 三处之一）。
         model_adapters::classify_blocks(gate, timeline, now_ns, &mut blocks);
+        let summary = blocks
+            .iter()
+            .take(8)
+            .map(|block| block.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        // 调用点二：模板里只有自然语言描述、没有选择器的字段。
+        if let Some(tpl) = template {
+            if let Some(Value::Object(entries)) =
+                model_adapters::extract_free_fields(gate, timeline, now_ns, &summary, &tpl.fields)
+            {
+                let node = crate::locate(dom, doc_id, root);
+                for (name, value) in entries {
+                    let mut fields = Value::object();
+                    fields.insert(name.clone(), value.clone());
+                    extras.push(ExtraRecord {
+                        schema: tpl.schema.clone(),
+                        fields,
+                        source: Source {
+                            task_id,
+                            snapshot_id: None,
+                            url: base_url.to_string(),
+                            node: node.clone(),
+                            extractor: gate.model_name().to_string(),
+                            extractor_version: "1.0.0".to_string(),
+                        },
+                        node: node.clone(),
+                        hidden: false,
+                        hidden_reason: None,
+                    });
+                }
+            }
+        }
+        // 调用点三：目标完成判断；规则无法判定时才送模型。
+        if let Some(goal_text) = goal {
+            if let Some(reached) =
+                model_adapters::assess_goal(gate, timeline, now_ns, goal_text, &summary)
+            {
+                let mut fields = Value::object();
+                fields.insert("已达成", Value::Bool(reached));
+                let node = crate::locate(dom, doc_id, root);
+                extras.push(ExtraRecord {
+                    schema: "semantic.goal".to_string(),
+                    fields,
+                    source: Source {
+                        task_id,
+                        snapshot_id: None,
+                        url: base_url.to_string(),
+                        node: node.clone(),
+                        extractor: gate.model_name().to_string(),
+                        extractor_version: "1.0.0".to_string(),
+                    },
+                    node,
+                    hidden: false,
+                    hidden_reason: None,
+                });
+            }
+        }
         if gate.calls() > 0 { Some(gate.model_name().to_string()) } else { None }
     } else {
         None
@@ -130,7 +222,6 @@ fn build_snapshot(
     let (tables, table_spans) = tables::extract_tables(dom, styles, task_id, doc_id);
     let images = links_forms::extract_images(dom, styles, base_url, task_id, doc_id);
 
-    let mut extras: Vec<ExtraRecord> = Vec::new();
     for (block, reason) in excluded_hidden {
         let mut fields = Value::object();
         fields.insert("kind", Value::String(block.kind.as_str().to_string()));

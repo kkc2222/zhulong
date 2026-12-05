@@ -28,7 +28,7 @@ pub fn extract_links(
         }
         let absolute = resolve_relative(base_url, href).map_or_else(|_| href.to_string(), |url| url.to_string());
         let same_origin = resolve_relative(base_url, href)
-            .map_or(false, |url| same_origin(base_url, &url));
+            .is_ok_and(|url| same_origin(base_url, &url));
         let reason = classify_hidden(dom, styles, node);
         out.push(Link {
             text: node_text(dom, node).trim().to_string(),

@@ -20,8 +20,9 @@ pub mod model;
 pub mod snapshot;
 
 pub use extract::{
-    apply_template, apply_template_report, extract, extract_with_model, from_task_template, ExtractError,
-    ExtractOptions, ExtractTemplate, FieldAttr, FieldKind, TemplateField,
+    apply_template, apply_template_report, apply_template_with, extract, extract_with_context,
+    extract_with_model, from_task_template, ExtractError, ExtractOptions, ExtractTemplate, FieldAttr,
+    FieldKind, TemplateField,
 };
 pub use locator::{locate, NodeLocator, PathStep};
 pub use model::{
