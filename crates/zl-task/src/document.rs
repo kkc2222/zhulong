@@ -71,6 +71,11 @@ impl Document {
         Document::from_styled(id, url, StyledDocument::load(html, viewport))
     }
 
+    /// 从 HTML 构造 Semantic 文档入口：先补全 `html>head>body` 再算样式（D-21）。
+    pub fn from_html_document(id: DocId, url: String, html: &[u8], viewport: Viewport) -> Document {
+        Document::from_styled(id, url, StyledDocument::load_document(html, viewport))
+    }
+
     /// 从已有的样式文档构造（不触发布局）。
     pub fn from_styled(id: DocId, url: String, styled: StyledDocument) -> Document {
         Document {

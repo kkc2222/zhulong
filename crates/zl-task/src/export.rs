@@ -74,6 +74,8 @@ pub enum ArtifactKind {
     Layout,
     /// PNG 帧。
     Frame,
+    /// M7 语义快照。
+    Semantic,
 }
 
 impl ArtifactKind {
@@ -84,6 +86,7 @@ impl ArtifactKind {
             ArtifactKind::Styles => "styles",
             ArtifactKind::Layout => "layout",
             ArtifactKind::Frame => "frame",
+            ArtifactKind::Semantic => "semantic",
         }
     }
 
@@ -94,6 +97,7 @@ impl ArtifactKind {
             ArtifactKind::Styles => "Styles",
             ArtifactKind::Layout => "Layout",
             ArtifactKind::Frame => "Frame",
+            ArtifactKind::Semantic => "Semantic",
         }
     }
 }
@@ -129,6 +133,13 @@ pub enum Artifact {
         /// PNG 字节。
         png: Arc<Vec<u8>>,
     },
+    /// M7 语义快照 JSON。
+    Semantic {
+        /// 文档 ID。
+        doc: DocId,
+        /// 快照 JSON。
+        json: Value,
+    },
 }
 
 impl Artifact {
@@ -139,6 +150,7 @@ impl Artifact {
             Artifact::Styles { .. } => ArtifactKind::Styles,
             Artifact::Layout { .. } => ArtifactKind::Layout,
             Artifact::Frame { .. } => ArtifactKind::Frame,
+            Artifact::Semantic { .. } => ArtifactKind::Semantic,
         }
     }
 
@@ -148,16 +160,18 @@ impl Artifact {
             Artifact::Dom { doc, .. }
             | Artifact::Styles { doc, .. }
             | Artifact::Layout { doc, .. }
-            | Artifact::Frame { doc, .. } => *doc,
+            | Artifact::Frame { doc, .. }
+            | Artifact::Semantic { doc, .. } => *doc,
         }
     }
 
     /// 产物写出后的实际字节长度。
     pub fn byte_len(&self) -> usize {
         match self {
-            Artifact::Dom { json, .. } | Artifact::Styles { json, .. } | Artifact::Layout { json, .. } => {
-                zl_json::to_vec(json).len()
-            }
+            Artifact::Dom { json, .. }
+            | Artifact::Styles { json, .. }
+            | Artifact::Layout { json, .. }
+            | Artifact::Semantic { json, .. } => zl_json::to_vec(json).len(),
             Artifact::Frame { png, .. } => png.len(),
         }
     }
@@ -165,9 +179,10 @@ impl Artifact {
     /// 写出字节（JSON 用 `zl-json` 确定性写出，帧用既有 PNG）。
     fn bytes(&self) -> Vec<u8> {
         match self {
-            Artifact::Dom { json, .. } | Artifact::Styles { json, .. } | Artifact::Layout { json, .. } => {
-                zl_json::to_vec(json)
-            }
+            Artifact::Dom { json, .. }
+            | Artifact::Styles { json, .. }
+            | Artifact::Layout { json, .. }
+            | Artifact::Semantic { json, .. } => zl_json::to_vec(json),
             Artifact::Frame { png, .. } => (**png).clone(),
         }
     }

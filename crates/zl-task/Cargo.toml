@@ -11,6 +11,9 @@ zl-principal.workspace = true
 zl-engine.workspace = true
 zl-text.workspace = true
 
+[dev-dependencies]
+zl-webapi.workspace = true
+
 # 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
 [lints]
 workspace = true
