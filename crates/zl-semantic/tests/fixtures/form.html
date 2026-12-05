@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><title>航班查询</title></head>
+<body>
+<form action="/search" method="post">
+  <label for="from">出发城市</label>
+  <input id="from" name="from" type="text" placeholder="请输入城市" autocomplete="address-level2" required>
+  <label><span>到达城市</span><input name="to" type="text"></label>
+  <input name="silent" aria-label="静默字段" type="checkbox">
+  <select name="cabin"><option value="economy">经济舱</option><option value="business">商务舱</option></select>
+  <button type="submit">查询</button>
+</form>
+</body>
+</html>

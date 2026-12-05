@@ -192,6 +192,7 @@ version = "0.1.0"
 dependencies = [
  "zl-css",
  "zl-dom",
+ "zl-html",
  "zl-json",
  "zl-layout",
  "zl-net",
