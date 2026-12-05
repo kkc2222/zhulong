@@ -585,7 +585,7 @@ pub trait HostContext {
 | `zl-kb` | `record.rs`、`schema.rs`、`store.rs`、`index.rs`、`query.rs` | `zl-json`、`zl-principal`、`zl-semantic`（**裁定 D-25**：复用语义层 `Source`/`NodeLocator`，避免双份 schema；主理人已核实无环，见 `docs/11-m7-design.md` §11） | 无 | M7 → M8 |
 | `zl-api` | `methods.rs`、`dispatch.rs`、`errors.rs`、`tokens.rs`、`local_server.rs` | `zl-kernel`、`zl-json`、`zl-principal`、`zl-ipc` | 无 | M8 |
 | `zl-mcp` | `jsonrpc.rs`、`server.rs`、`tools.rs`；bin `zhulong-mcp` | `zl-api`、`zl-json` | 无（依赖 Q9） | M8 |
-| `zl-wasm` | `host.rs`、`component.rs`、`meter.rs` | `zl-json`、`zl-semantic`、`zl-task` | **`wasmi`（需用户批准）** | M8 |
+| `zl-wasm` | `lib.rs`、`host.rs`、`component.rs`、`meter.rs`（歧义 B 已定稿：含 `lib.rs`，以 §7.8 与 `docs/13-m8-design.md` §4.3 为准） | `zl-json`、`zl-semantic`、`zl-task` | **`wasmi`（需用户批准）** | M8 |
 | `zl-node` | `registry.rs`、`migrate.rs`；bin 放在 `crates/zhulong-node/src/main.rs`（内核 + TCP 服务端） | `zl-ipc`、`zl-task`、`zl-json`、`zl-sched`、`zl-kernel` | 无 | M9 |
 
 ### 3.3 crate 根的统一约定
@@ -1988,6 +1988,8 @@ sequenceDiagram
 | H05 | Wasm 组件（需批准 `wasmi`） | `zl-wasm/src/{lib,host,component,meter}.rs` | 加载组件、提取器接口 `extract(dom_json) -> records_json`、宿主接口白名单、CPU/内存经 `ResourceMeter` 计入 Task | E-A1：输出并入 `extras` 并标注来源；E-A2：未授权宿主调用被拒并写时间线；E-A3 | G15 E12 + 用户批准 |
 | H06 | 网络上下文完整功能 | `zl-netctx/src/{context,registry,log}.rs`、`zl-principal/src/approval.rs` | 克隆、导出/导入（导出需人确认事件）、分区策略生效到 `CookieStore` 键、事件日志导出 | N-A3、N-A4、N-A6 | C09 E09 |
 | H07 | 知识库 schema 冲突处理 | `zl-kb/src/{schema,store}.rs` | 同名 schema 版本不同 → 拒绝并提示迁移；提供 `migrate(schema, from, to)` 钩子 | K-A3 补充测试 | G14 |
+
+> **歧义 E 的语义澄清（v1.3 追记，2026-12-05，架构师）**：H02 依赖 E12 指的是 **E12「要做的事」清单里预留未实现的 `entropy` 项**——§2.3 的签名块早已把 `pub fn entropy(bytes: &mut [u8]) -> Result<(), PlatformError>` 列进 E12，但 M5 只落地了 `thread_cpu_time` / `process_memory` / `JobObject`。M8 的 H02 负责补齐它：安全 facade 放 `zl-platform/src/quota.rs`（与 `thread_cpu_time` 同模式），`unsafe` 实现只进 `win32.rs` 白名单内约 +20 行（§12 N5），降级路径在 `stub.rs`。**不是**依赖整个配额框架（`QuotaGuard` / `ResourceMeter` M5 已齐备）。
 
 ### 7.9 M9 云端与分布式
 
