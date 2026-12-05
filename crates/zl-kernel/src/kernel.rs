@@ -23,7 +23,8 @@ use zl_netctx::registry::{NetworkContextRegistry, RegistryError};
 use zl_principal::{
     decide as decide_permission, ActionRequest, ApprovalError, ApprovalId, ApprovalKind,
     ApprovalLog, ApprovalOutcome, ApprovalRequest, Capability, Decision, DenyReason, Grant,
-    Principal, PrincipalId, PrincipalKind, PrincipalRegistry, Scope, TaskRef, verify_approval,
+    Principal, PrincipalId, PrincipalKind, PrincipalRegistry, Scope, TaskRef, TokenScopes,
+    verify_approval,
 };
 use zl_sched::{execute_step, ReadyQueue, SchedError, StepContext, StepReport};
 use zl_semantic::{ModelGate, SemanticSnapshot};
@@ -209,6 +210,8 @@ pub(crate) struct KernelState {
     executed_actions: BTreeMap<u64, Vec<String>>,
     /// 每个主体被显式授予的能力。
     grants: BTreeMap<u32, Vec<Grant>>,
+    /// 每个程序主体经令牌登记的作用域串（H02：dispatch 的作用域核对用）。
+    scopes: BTreeMap<u32, Vec<String>>,
     /// 下一个任务 ID。
     next_task_id: u64,
     /// 下一个文档 ID（进程内单调，跨任务不复用）。
@@ -234,6 +237,7 @@ impl KernelState {
             pending_steps: BTreeMap::new(),
             executed_actions: BTreeMap::new(),
             grants: BTreeMap::new(),
+            scopes: BTreeMap::new(),
             next_task_id: 1,
             next_doc_id: 1,
             boot_seq,
@@ -410,6 +414,26 @@ impl Kernel {
     /// 给一个主体显式授予能力（AI / 程序默认无授权）。
     pub fn grant(&mut self, who: PrincipalId, grant: Grant) {
         self.state.grants.entry(who.get()).or_default().push(grant);
+    }
+
+    /// 注册一个程序主体并按令牌作用域授予能力（H01/H02 令牌接线）。
+    ///
+    /// 作用域 → 能力的翻译表在 `zl_principal::TokenScopes`（与 M5 矩阵同源），
+    /// 翻译出的 `Grant` 一律全局作用域；作用域串同时记入内核，供
+    /// `zl-api::dispatch` 做「令牌缺少作用域 → `E_NO_SCOPE`」的核对。
+    /// 其余公开签名不动（C6）。
+    pub fn register_program_with_grants(&mut self, name: &str, scopes: &[String]) -> Principal {
+        let principal = self.register_principal(PrincipalKind::Program, name);
+        for grant in TokenScopes::new(scopes).to_grants() {
+            self.grant(principal.id, grant);
+        }
+        self.state.scopes.insert(principal.id.get(), scopes.to_vec());
+        principal
+    }
+
+    /// 某主体经令牌登记的作用域串（未登记过返回空切片）。
+    pub fn scopes_of(&self, who: PrincipalId) -> &[String] {
+        self.state.scopes.get(&who.get()).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// 取一个主体已有的授权（只读）。
@@ -762,6 +786,20 @@ impl Kernel {
     /// 当前等待裁决的审批 ID。
     pub fn pending_approval(&self, id: TaskId) -> Option<ApprovalId> {
         self.state.pending_approval.get(&id.0).copied()
+    }
+
+    /// 把一条步登记为「审批通过后待执行」（M8 E-A6：dispatch 的异步审批流用）。
+    ///
+    /// 前置：该任务已经 `request_approval`（处于 `WaitingApproval`）。
+    /// 人批准后 [`Kernel::decide`] 会执行这条步；批准只生效一次
+    /// （`verify_approval` 的 `AlreadyExecuted` 口径）。任务没有待裁决
+    /// 审批时报 `NotFound`。
+    pub fn hold_step_for_approval(&mut self, id: TaskId, step: Step) -> Result<(), KernelError> {
+        if !self.state.pending_approval.contains_key(&id.0) {
+            return Err(KernelError::NotFound(id));
+        }
+        self.state.pending_steps.insert(id.0, step);
+        Ok(())
     }
 
     /// 某任务关联的审批 ID（按申请顺序）。
@@ -1131,6 +1169,8 @@ fn all_capabilities() -> Vec<Capability> {
         Capability::TakeOver,
         Capability::KbRead,
         Capability::KbWrite,
+        // M8 D-40：步执行能力进入人主体的默认清单（任务中心裁决要用）。
+        Capability::StepTask,
     ];
     caps.extend([
         ApprovalKind::Submit,
@@ -1139,6 +1179,8 @@ fn all_capabilities() -> Vec<Capability> {
         ApprovalKind::Delete,
         ApprovalKind::Navigate,
         ApprovalKind::UseHumanContext,
+        // M8 D-35：导出网络上下文的新审批种类，人主体（任务中心）可裁决。
+        ApprovalKind::ExportNetworkContext,
     ]
     .into_iter()
     .map(Capability::SideEffect));

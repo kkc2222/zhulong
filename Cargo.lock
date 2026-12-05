@@ -23,6 +23,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zl-api"
+version = "0.1.0"
+dependencies = [
+ "zl-json",
+ "zl-kernel",
+ "zl-platform",
+ "zl-principal",
+]
+
+[[package]]
 name = "zl-css"
 version = "0.1.0"
 dependencies = [
@@ -168,6 +178,9 @@ dependencies = [
 [[package]]
 name = "zl-principal"
 version = "0.1.0"
+dependencies = [
+ "zl-platform",
+]
 
 [[package]]
 name = "zl-sched"

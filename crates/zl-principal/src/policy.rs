@@ -88,6 +88,8 @@ pub enum Capability {
     KbRead,
     /// 写知识库。
     KbWrite,
+    /// 驱动任务的步执行（M8 D-40：`task.step` 方法映射用）。
+    StepTask,
 }
 
 /// 授权作用域。
@@ -312,5 +314,45 @@ mod tests {
         assert!(policy.allow_look);
         assert!(!policy.allow_human_context, "未指定的字段必须保持缺省值");
         assert_eq!(policy.elevation, ElevationPolicy::Deny);
+    }
+
+    #[test]
+    fn 步任务能力按既有矩阵核对授权() {
+        // D-40：新变体不新增矩阵规则，只落到 AI / 程序的既有授权核对分支。
+        let mut grants_ai = Vec::new();
+        let program = Principal::new(crate::PrincipalId::new(7), PrincipalKind::Program, "步驱动器");
+        let request = ActionRequest {
+            principal: program.id,
+            capability: Capability::StepTask,
+            task: None,
+            action: Some("task.step".to_string()),
+        };
+        // 未授权：程序默认拒绝。
+        assert_eq!(
+            decide(&program, &request, &grants_ai, &TaskPolicy::default()),
+            Decision::Deny(DenyReason::ProgramDefault)
+        );
+        // 显式授权后放行。
+        grants_ai.push(Grant { caps: vec![Capability::StepTask], scope: Scope::Global });
+        assert_eq!(
+            decide(&program, &request, &grants_ai, &TaskPolicy::default()),
+            Decision::Allow
+        );
+
+        let ai = Principal::new(crate::PrincipalId::new(8), PrincipalKind::Ai, "步助手");
+        let ai_request = ActionRequest {
+            principal: ai.id,
+            capability: Capability::StepTask,
+            task: None,
+            action: Some("task.step".to_string()),
+        };
+        assert_eq!(
+            decide(&ai, &ai_request, &[], &TaskPolicy::default()),
+            Decision::Deny(DenyReason::NotGranted)
+        );
+        assert_eq!(
+            decide(&ai, &ai_request, &grants_ai, &TaskPolicy::default()),
+            Decision::Allow
+        );
     }
 }

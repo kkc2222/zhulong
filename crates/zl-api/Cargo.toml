@@ -1,0 +1,17 @@
+[package]
+name = "zl-api"
+description = "Zhulong 浏览器内核 - 外部 API：方法表、唯一分发入口与令牌注册表"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# 只依赖自有 crate（C1：本 crate 零第三方，不得出现 wasmi）。
+zl-json.workspace = true
+zl-kernel.workspace = true
+zl-platform.workspace = true
+zl-principal.workspace = true
+
+# 继承 workspace 的 lint 配置（见根 Cargo.toml 的 [workspace.lints]）。
+[lints]
+workspace = true
