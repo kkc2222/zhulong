@@ -5,17 +5,17 @@
 
 | 项 | 值 |
 | --- | --- |
-| 快照日期 | 2026-12-05 |
-| 当前 HEAD | `3627fab`（M7 语义终态，QA Round 2 `ROUTE: NoOne`）；本页之后另有文档提交，见 `git log -1` |
-| 远程 | `origin/main` 原同步至 M6 终态；M7 的文档/代码/QA 共 12 个提交本次收尾推送 |
-| 全量测试基线 | **1912 通过 / 0 失败 / 6 忽略**（`CARGO_INCREMENTAL=0 cargo test --workspace --offline` 运行时实测，awk 遍历 `test result:` 各字段求和；M6 终态 1780 全保持 + M7 新增 132：工程师 80 + QA 独立 52） |
-| 里程碑 | **M0–M7 全部完成**（均 QA `ROUTE: NoOne` 结项）；M6 骨架不执行真实 JavaScript（引擎待批准依赖）；**M7 语义完成**（规则提取 + Semantic 执行器 + 模型闸门 + 知识库 + 面板/CLI，QA Round 1 抓 5 缺陷修复后 Round 2 `ROUTE: NoOne`）；G11 远端模型客户端为 P2 未做；M8–M9 未开工 |
-| 依赖 | 25 个自有 crate，**零第三方依赖**（`Cargo.lock` 里 `source =` 0 行） |
-| `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（24 处 `// SAFETY:`）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；**M7 零新增 unsafe** |
+| 快照日期 | 2026-12-07 |
+| 当前 HEAD | `6633b68`（M8 扩展终态，QA Round 2 `ROUTE: NoOne`）；本页之后另有收尾文档提交，见 `git log -1` |
+| 远程 | `origin/main` 原同步至 M7 终态 `d8a0785`；M8 的文档/代码/QA 共 16 个提交本次收尾推送 |
+| 全量测试基线 | **2123 通过 / 0 失败 / 6 忽略**（`CARGO_INCREMENTAL=0 cargo test --workspace --offline` 运行时实测，awk 遍历 `test result:` 各字段求和；M7 终态 1912 全保持 + M8 新增 211：工程师 134 + QA 独立 72 + 工程师修复 5，忽略项回落至原有 6） |
+| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；M6 骨架不执行真实 JavaScript（引擎待批准依赖）；M7 语义完成；**M8 扩展完成**（本地 API + MCP + Wasm 提取器 + 网络上下文完整功能 + KB schema 冲突处理，QA Round 1 抓 1 个源码缺陷 + 3 项口径/CI 问题修复后 Round 2 `ROUTE: NoOne`）；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
+| 依赖 | 29 个自有 crate + **用户批准的 `wasmi = "=0.32.3"`（唯一第三方依赖，仅限 `zl-wasm`）**；`Cargo.lock` 里 `source =` 41 行，逐包核验全部落在 wasmi 闭包内（D-37 判定口径，`deps_allowlist` 护栏已覆盖，CI 不会再误报） |
+| `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（25 处 `// SAFETY:`，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；M7/M8 新增 crate 全部 `forbid(unsafe_code)` |
 
 ## 一句话结论
 
-浏览器已经能在桌面上打开窗口，**明文 `http://` 与加密 `https://` 都实测可访问公网**；网络上下文（Cookie / 缓存 / HSTS / 重定向 / 主体隔离）、GB18030 中文解码、CFF 字体解析、无窗口 headless 降级均已落地。2026-11-28 补上了 TLS 生产接线（`NetworkContext::new()` 装 `zl_net::tls::provider()`，走系统信任链），并顺带修好了公网证书链跨 TCP 段时的握手残帧丢失问题。**2026-11-29 完成 M4 增量渲染**（DOM 脏集 → 增量样式 → 增量布局 → 增量绘制），增量结果经 QA 独立对抗验收与全量逐节点/逐字节/逐像素相等。**2026-12-03 完成 M5 任务内核**：三批（JSON / 状态机 / 权限审批 → Document / 就绪队列 / 配额 / 步执行器 → Kernel / Headless / 多窗口 / CLI task / 任务中心 / 模式切换）全部 QA `ROUTE: NoOne` 结项。**2026-12-03 完成 M6 脚本骨架**（用户裁定「先搭骨架、引擎延后」）：4 个新 crate（`zl-ipc` 13 字节帧协议 / `zl-js` ScriptEngine trait + 诚实桩 / `zl-webapi` R-L1-a 布局标注绑定 / `zl-scripthost`）+ 内核 IPC 集成与崩溃隔离，QA Round 1 抓出 2 个真实缺陷（spawn 漏握手、JobObject 挂载无降级）修复后 Round 2 `ROUTE: NoOne`，基线 1780 / 0 / 6。**2026-12-05 完成 M7 语义**：两个新 crate（`zl-semantic` 规则提取/快照/模型闸门、`zl-kb` 追加式 JSONL 知识库）+ `render_need` 规则引擎 + Semantic 执行器/人接管 + 面板/CLI；QA 自造 52 例对抗，Round 1 抓出 5 个真实源码缺陷（快照编号回链、NeedsLayout 误判、模型预算跨步、连续升级计数、升级原因码）修复后 Round 2 `ROUTE: NoOne`，基线 1912 / 0 / 6。剩余最大缺口仍是**代理未接**、**GUI 外壳尚未消费增量 API** 与 **JS 引擎待批准**。
+浏览器已经能在桌面上打开窗口，**明文 `http://` 与加密 `https://` 都实测可访问公网**；网络上下文（Cookie / 缓存 / HSTS / 重定向 / 主体隔离）、GB18030 中文解码、CFF 字体解析、无窗口 headless 降级均已落地。2026-11-28 补上了 TLS 生产接线（`NetworkContext::new()` 装 `zl_net::tls::provider()`，走系统信任链），并顺带修好了公网证书链跨 TCP 段时的握手残帧丢失问题。**2026-11-29 完成 M4 增量渲染**（DOM 脏集 → 增量样式 → 增量布局 → 增量绘制），增量结果经 QA 独立对抗验收与全量逐节点/逐字节/逐像素相等。**2026-12-03 完成 M5 任务内核**：三批（JSON / 状态机 / 权限审批 → Document / 就绪队列 / 配额 / 步执行器 → Kernel / Headless / 多窗口 / CLI task / 任务中心 / 模式切换）全部 QA `ROUTE: NoOne` 结项。**2026-12-03 完成 M6 脚本骨架**（用户裁定「先搭骨架、引擎延后」）：4 个新 crate（`zl-ipc` 13 字节帧协议 / `zl-js` ScriptEngine trait + 诚实桩 / `zl-webapi` R-L1-a 布局标注绑定 / `zl-scripthost`）+ 内核 IPC 集成与崩溃隔离，QA Round 1 抓出 2 个真实缺陷（spawn 漏握手、JobObject 挂载无降级）修复后 Round 2 `ROUTE: NoOne`，基线 1780 / 0 / 6。**2026-12-05 完成 M7 语义**：两个新 crate（`zl-semantic` 规则提取/快照/模型闸门、`zl-kb` 追加式 JSONL 知识库）+ `render_need` 规则引擎 + Semantic 执行器/人接管 + 面板/CLI；QA 自造 52 例对抗，Round 1 抓出 5 个真实源码缺陷（快照编号回链、NeedsLayout 误判、模型预算跨步、连续升级计数、升级原因码）修复后 Round 2 `ROUTE: NoOne`，基线 1912 / 0 / 6。**2026-12-07 完成 M8 扩展**：用户批准唯一第三方依赖 `wasmi`（`=0.32.3`），三个新 crate（`zl-api` 方法表/令牌/本地服务、`zl-mcp` JSON-RPC 工具面、`zl-wasm` 沙箱提取器）+ 网络上下文导出导入 + KB schema 冲突处理；QA 自造 72 例对抗 + 14 个 wasm 夹具，Round 1 抓出 1 个真实源码缺陷（kb 读写授权串线）与 3 项口径/CI 问题，修复后 Round 2 `ROUTE: NoOne`，基线 2123 / 0 / 6。剩余最大缺口仍是**代理未接**、**GUI 外壳尚未消费增量 API** 与 **JS 引擎待批准**。
 
 ## 断档期间发生了什么
 
@@ -67,6 +67,7 @@
   几何调用在内核留痕（`LayoutDependency` + 原因码，M7 语义引擎的输入）；
   **脚本进程崩溃不影响内核与 GUI**（QA 真实 kill 进程实测）；`zhulong ipc --trace` 可打印帧
 - **语义引擎（M7）**：`SemanticSnapshot` v1 九分组（标题/地标/大纲/正文/链接/表单/表格/图片/附加），每条带 `NodeLocator{doc,node,revision,path}` 可回链 DOM；规则提取不接大模型（`LanguageModel` trait 注入、`NoModel` 默认、三调用点零请求），模板几何需求走 `NeedsLayout` 升级信号；`render_need` 按 R-L1-a~e / R-L2-a~c 八规则决定 Semantic→L2 临时升级、步末降级，命中规则时行为与 Headless 逐字节一致；人可经任务中心「在窗口中打开」接管而不改状态；知识库按主体命名空间隔离、追加式 JSONL + 启动重建索引、五操作齐备、记录可回溯到快照与节点；`zhulong kb query/export` 可查可导。语义模式默认跳过布局与绘制，不触发规则的页面导出无 `layout.json`/`frame.png`
+- **扩展体系（M8）**：`zhulong api --stdio/--port 7601 --token <令牌>` 提供本地 JSON Lines 服务（TCP 只绑 127.0.0.1、必须令牌鉴权）；方法表宏编译期强制「名称/参数/副作用/能力/作用域」五要素，`dispatch` 为唯一分发入口，副作用走异步审批；`zhulong-mcp`（bin）提供 JSON-RPC 2.0 stdio 工具面，`tools/list` 从方法表生成；`zl-wasm` 用 wasmi 0.32.3 解释执行 Wasm 提取器（只读时钟白名单、越权导入加载期拒绝、fuel/内存计量入 Task 配额），输出并入语义快照 `extras`；网络上下文可克隆/导出/导入（导出走人审批）+ 事件日志 JSON Lines；KB 同名 schema 版本冲突拒绝并提示迁移，记录在 API 五方法均已接线；`zhulong kb migrate` 仅人显式触发（P0 阶段给指引，迁移执行属 P1）
 
 **不能（明确边界，不是「不知道」）**
 - 代理：你给的 `http://127.0.0.1:7890` 只在 `ProxyConfig` 数据结构里，HTTP 客户端 v1 明确不支持代理；实测能通是当前环境直连可达
@@ -76,7 +77,7 @@
 - Linux 真机窗口（X11 后端 P11 未实现）；本机无真实 CFF 中文字体，Noto Sans CJK / 思源黑体需国产 OS 真机验证（R31 / N21）
 - **M5 已全部完成**（批次 A/B/C 均结项）：任务内核、Headless、多窗口、CLI `task` 六子命令、任务中心、模式切换、审批鉴权均已落地并通过 QA 独立验收
 - **M6 脚本骨架已完成、但引擎本体未接**：通路（进程/协议/trait/绑定/崩溃隔离）全通，当前仅 `stub|fake` 桩实现，不执行真实 JavaScript；引擎选型（Boa / QuickJS / 自研）待用户批准依赖后接入（M6-19，P2）
-- M8 扩展、M9 云端——未开工；M7 已完成，但 G11 远端模型客户端与 `zhulong model test` 为 P2 明确未做（本轮不接真实大模型）
+- M8 已完成；H07-b 迁移执行、H05-b 白名单扩展为 P1 未做，Wasm 单次提取 ABI 不支持图灵完备逻辑（已登记口径）；M9 云端——未开工；M7 的 G11 远端模型客户端与 `zhulong model test` 为 P2 明确未做（本轮不接真实大模型）
 
 ## 已知缺口按优先级
 
@@ -150,6 +151,8 @@
 | `docs/09-m6-design.md` | M6 架构设计（D-15~D-18） | 已入库 |
 | `docs/10-m7-prd.md` | M7 增量 PRD（14 P0 / 1 P2，D-19~D-24 已落地） | 已入库 `d173128` |
 | `docs/11-m7-design.md` | M7 架构设计（5 任务 A/B/C，D-25~D-29 追记） | 已入库 `d173128` |
+| `docs/12-m8-prd.md` | M8 增量 PRD（9 P0 / 3 P1 / 2 P2，D-30~D-36 已落地） | 已入库 `730915b` |
+| `docs/13-m8-design.md` | M8 架构设计（5 任务 A/B/C，D-30~D-42 裁定，v1.2） | 已入库 `730915b`/`bb4d10f` |
 | `class-diagram.mermaid` / `sequence-diagram.mermaid` | 平台层类图与时序图 | 随 v1.3 产出 |
 
 ## M5 批次 A 落地实测（2026-12-02）
@@ -224,26 +227,31 @@
 
 **D-29 的取舍值得记一笔**：主理人最初要求给 `SemanticSnapshot` 尾部加 `snapshot_id` 字段，工程师核实后发现与 QA 的三处护栏（完整 struct literal、16 键序断言、SCHEMA 双向审计）编译级冲突。裁定是**不改测试口径、改用功能等价的内核映射方案**——编号语义由 `Source.snapshot_id` 承载，K-A2 照样满足。这与 M4 的纪律一致：护栏是防漂移资产，不能为了让实现好写就放宽；QA 独立向量优先于实现便利。
 
-## M8 外接面实测（进行中：工程师三批完成，QA 待跑 `ROUTE: NoOne`）
+## M8 扩展落地实测（2026-12-07，QA Round 2 `ROUTE: NoOne`）
 
 | 项 | 实测值 |
 | --- | --- |
-| 代码提交 | 批次 A：`536376f`（T01 基础设施：entropy/令牌/zl-api 骨架）+ `c211e6d`（T02 方法表/分发/CLI api 子命令）；批次 B：`fd79a25`（T03 zl-api line/local_server/tokens.register_hex + zl-mcp + api 接线）、`5d47898`（T04 zl-wasm wasmi 0.32.3 + D-34 两级计量 + 提取器桥接）、`fc47a9a`（m8-t04b D-42 打包/解包收敛）；批次 C：`b85904d`（T05 H06/H07/kb.* 转正/全量对账） |
-| 新增 crate | `zl-api`（方法表宏 + 唯一分发 + 令牌注册表 + 行传输 + 本地服务）、`zl-mcp`（bin `zhulong-mcp`，JSON-RPC 工具面）、`zl-wasm`（wasmi 0.32.3 宿主 + 白名单 + 计量）；28 包、`source =` 41 行（全部在 wasmi 依赖闭包内，逐包双 target 核对） |
-| 全量基线 | 1912 → 批次 B 后 2020/0/6 → 批次 C 后 **2046 通过 / 0 失败 / 6 忽略**（+26：zl-kb 冲突 5 + zl-netctx 导出导入/克隆 10 + zl-api netctx_api 9 + CLI migrate/对账各 1）；`CARGO_INCREMENTAL=0 cargo test --workspace --offline` 运行时实测 |
-| M8 判据（工程师自查） | H01/H03/H04（批次 A/B）、H02/D-31/D-32（批次 A/B）、H05/E-A1~A3/D-33/D-34（批次 B）、H06-a/b/c + N-A3/N-A4/N-A6 + D-35（批次 C：clone 分区键、export 审批流 + 落盘、events JSONL）、H07-a + D-36（批次 C：三路径冲突拒绝 + migrate 钩子签名 + CLI 人触发形态）、E-A4/E-A5/E-A6 既有对账不变 |
-| 红线复核 | `source =` 41 行零新增；`unsafe` 零新增（SAFETY 计数 25 不变）；冻结类型（`TimelineKind` 11 变体、三字段 `StepEvent::LayoutDependency`）零 diff；`Task.extractor` 之外零新增公开字段；`clippy --workspace --offline` 0 告警；既有 CLI 输出零回退 |
-| 待办 | QA 独立对抗（M8 完成判据 PRD §8 九条逐条）；`zhulong api` / `zhulong-mcp` 真机冒烟；H07-b 迁移执行框架（P1）按设计延后 |
+| 文档提交 | `730915b`（PRD v1.1 + 设计 v1.0 + 架构回写，D-30~D-36）、`bb4d10f`（D-42 Wasm ABI 回写 v1.2）、`dbb615f` + 本页收尾提交 |
+| 代码提交 | 批次 A：`536376f`/`c211e6d`；批次 B：`fd79a25`/`5d47898`/`fc47a9a`（D-42）；批次 C：`b85904d`；QA Round 1 修复：`2f58ba4` |
+| QA 提交 | `b56e5bc`（13 个自编译 wasm 对抗夹具）、`f453046`（7 文件 69 用例 + 1 ignore）、`6633b68`（Round 2：3 文件 + 新夹具 `qa_bad_utf8`，移除 ignore，新增 3 例） |
+| 全量基线 | 1912 → 1964 → 2018 → 2020 → 2046 → 2115（+QA 69/1 ignore）→ 2120（修复 +5）→ **2123 通过 / 0 失败 / 6 忽略**（移除唯一新增 ignore + 3 例回归），工程师、QA、主理人三方独立求和一致 |
+| 新增 crate | `zl-api`（方法表宏 + 唯一分发 + 令牌注册表 + 行传输 + 本地服务）、`zl-mcp`（bin `zhulong-mcp`，JSON-RPC 工具面）、`zl-wasm`（wasmi 0.32.3 宿主 + 白名单 + 计量）；29 包、`source =` 41 行（全部在 wasmi 闭包内，QA 用 `deps_allowlist` 逐包核验 + 假包负例） |
+| 硬验收 | 13 个自编译 wasm 夹具覆盖越权导入/伪造 ABI/越界读写/内存膨胀/fuel 烧干，全部被拒或计量；`tools/list` 与方法表逐项一致、`snapshot` 双通道逐字节相等（E-A5）；TCP 只绑回环 + 无令牌拒绝 + 超长行断开；令牌熵 48 批不重复、明文一次、无落盘、作用域矩阵双向；schema 冲突三差异三路径、migrate P0 人触发；KB 五方法读写鉴权矩阵；网络上下文导出三态（无审批/批准/拒绝）+ 导入隔离 + 事件日志 |
+| QA Round 1 缺陷 | P0-1 [高] kb 读写授权串线：`KbBridge::new` 无条件校验 KbRead，只有 `kb:write` 的令牌调 insert/update/delete 被拒「无权读取知识库」——修复为 `KbAccess::{Read,Write}` 按操作拆分，旧签名保留走 Read；另修 3 项：fuel 消耗值入事件（§5.10）、非 UTF-8 输出归 `wasm_extract`、CI `check-deps` 白名单化 wasmi 闭包；Round 2 全绿 |
+| 裁定落地 | D-30 wasmi 钉版本关特性、D-31 令牌仅内存态、D-32 TCP 回环 + 必须鉴权、D-33 Wasm 白名单仅只读时钟且不得直调 KB、D-34 计量两级、D-35 导出走既有审批流、D-36 显式迁移、D-37 批准 wasmi 0.32.3 + 17 包树（实测锁文件 41 行全在闭包）、D-38 win32.rs 不拆分、D-39 TCP 串行是显式约束、D-40 Capability::StepTask、D-41 wasm 夹具 rustc 编译入库、D-42 ABI 改 i64 打包（稳定 Rust 不支持 wasm 多值返回，sret 是编译器内部约定不可依赖） |
+| 遗留（不阻塞） | H07-b 迁移执行 / H05-b 白名单扩展（P1）；D-42 ABI 单次 extract 不支持图灵完备逻辑（已登记口径）；引擎路线中期可评估 QuickJS-ng→wasm；R-0 起号、拒绝审批后需新建任务锚点、`kb.insert` 推断规格均为已登记口径；仓库根无 LICENSE 文件（README 声明 MIT OR Apache-2.0，需用户裁定是否补文件） |
 
 ## 下一步建议
 
-1. **拍板 JS 引擎（M6-19）**：M6 通路已就绪，接入引擎只需写一个 `ScriptEngine` 适配器。Boa（纯 Rust、无原生代码）是候选首选，但会引入数十个第三方包，须你逐项批准后才开工。
+1. **拍板 JS 引擎（M6-19）**：M6 通路已就绪，接入引擎只需写一个 `ScriptEngine` 适配器。Boa（纯 Rust、无原生代码）是候选首选，但会引入数十个第三方包，须你逐项批准后才开工。M8 的 wasmi 已获批，是首个例外（仅 `zl-wasm` 使用）。
 2. **代理未接**：让 `http://127.0.0.1:7890` 真正生效（`ProxyConfig` 目前只是数据模型，HTTP 客户端 v1 不支持 CONNECT）。
 3. **GUI 外壳消费增量 API**：M4 的 `relayout_dirty` / `set_scroll` 目前只作内核 API，界面仍走全量绘制。
 4. **R31 / N21 真机验证**：需要 ≥1 台国产 OS 桌面机验证真实 CFF 中文字体，单独排期，不混进代码验收。
 5. **存量缺口独立排期**：X11 窗口后端（P11）、本地首页外链、B09 表格布局、flex reverse / `align-self`、容器内滚动。
 6. **M7 遗留按需排期**：快照编号持久化与历史步回链、绕过执行器调用模型闸门的预算约定文档化、U-05 注释订正（需同意动冻结文件）。
-7. **M8 起需逐项批准**：JS 引擎（Boa / QuickJS）与 M8 的 Wasm 运行时都要引入第三方依赖，需你明确批准才能打破零依赖原则。
+7. **M8 遗留按需排期**：H07-b 迁移执行框架（P1）、H05-b 宿主白名单扩展（P1）、`zhulong api`/`zhulong-mcp` 真机冒烟、KB schema 注册表强校验（现为推断规格）、`run_step` 自动审批路径非法迁移（工程师上报的存量缺陷，dispatch 绕行不触发）。
+8. **裁定 LICENSE**：README 写「MIT OR Apache-2.0」但仓库根缺 LICENSE 文件，对外发布前需你确认补哪个协议文件。
+9. **M9 云端**：节点注册 / Task 迁移 / 分布式调度；H06 的网络上下文导出产物已为其 I02 铺路。
 
 ## 维护约定
 

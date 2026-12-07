@@ -3,7 +3,7 @@
 一个用 Rust 从零编写的浏览器渲染内核。目标是**用更少的复杂度做出更安全、更容易看懂的内核**，
 而不是在现有内核上打补丁。
 
-> 当前状态：**M0–M7 全部完成**（均 QA `ROUTE: NoOne` 结项；M6 引擎本体与 M7 远端模型客户端待批准/排期）。
+> 当前状态：**M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项；M6 引擎本体与 M7 远端模型客户端待批准/排期）。
 > 完整渲染流水线、带工具栏与历史栈的最小浏览器窗口、自研 TrueType/CFF 文本引擎、
 > HTTP/1.1 客户端与按主体隔离的网络上下文（Cookie / 缓存 / HSTS / 重定向）、GB18030/GBK 解码、
 > Windows SChannel TLS 后端、无窗口 headless 降级、跨平台静态护栏，以及
@@ -19,6 +19,9 @@
 > M7 已落地：自研语义快照与规则提取（`zl-semantic`）、`render_need` 升级规则与 Semantic 执行器、
 > 模型注入闸门（`NoModel` 默认，不接真实大模型）、按主体隔离的追加式知识库（`zl-kb`）、
 > 任务中心语义面板与 `zhulong kb query/export`；语义模式默认跳过布局与绘制。
+> M8 已落地：本地 API（`zhulong api` stdio/TCP + 令牌 + 方法表 + 异步审批）、MCP 工具面（`zhulong-mcp`）、
+> Wasm 沙箱提取器（`zl-wasm` + `wasmi =0.32.3`，唯一获批第三方依赖）、网络上下文导出导入与事件日志、
+> KB schema 冲突拒绝；`zhulong kb query/export/insert/update/delete` 均可经 API 调用。
 > 当前进度、实测与遗留问题见 [docs/03-progress.md](docs/03-progress.md) 与
 > [docs/07-m0-m5-open-issues.md](docs/07-m0-m5-open-issues.md)。
 
@@ -51,12 +54,21 @@ target/release/zhulong render examples/cjk.html --font C:/Windows/fonts/simhei.t
 # 把任意阶段"冻结"下来排查
 target/release/zhulong dom    examples/demo.html
 target/release/zhulong layout examples/demo.html --width 800
+
+# 本地 API 服务（令牌仅在进程内存有效，重启失效；--token 缺省时只打印一次）
+target/release/zhulong api --stdio
+target/release/zhulong api --port 7601 --token <令牌>
+
+# MCP 工具面（挂进任意支持 MCP 的 AI 客户端：command = zhulong-mcp）
+target/release/zhulong-mcp --token <令牌>
+# 知识库 schema 冲突盘点与迁移指引（迁移执行属 P1，本版只给指引）
+target/release/zhulong kb migrate <命名空间>
 ```
 
 运行测试：`cargo test --workspace --offline`（含 6 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手等）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 1912 通过 / 0 失败 / 6 忽略（运行时实测，三方独立求和一致；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 2123 通过 / 0 失败 / 6 忽略（运行时实测，三方独立求和一致；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -90,8 +102,8 @@ target/release/zhulong layout examples/demo.html --width 800
 
 | 短板 | 做法 | 落实方式 |
 | --- | --- | --- |
-| 内存安全靠人 | **核心里不允许 `unsafe`** | 25 个 crate 的源码里都有 `#![forbid(unsafe_code)]`（`zl-platform` 的抽象层另加 `deny`）；真实 `unsafe` 只在平台实现层的两个文件：`zl-platform/src/win32.rs`（24 处）与 `zl-platform/src/schannel.rs`（14 处，每处带 `// SAFETY:`） |
-| 依赖树失控 | **零第三方依赖** | HTML、CSS、字体、布局、光栅化、PNG 编码全部手写；`Cargo.lock` 里只有自己的 25 个包，`source =` 0 行 |
+| 内存安全靠人 | **核心里不允许 `unsafe`** | 29 个 crate 的源码里都有 `#![forbid(unsafe_code)]`（`zl-platform` 的抽象层另加 `deny`）；真实 `unsafe` 只在平台实现层的两个文件：`zl-platform/src/win32.rs`（25 处，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处，每处带 `// SAFETY:`） |
+| 依赖树失控 | **零第三方依赖（M8 起一个例外）** | HTML、CSS、字体、布局、光栅化、PNG 编码全部手写；M0–M7 的 25 个 crate 零依赖，M8 新增的 4 个 crate 中只有 `zl-wasm` 使用用户批准的 `wasmi = "=0.32.3"`；`Cargo.lock` 共 29 个自有包 + 40 个 wasmi 闭包包，`source =` 41 行全部落在 wasmi 闭包内（`deps_allowlist` 护栏逐包核验） |
 | 状态纠缠、难以并行 | **每个阶段都是输入的纯函数** | 样式、布局都不修改 DOM、不保存可变状态；同一份样式树可以用不同视口在多个线程上并行布局 |
 | 出问题时看不到中间结果 | **每个阶段的产物都是不可变快照，可导出** | `Page::dom()` / `styles()` / `layout()` / `snapshot()`，命令行可直接打印 DOM 树与布局树 |
 
@@ -144,6 +156,11 @@ M7 新增两个同样零依赖的 crate：`zl-semantic`（语义快照 v1 / 八�
 `zl-kb`（Schema 校验 / 追加式 JSONL / 启动重建索引 / 查询鉴权导出）；`zl-task` 增加 `render_need`，
 `zl-kernel` 增加 Semantic 执行器、人接管与知识库桥接，`zl-taskcenter` 增加语义面板，
 `zhulong` 增加 `kb query/export`。共 25 个自有 crate，`Cargo.lock` 里 `source =` 0 行。
+
+M8 新增三个 crate：`zl-api`（方法表宏 + 唯一分发 + 内存令牌 + 行式本地服务）、`zl-mcp`（bin `zhulong-mcp`，JSON-RPC 2.0 stdio 工具面）、
+`zl-wasm`（wasmi 0.32.3 宿主、只读时钟白名单、fuel/内存计量）——**`wasmi` 是唯一获用户批准的第三方依赖，仅限 `zl-wasm`**；
+`zl-kernel` 增加 API 门面与 Wasm 桥接、`zl-netctx` 增加导出/导入/事件日志、`zl-kb` 增加 schema 冲突拒绝与迁移钩子签名，
+`zhulong` 增加 `api` 与 `kb migrate` 子命令。共 29 个自有 crate，`Cargo.lock` `source =` 41 行全部落在 wasmi 闭包内。
 
 依赖方向严格单向：下层对上层一无所知。文本引擎通过 trait 注入，布局与绘制只认 `TextEngine`，
 所以点阵字体、TrueType 与 CFF 引擎可以互换，将来换别的解析器也不需要改布局代码。
@@ -215,6 +232,19 @@ M7 新增两个同样零依赖的 crate：`zl-semantic`（语义快照 v1 / 八�
   每条记录回链快照编号、URL 与节点路径。任务中心语义面板按 schema 分组、可展开来源，
   「在窗口中打开」可从 Semantic 接管到 GUI 且状态与 DOM 快照不变。
   Semantic 模式默认跳过布局与绘制，不触发规则的页面导出无 `layout.json`/`frame.png`
+- **扩展体系（M8）**：`zhulong api --stdio` 或 `zhulong api --port 7601 --token <令牌>` 启动本地 JSON Lines 服务——
+  TCP 只绑 `127.0.0.1`、每条请求必须带有效令牌、无令牌回 `E_NO_SCOPE`；令牌 32 字节随机、仅内存态、明文只显示一次。
+  方法表宏编译期强制「名称/参数/副作用/能力/作用域」五要素，`dispatch` 是内核唯一分发入口，错误码全中文，
+  副作用动作走异步审批（`E_APPROVAL_REQUIRED` + `approval_id`，调用方轮询）。
+  `zhulong-mcp` 提供 JSON-RPC 2.0 stdio 工具面（`initialize`/`tools/list`/`tools/call`），工具清单直接从方法表生成，
+  不手抄；`snapshot` 经 MCP 与 API 取回的结果逐字节一致。
+  `zl-wasm` 用 wasmi 0.32.3 解释执行 Wasm 提取器：宿主白名单首版只有只读时钟 `zhulong_clock_ms`，
+  越权导入在加载期拒绝并写时间线；fuel/内存计量入 Task 配额，超限只让本次提取失败（Task 不必然失败）；
+  输出并入语义快照 `extras` 且带组件来源。ABI 为 `extract(in_ptr, in_len) -> i64`（`out_ptr<<32|out_len`），
+  因为稳定 Rust 的 wasm32 目标不支持多值返回。
+  网络上下文可克隆（带 Cookie 分区键）/导出/导入，导出含敏感信息必须经人审批（一次性），
+  事件日志可导出 JSON Lines；知识库同名 schema 版本冲突当场拒绝并给迁移指引，
+  `zhulong kb migrate` 仅人显式触发（迁移执行属 P1）；`kb.query/insert/update/delete/export` 五方法已全接线并受令牌作用域鉴权。
 
 ## 平台支持现状
 
@@ -313,8 +343,11 @@ M7 新增两个同样零依赖的 crate：`zl-semantic`（语义快照 v1 / 八�
   PRD 见 `docs/10-m7-prd.md`（14 P0），设计见 `docs/11-m7-design.md`（D-19~D-29 裁定）。
   **未做**：G11 远端模型客户端与 `zhulong model test`（P2，本轮不接真实大模型）；
   快照编号为内存态、每 `(task,doc)` 只留最新值且不持久化，重启后回链/历史步查询需另做持久化
-- **M8 扩展**（未开工）：本地 API、MCP、Wasm 组件（需批准 Wasm 运行时）
-- **M9 云端**（未开工）：节点注册、任务迁移、分布式调度
+- **M8 扩展**（已完成，2026-12-07，基线 2123 / 0 / 6，QA Round 1 抓 1 个源码缺陷修复后 Round 2 `ROUTE: NoOne`）：
+  本地 API（`zhulong api` + 令牌 + 方法表 + 异步审批）、MCP 工具面（`zhulong-mcp`）、Wasm 沙箱提取器（`zl-wasm` + wasmi 0.32.3）、
+  网络上下文导出导入与事件日志、KB schema 冲突拒绝；PRD 见 `docs/12-m8-prd.md`（9 P0），设计见 `docs/13-m8-design.md`（D-30~D-42）。
+  **未做**：H07-b 迁移执行、H05-b 宿主白名单扩展（P1）；Wasm 单次提取 ABI 不支持图灵完备逻辑（已登记口径）。
+- **M9 云端**（未开工）：节点注册、任务迁移、分布式调度；H06 的网络上下文导出已为其铺路
 
 ## 许可
 
