@@ -168,7 +168,9 @@ impl Component {
     /// 一次提取：`dom_json` 进、`records_json` 出；返回输出与组件级计量读数。
     ///
     /// 每次提取使用全新 `Store`：fuel 预算与内存上限独立重置（D-34 组件级）。
-    pub fn run(&self, dom_json: &str) -> Result<(String, WasmUsage), ExtractorError> {
+    /// **返回值恒带 `WasmUsage`**：失败路径也带回 trap 前 last-known fuel 读数，
+    /// 供桥接层写 `wasm_meter` 事件的「超限项 + 消耗值」（设计 §5.10）。
+    pub fn run(&self, dom_json: &str) -> (Result<String, ExtractorError>, WasmUsage) {
         let start = Instant::now();
         let mut store = Store::new(
             &self.engine,
@@ -183,96 +185,115 @@ impl Component {
             },
         );
         store.limiter(|data: &mut StoreData| &mut data.limits);
-        store
-            .set_fuel(self.limits.fuel_limit)
-            .map_err(|error| ExtractorError::Limit(format!("fuel 预算设置失败：{error}")))?;
+        let (result, memory_bytes) = match store.set_fuel(self.limits.fuel_limit) {
+            Err(error) => (
+                Err(ExtractorError::Limit(format!("fuel 预算设置失败：{error}"))),
+                0u64,
+            ),
+            Ok(()) => self.execute(&mut store, dom_json),
+        };
 
-        // Linker 只定义白名单项（§5.6）：加载期已核对 + 实例化期兜底。
-        let mut linker: Linker<StoreData> = Linker::new(&self.engine);
-        let clock = self.clock.clone();
-        linker
-            .func_wrap(CLOCK_MODULE, CLOCK_FUNC, move |_caller: Caller<'_, StoreData>| -> i64 {
-                clock()
-            })
-            .map_err(|error| ExtractorError::InvalidAbi(format!("白名单宿主接口定义失败：{error}")))?;
-
-        let pre = linker
-            .instantiate(&mut store, &self.module)
-            .map_err(|error| ExtractorError::Trap(format!("组件实例化失败：{error}")))?;
-        // 含 start 段的组件拒绝实例化（宿主不执行未经契约声明的入口）。
-        let instance = pre.ensure_no_start(&mut store).map_err(|error| {
-            ExtractorError::InvalidAbi(format!("组件含 start 段，拒绝实例化：{error}"))
-        })?;
-
-        let memory = instance
-            .get_memory(&store, "memory")
-            .ok_or(ExtractorError::MissingExport("memory"))?;
-        let alloc = instance
-            .get_typed_func::<i32, i32>(&store, "alloc")
-            .map_err(|_| {
-                ExtractorError::InvalidAbi(
-                    "导出「alloc」的签名不符（应为 alloc(len: i32) -> i32）".to_string(),
-                )
-            })?;
-
-        // 写输入缓冲：alloc → 拷入（§5.6）。
-        let input = dom_json.as_bytes();
-        let in_ptr = self.map_call_error(
-            alloc.call(&mut store, input.len() as i32),
-            "alloc",
-        )?;
-        if in_ptr < 0 {
-            return Err(ExtractorError::BadOutput(format!(
-                "组件 alloc 返回了负地址（{in_ptr}）"
-            )));
-        }
-        memory
-            .write(&mut store, in_ptr as usize, input)
-            .map_err(|error| ExtractorError::BadOutput(format!("写输入缓冲失败：{error}")))?;
-
-        // 调 extract（D-42）：单 i64 打包返回——高 32 位 = 输出指针、低 32 位 =
-        // 输出长度（均按 u32 语义解释）。
-        let extract = instance
-            .get_typed_func::<(i32, i32), i64>(&store, "extract")
-            .map_err(|_| {
-                ExtractorError::InvalidAbi(
-                    "导出「extract」签名不符（应为 extract(i32, i32) -> i64）".to_string(),
-                )
-            })?;
-        let packed = self.map_call_error(
-            extract.call(&mut store, (in_ptr, input.len() as i32)),
-            "extract",
-        )?;
-        let (out_ptr, out_len) = unpack_output(packed);
-
-        // 宿主读输出前做越界校验（§5.6），再读出 UTF-8 JSON。
-        // 输出长度上限沿用 §9 口径：out_len 受线性内存上限
-        // （StoreLimits.memory_limit_bytes，D-34 组件级）天然约束，
-        // 越界一律拒绝，不再另设限额。
-        // out_len == 0 表示空输出（组件没有产出记录）。
-        let memory_size = memory.data(&store).len();
-        let out_len = out_len as usize;
-        let out_ptr = out_ptr as usize;
-        if out_len > 0 && out_ptr.saturating_add(out_len) > memory_size {
-            return Err(ExtractorError::BadOutput(format!(
-                "输出缓冲越界（out_ptr={out_ptr}, out_len={out_len}, 内存大小={memory_size}）"
-            )));
-        }
-        let mut output = vec![0u8; out_len];
-        memory
-            .read(&store, out_ptr, &mut output)
-            .map_err(|error| ExtractorError::BadOutput(format!("读输出缓冲失败：{error}")))?;
-        let records = String::from_utf8(output)
-            .map_err(|_| ExtractorError::BadOutput("提取输出不是合法 UTF-8".to_string()))?;
-
-        // 组件级计量读数（E-A3）：fuel 消耗 + 线性内存峰值。
+        // trap 前盘点：OutOfFuel 时 remaining 通常为 0，消耗即等于整份预算；
+        // 非 fuel 类失败同样带回已烧掉的量，绝不再返回 0 冒充「没有消耗」。
         let fuel_consumed = store
             .get_fuel()
             .map(|remaining| self.limits.fuel_limit.saturating_sub(remaining))
             .unwrap_or(self.limits.fuel_limit);
-        let usage = WasmUsage { fuel_consumed, memory_bytes: memory_size as u64 };
+        let usage = WasmUsage { fuel_consumed, memory_bytes };
         let _ = start; // 墙钟由桥接层用线程 CPU 口径注入（诚实标注见 meter.rs）
-        Ok((records, usage))
+        (result, usage)
+    }
+
+    /// 在已设好 fuel 的 `Store` 内执行完整调用链；恒返回内存读数（失败亦返回当前峰值）。
+    fn execute(
+        &self,
+        store: &mut Store<StoreData>,
+        dom_json: &str,
+    ) -> (Result<String, ExtractorError>, u64) {
+        let mut memory_bytes = 0u64;
+        let outcome = (|| -> Result<String, ExtractorError> {
+            // Linker 只定义白名单项（§5.6）：加载期已核对 + 实例化期兜底。
+            let mut linker: Linker<StoreData> = Linker::new(&self.engine);
+            let clock = self.clock.clone();
+            linker
+                .func_wrap(CLOCK_MODULE, CLOCK_FUNC, move |_caller: Caller<'_, StoreData>| -> i64 {
+                    clock()
+                })
+                .map_err(|error| {
+                    ExtractorError::InvalidAbi(format!("白名单宿主接口定义失败：{error}"))
+                })?;
+
+            let pre = linker
+                .instantiate(&mut *store, &self.module)
+                .map_err(|error| ExtractorError::Trap(format!("组件实例化失败：{error}")))?;
+            // 含 start 段的组件拒绝实例化（宿主不执行未经契约声明的入口）。
+            let instance = pre.ensure_no_start(&mut *store).map_err(|error| {
+                ExtractorError::InvalidAbi(format!("组件含 start 段，拒绝实例化：{error}"))
+            })?;
+
+            let memory = instance
+                .get_memory(&*store, "memory")
+                .ok_or(ExtractorError::MissingExport("memory"))?;
+            memory_bytes = memory.data(&*store).len() as u64;
+            let alloc = instance
+                .get_typed_func::<i32, i32>(&*store, "alloc")
+                .map_err(|_| {
+                    ExtractorError::InvalidAbi(
+                        "导出「alloc」的签名不符（应为 alloc(len: i32) -> i32）".to_string(),
+                    )
+                })?;
+
+            // 写输入缓冲：alloc → 拷入（§5.6）。
+            let input = dom_json.as_bytes();
+            let in_ptr = self.map_call_error(
+                alloc.call(&mut *store, input.len() as i32),
+                "alloc",
+            )?;
+            if in_ptr < 0 {
+                return Err(ExtractorError::BadOutput(format!(
+                    "组件 alloc 返回了负地址（{in_ptr}）"
+                )));
+            }
+            memory
+                .write(&mut *store, in_ptr as usize, input)
+                .map_err(|error| ExtractorError::BadOutput(format!("写输入缓冲失败：{error}")))?;
+
+            // 调 extract（D-42）：单 i64 打包返回——高 32 位 = 输出指针、低 32 位 =
+            // 输出长度（均按 u32 语义解释）。
+            let extract = instance
+                .get_typed_func::<(i32, i32), i64>(&*store, "extract")
+                .map_err(|_| {
+                    ExtractorError::InvalidAbi(
+                        "导出「extract」签名不符（应为 extract(i32, i32) -> i64）".to_string(),
+                    )
+                })?;
+            let packed = self.map_call_error(
+                extract.call(&mut *store, (in_ptr, input.len() as i32)),
+                "extract",
+            )?;
+            let (out_ptr, out_len) = unpack_output(packed);
+
+            // 宿主读输出前做越界校验（§5.6），再读出 UTF-8 JSON。
+            // 输出长度上限沿用 §9 口径：out_len 受线性内存上限
+            // （StoreLimits.memory_limit_bytes，D-34 组件级）天然约束，
+            // 越界一律拒绝，不再另设限额。
+            // out_len == 0 表示空输出（组件没有产出记录）。
+            memory_bytes = memory.data(&*store).len() as u64;
+            let out_len = out_len as usize;
+            let out_ptr = out_ptr as usize;
+            if out_len > 0 && out_ptr.saturating_add(out_len) > memory_bytes as usize {
+                return Err(ExtractorError::BadOutput(format!(
+                    "输出缓冲越界（out_ptr={out_ptr}, out_len={out_len}, 内存大小={memory_bytes}）"
+                )));
+            }
+            let mut output = vec![0u8; out_len];
+            memory
+                .read(&*store, out_ptr, &mut output)
+                .map_err(|error| ExtractorError::BadOutput(format!("读输出缓冲失败：{error}")))?;
+            String::from_utf8(output)
+                .map_err(|_| ExtractorError::BadOutput("提取输出不是合法 UTF-8".to_string()))
+        })();
+        (outcome, memory_bytes)
     }
 
     /// 调用错误映射：fuel 耗尽 / 内存超限 → [`ExtractorError::Limit`]（D-34

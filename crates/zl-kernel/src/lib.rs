@@ -34,7 +34,7 @@ pub mod wasm_bridge;
 pub use events::KernelEvent;
 pub use headless::{HeadlessOutcome, HeadlessRenderer, VisualRequest};
 // M7 批次 C：快照入知识库的桥接器。
-pub use kb_bridge::KbBridge;
+pub use kb_bridge::{KbAccess, KbBridge};
 pub use kernel::{Kernel, KernelConfig, KernelError, TaskFilter, TaskSummary, TaskView};
 pub use loader::{resolve_url, DocumentLoader, LoadError, LoadedDocument};
 // M6：脚本会话对外只暴露状态与事件缓冲，内核侧不出现引擎类型。

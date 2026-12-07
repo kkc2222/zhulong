@@ -2,8 +2,8 @@
 //!
 //! 职责：
 //! 1. **挂载与加载**：任务携带 [`ExtractorBinding`] 时在语义步末加载并校验
-//!    组件（导入面白名单 + 导出契约，zl-wasm）；加载期拒绝（越权导入 /
-//!    契约不符）→ 时间线 `category="wasm_denied"`（E-A2）。
+//!    组件（导入面白名单 + 导出契约，zl-wasm）；越权导入拒绝 → 时间线
+//!    `category="wasm_denied"`（E-A2），契约/输出校验失败 → `wasm_extract`。
 //! 2. **执行提取**：`dom_json` 进、`records_json` 出（D-42：单 i64 打包
 //!    返回）；fuel / 内存超限 → `category="wasm_meter"`，**本次提取失败但
 //!    任务不必然失败**（提取器是可选增强，D-34 组件级）；记录不合规
@@ -96,15 +96,19 @@ pub fn run_for_task(
     // 宿主同线程），墙钟 = 实测耗时；组件级 fuel/内存读数另行如实记录。
     let cpu_before = zl_platform::quota::thread_cpu_time();
     let wall_before = Instant::now();
-    let records_json = match load_and_extract(&binding, dom_json, clock) {
+    // 失败也带回 trap 前组件级读数：先入 meter，再由事件如实写出（§5.10）。
+    let (extract_result, usage) = load_and_extract(&binding, dom_json, clock);
+    usage_meter.record(usage);
+    let records_json = match extract_result {
         Err(error) => {
             record_meter(&mut usage_meter, cpu_before, wall_before);
             let category = match &error {
-                // 加载期拒绝（白名单外导入 / 契约不符）与执行期越权同源。
+                // 只有越权授权拒绝（D-33/E-A2）才写 wasm_denied。
                 ExtractorError::DeniedImport { .. } => "wasm_denied",
                 // fuel / 内存超限（D-34 组件级；Task 不必然失败）。
                 ExtractorError::Limit(_) => "wasm_meter",
-                _ => "wasm_denied",
+                // 契约不符、执行 trap、输出校验失败（含非 UTF-8）均属提取阶段。
+                _ => "wasm_extract",
             };
             push_event(
                 kernel,
@@ -115,14 +119,21 @@ pub fn run_for_task(
                     data.insert("component", Value::String(binding.name.clone()));
                     data.insert("version", Value::String(binding.version.clone()));
                     data.insert("reason", Value::String(error.to_string()));
+                    data.insert(
+                        "fuel_consumed",
+                        Value::Int(usage_meter.usage().fuel_consumed as i64),
+                    );
+                    data.insert(
+                        "memory_bytes",
+                        Value::Int(usage_meter.usage().memory_bytes as i64),
+                    );
                 },
                 now,
             );
             fold_usage(kernel, id, &usage_meter);
             return Vec::new();
         }
-        Ok((records_json, usage)) => {
-            usage_meter.record(usage);
+        Ok(records_json) => {
             record_meter(&mut usage_meter, cpu_before, wall_before);
             records_json
         }
@@ -181,15 +192,19 @@ pub fn run_for_task(
     }
 }
 
-/// 加载组件并执行一次提取；返回 `(records_json, 组件级计量读数)`。
+/// 加载组件并执行一次提取；失败也带回 trap 前计量读数（§5.10）。
 fn load_and_extract(
     binding: &ExtractorBinding,
     dom_json: &str,
     clock: ClockFn,
-) -> Result<(String, zl_wasm::WasmUsage), ExtractorError> {
-    let mut extractor = WasmExtractor::load(binding, default_limits())?.with_clock(clock);
-    let records = extractor.extract(dom_json)?;
-    Ok((records, extractor.usage()))
+) -> (Result<String, ExtractorError>, zl_wasm::WasmUsage) {
+    let mut extractor = match WasmExtractor::load(binding, default_limits()) {
+        Ok(extractor) => extractor.with_clock(clock),
+        Err(error) => return (Err(error), zl_wasm::WasmUsage::default()),
+    };
+    let result = extractor.extract(dom_json);
+    let usage = extractor.usage();
+    (result, usage)
 }
 
 /// 把线程 CPU 读数与墙钟实测写入计量器（E-A3 主口径）。

@@ -26,14 +26,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: 安装 Rust 工具链
         uses: dtolnay/rust-toolchain@stable
-      - name: 校验依赖树只有自家 crate
-        # 本项目零第三方依赖：Cargo.lock 里每个包都必须是 workspace 内部成员。
-        # 这里只给出作业口径；严格的白名单以 cargo metadata / cargo tree 输出为准。
-        run: |
-          set -e
-          echo "检查 Cargo.lock 是否引入第三方来源包"
-          if grep -q '^source = ' Cargo.lock; then
-            echo "发现第三方来源依赖，规则 ③ 失败"
-            exit 1
-          fi
-          echo "规则 ③ 通过：Cargo.lock 无第三方来源"
+      - name: 校验 Cargo.lock 第三方来源仅落在 wasmi 闭包内
+        # 检查实现（唯一事实来源）：crates/zl-platform/tests/deps_allowlist.rs。
+        # 白名单显式列出 cargo tree -p wasmi --target all 的闭包；闭包外包一律失败。
+        run: cargo test --offline -p zl-platform --test deps_allowlist

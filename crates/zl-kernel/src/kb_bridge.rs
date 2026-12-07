@@ -17,25 +17,81 @@ use zl_task::{DocId, TaskId};
 
 use crate::kernel::{Kernel, KernelError};
 
+/// 知识库桥接器的访问形态（P0-1：读写授权按操作拆分，互不越权）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KbAccess {
+    /// 只读：`Capability::KbRead`（kb.query / kb.export）。
+    Read,
+    /// 只写：`Capability::KbWrite`（kb.insert / kb.update / kb.delete）。
+    Write,
+}
+
+impl KbAccess {
+    /// 映射为 `Kernel::kb_authorize` 的 `write` 参数。
+    fn is_write(self) -> bool {
+        matches!(self, KbAccess::Write)
+    }
+
+    /// 中文标签，供越权拒绝文案使用。
+    fn label(self) -> &'static str {
+        match self {
+            KbAccess::Read => "读取知识库",
+            KbAccess::Write => "写入知识库",
+        }
+    }
+}
+
 /// 快照到知识库的桥接器。
 pub struct KbBridge<'a> {
     kernel: &'a mut Kernel,
     who: PrincipalId,
     namespace: String,
     data_root: PathBuf,
+    /// 本桥接器构造时校验过的访问形态（不隐式放宽）。
+    access: KbAccess,
 }
 
 impl<'a> KbBridge<'a> {
-    /// 构造桥接器：校验命名空间、校验读取能力、解析数据根。
-    pub fn new(kernel: &'a mut Kernel, who: PrincipalId, namespace: &str) -> Result<KbBridge<'a>, KernelError> {
+    /// 构造桥接器：校验命名空间、按访问形态校验能力、解析数据根。
+    ///
+    /// 读方法（query/export）用 [`KbAccess::Read`]，写方法（insert/update/
+    /// delete）用 [`KbAccess::Write`]；只写令牌不再被强加读取能力（P0-1）。
+    pub fn new_with_access(
+        kernel: &'a mut Kernel,
+        who: PrincipalId,
+        namespace: &str,
+        access: KbAccess,
+    ) -> Result<KbBridge<'a>, KernelError> {
         if !valid_name(namespace) {
             return Err(KernelError::Io(format!(
                 "命名空间「{namespace}」含有不允许的字符；只接受字母、数字、下划线、连字符与汉字"
             )));
         }
-        kernel.kb_authorize(who, false)?;
+        kernel.kb_authorize(who, access.is_write())?;
         let data_root = resolve_data_root(kernel)?;
-        Ok(KbBridge { kernel, who, namespace: namespace.to_string(), data_root })
+        Ok(KbBridge { kernel, who, namespace: namespace.to_string(), data_root, access })
+    }
+
+    /// 旧签名保留：等价于 `KbAccess::Read`，M7 桥接路径语义不变。
+    pub fn new(
+        kernel: &'a mut Kernel,
+        who: PrincipalId,
+        namespace: &str,
+    ) -> Result<KbBridge<'a>, KernelError> {
+        Self::new_with_access(kernel, who, namespace, KbAccess::Read)
+    }
+
+    /// 要求当前桥接器具备 `required` 形态；不满足则拒绝，绝不隐式放宽。
+    fn require_access(&self, required: KbAccess) -> Result<(), KernelError> {
+        if self.access == required {
+            Ok(())
+        } else {
+            Err(KernelError::Permission(format!(
+                "当前知识库桥接仅具备「{}」授权，不能执行「{}」操作",
+                self.access.label(),
+                required.label()
+            )))
+        }
     }
 
     /// 当前命名空间名。
@@ -123,6 +179,7 @@ impl<'a> KbBridge<'a> {
 
     /// 条件查询当前命名空间（kb.query）。只读；写权限不再校验。
     pub fn query_records(&self, query: &Query) -> Result<Vec<Record>, KernelError> {
+        self.require_access(KbAccess::Read)?;
         let kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
             .map_err(map_kb_error)?;
         Ok(kb.query(query))
@@ -134,6 +191,7 @@ impl<'a> KbBridge<'a> {
     /// 同名 schema 版本冲突时按 H07-a 返回 [`KbError::SchemaConflict`]，
     /// 由 dispatch 映射为 `E_CONFLICT`（D-36）。
     pub fn insert_raw(&mut self, schema: &Schema, input: RecordInput) -> Result<RecordId, KernelError> {
+        self.require_access(KbAccess::Write)?;
         self.kernel.kb_authorize(self.who, true)?;
         let mut kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
             .map_err(map_kb_error)?;
@@ -142,6 +200,7 @@ impl<'a> KbBridge<'a> {
 
     /// 按编号更新当前命名空间的一条记录（kb.update）；补丁不换版本。
     pub fn update_record(&mut self, id: RecordId, patch: Value) -> Result<(), KernelError> {
+        self.require_access(KbAccess::Write)?;
         self.kernel.kb_authorize(self.who, true)?;
         let mut kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
             .map_err(map_kb_error)?;
@@ -150,6 +209,7 @@ impl<'a> KbBridge<'a> {
 
     /// 按编号删除当前命名空间的一条记录（kb.delete）：只追加墓碑。
     pub fn delete_record(&mut self, id: RecordId) -> Result<(), KernelError> {
+        self.require_access(KbAccess::Write)?;
         self.kernel.kb_authorize(self.who, true)?;
         let mut kb = KnowledgeBase::open(&self.data_root, self.who, &self.namespace)
             .map_err(map_kb_error)?;
@@ -159,6 +219,7 @@ impl<'a> KbBridge<'a> {
     /// 全量导出当前命名空间到 `<数据根>/exports/kb/<命名空间>.jsonl`，
     /// 返回（文件路径，导出条数）（kb.export）。
     pub fn export_jsonl(&self) -> Result<(PathBuf, usize), KernelError> {
+        self.require_access(KbAccess::Read)?;
         let directory = self.data_root.join("exports").join("kb");
         create_dir_all(&directory).map_err(|error| {
             KernelError::Io(format!("无法创建导出目录 {}：{error}", directory.display()))
@@ -225,7 +286,7 @@ impl Kernel {
         if let Some(value) = limit {
             query = query.with_limit(value);
         }
-        let bridge = KbBridge::new(self, who, namespace)?;
+        let bridge = KbBridge::new_with_access(self, who, namespace, KbAccess::Read)?;
         bridge.query_records(&query)
     }
 
@@ -258,7 +319,7 @@ impl Kernel {
             time_ms: None,
             confidence: None,
         };
-        let mut bridge = KbBridge::new(self, who, namespace)?;
+        let mut bridge = KbBridge::new_with_access(self, who, namespace, KbAccess::Write)?;
         let id = bridge.insert_raw(&schema, input)?;
         Ok(id.0)
     }
@@ -271,20 +332,20 @@ impl Kernel {
         record: u64,
         patch: Value,
     ) -> Result<(), KernelError> {
-        let mut bridge = KbBridge::new(self, who, namespace)?;
+        let mut bridge = KbBridge::new_with_access(self, who, namespace, KbAccess::Write)?;
         bridge.update_record(RecordId(record), patch)
     }
 
     /// 按编号删除知识库记录（kb.delete）：只追加墓碑，不物理删除。
     pub fn kb_delete(&mut self, who: PrincipalId, namespace: &str, record: u64) -> Result<(), KernelError> {
-        let mut bridge = KbBridge::new(self, who, namespace)?;
+        let mut bridge = KbBridge::new_with_access(self, who, namespace, KbAccess::Write)?;
         bridge.delete_record(RecordId(record))
     }
 
     /// 全量导出知识库命名空间到 `<数据根>/exports/kb/<命名空间>.jsonl`（kb.export），
     /// 返回（文件路径，导出条数）。
     pub fn kb_export_jsonl(&mut self, who: PrincipalId, namespace: &str) -> Result<(PathBuf, usize), KernelError> {
-        let bridge = KbBridge::new(self, who, namespace)?;
+        let bridge = KbBridge::new_with_access(self, who, namespace, KbAccess::Read)?;
         bridge.export_jsonl()
     }
 }

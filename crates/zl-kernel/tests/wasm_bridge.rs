@@ -132,6 +132,29 @@ fn 越权导入组件提取失败并写_wasm_denied_事件() {
 }
 
 #[test]
+fn 输出校验失败归_wasm_extract_不再误记_wasm_denied() {
+    let mut kernel = kernel();
+    let id = semantic_task(&mut kernel, "伪造输出长度");
+    kernel
+        .attach_document(PrincipalId::HUMAN, id, "https://example.test/bad-output", PLAIN.as_bytes())
+        .expect("应当能挂载文档");
+    // 夹具伪造 out_len = u32::MAX：宿主越界校验拒绝，属提取输出校验失败。
+    let binding = binding("evil-out-len", "1.0.0", "qa_evil_out_len.wasm", "fare_rules");
+    wasm_bridge::mount_extractor(&mut kernel, id, binding).expect("挂载应当成功");
+    run_one_step(&mut kernel, id);
+
+    assert!(
+        events_of(&kernel, id, "wasm_denied").is_empty(),
+        "wasm_denied 只承载越权授权拒绝，不得混入输出校验失败"
+    );
+    let events = events_of(&kernel, id, "wasm_extract");
+    assert_eq!(events.len(), 1, "实际：{events:?}");
+    assert_eq!(events[0].get("ok").and_then(Value::as_bool), Some(false));
+    let reason = events[0].get("reason").and_then(Value::as_str).unwrap_or("");
+    assert!(reason.contains("越界"), "拒绝原因应指向输出越界：{reason}");
+}
+
+#[test]
 fn 死循环组件_fuel_耗尽写_wasm_meter_且任务不失败() {
     let mut kernel = kernel();
     let id = semantic_task(&mut kernel, "死循环组件");
@@ -146,6 +169,11 @@ fn 死循环组件_fuel_耗尽写_wasm_meter_且任务不失败() {
     assert_eq!(events.len(), 1, "应当有一条 wasm_meter：{events:?}");
     let reason = events[0].get("reason").and_then(Value::as_str).unwrap_or("");
     assert!(reason.contains("fuel"), "应当指出 fuel 耗尽：{reason}");
+    // §5.10：超限事件必须带「超限项 + 消耗值」，失败路径不能记 0。
+    assert!(
+        events[0].get("fuel_consumed").and_then(Value::as_i64).unwrap_or(0) > 0,
+        "fuel 烧干事件应带非零消耗值：{events:?}"
+    );
     // D-34：组件级超限不必然失败任务——快照照常产出（其余分组不受影响）。
     let events_extract = events_of(&kernel, id, "SemanticExtract");
     assert_eq!(events_extract.len(), 1, "语义快照事件照常");

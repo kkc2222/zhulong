@@ -112,12 +112,15 @@ impl WasmExtractor {
     /// 白名单宿主接口（只读时钟）在组件运行期间可用；fuel / 内存超限
     /// → trap → [`ExtractorError::Limit`]（D-34 组件级，任务不必然失败）。
     pub fn extract(&mut self, dom_json: &str) -> Result<String, ExtractorError> {
-        let (records, usage) = self.inner.run(dom_json)?;
+        // 失败也更新：fuel 烧干 / 输出校验失败的 trap 前读数必须留给桥接层，
+        // 否则 wasm_meter 事件只能记 0（设计 §5.10「超限项 + 消耗值」）。
+        let (result, usage) = self.inner.run(dom_json);
         self.last_usage = usage;
-        Ok(records)
+        result
     }
 
     /// 最近一次提取的计量读数（fuel 消耗、线性内存峰值），供 Task 级折算（E-A3）。
+    /// 提取失败时返回 trap 前 last-known 读数，而非默认零值。
     pub fn usage(&self) -> WasmUsage {
         self.last_usage
     }
