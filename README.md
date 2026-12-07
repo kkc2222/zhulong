@@ -3,7 +3,7 @@
 一个用 Rust 从零编写的浏览器渲染内核。目标是**用更少的复杂度做出更安全、更容易看懂的内核**，
 而不是在现有内核上打补丁。
 
-> 当前状态：**M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项；M6 引擎本体与 M7 远端模型客户端待批准/排期）。
+> 当前状态：**M0–M8 与 M6B 全部完成**（均 QA `ROUTE: NoOne` 结项；M7 远端模型客户端等按需排期）。
 > 完整渲染流水线、带工具栏与历史栈的最小浏览器窗口、自研 TrueType/CFF 文本引擎、
 > HTTP/1.1 客户端与按主体隔离的网络上下文（Cookie / 缓存 / HSTS / 重定向）、GB18030/GBK 解码、
 > Windows SChannel TLS 后端、无窗口 headless 降级、跨平台静态护栏，以及
@@ -14,8 +14,10 @@
 > 引擎两层化（`StyledDocument`）、任务 Document / 就绪队列 / 配额 / 步执行器、
 > 任务内核与 Headless / 多窗口 / CLI `task` 六子命令 / 任务中心 / 模式切换。
 > M6 已落地：脚本独立进程 + 自研 13 字节帧 IPC（`zl-ipc`）、可注入 `ScriptEngine` trait + 诚实桩（`zl-js`）、
-> Web API 绑定与 R-L1-a 布局依赖标注（`zl-webapi`）、脚本宿主进程（`zhulong-script`）、崩溃隔离；
-> 当前仅 `stub|fake` 实现，不执行真实 JavaScript，引擎选型待用户批准。
+> Web API 绑定与 R-L1-a 布局依赖标注（`zl-webapi`）、脚本宿主进程（`zhulong-script`）、崩溃隔离。
+> M6B 已落地：**Boa 0.22 真实 JS 引擎**（`zl-js-boa`，`boa_engine =0.22.0` 为第二枚获批第三方闭包）——
+> `--engine boa` 执行真实 JavaScript；页面内联 `<script>` 按文档顺序自动执行、单段失败隔离、
+> 可写回内核 DOM；`--no-js` 一键关闭；兼容冒烟与耗时基线已落盘。
 > M7 已落地：自研语义快照与规则提取（`zl-semantic`）、`render_need` 升级规则与 Semantic 执行器、
 > 模型注入闸门（`NoModel` 默认，不接真实大模型）、按主体隔离的追加式知识库（`zl-kb`）、
 > 任务中心语义面板与 `zhulong kb query/export`；语义模式默认跳过布局与绘制。
@@ -68,7 +70,7 @@ target/release/zhulong kb migrate <命名空间>
 运行测试：`cargo test --workspace --offline`（含 6 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手等）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 2123 通过 / 0 失败 / 6 忽略（运行时实测，三方独立求和一致；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 2145 通过 / 0 失败 / 6 忽略（运行时实测，工程师与 QA 独立求和一致；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -162,6 +164,12 @@ M8 新增三个 crate：`zl-api`（方法表宏 + 唯一分发 + 内存令牌 + 
 `zl-kernel` 增加 API 门面与 Wasm 桥接、`zl-netctx` 增加导出/导入/事件日志、`zl-kb` 增加 schema 冲突拒绝与迁移钩子签名，
 `zhulong` 增加 `api` 与 `kb migrate` 子命令。共 29 个自有 crate，`Cargo.lock` `source =` 41 行全部落在 wasmi 闭包内。
 
+M6B 新增 crate：`zl-js-boa`（Boa 0.22 宿主：`ScriptEngine` 九方法、thread_local + `Rc<RefCell>` 零 unsafe 宿主回调桥接、
+GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——**`boa_engine =0.22.0` 是第二枚获用户批准的第三方闭包，仅限 `zl-js-boa`**；
+`zl-html` 增加 `script_sources` 脚本收集，`zl-webapi` 的 `appendChild` 改走 `Dom.Set` 真实写 DOM（签名不变），
+`zl-kernel` 增加 `DomSet` 分支与脚本时间线，`zhulong` 增加 `open --engine boa` 与 `--no-js`。
+共 30 个自有 crate，`Cargo.lock` `source =` 157 行全部落在 wasmi ∪ boa 双闭包内（逐包名显式清单 + 假包负例护栏）。
+
 依赖方向严格单向：下层对上层一无所知。文本引擎通过 trait 注入，布局与绘制只认 `TextEngine`，
 所以点阵字体、TrueType 与 CFF 引擎可以互换，将来换别的解析器也不需要改布局代码。
 
@@ -213,7 +221,7 @@ M8 新增三个 crate：`zl-api`（方法表宏 + 唯一分发 + 内存令牌 + 
   多窗口与任务中心 HTML 视图。任务终止与内存上限只在阶段边界检查，无进程级硬顶
 - **脚本骨架（M6）**：脚本在独立进程运行（`zhulong-script`），与内核经自研 13 字节帧 IPC 协议
   （`zl-ipc`：小端头 + UTF-8 JSON 控制负载 + 二进制大块，`zhulong ipc --trace` 可打印帧）；
-  `ScriptEngine` trait 可注入（`zl-js`：`eval/call/define_global/...`，当前仅 `stub|fake`，
+  `ScriptEngine` trait 可注入（`zl-js`：`eval/call/define_global/...`，`stub|fake|boa` 三实现可选，
   桩对未知 JS 明确报 `UnsupportedByStub`，绝不静默假成功）；
   Web API 绑定层（`zl-webapi`）强制元数据：每个 API 必须声明 `needs`（是否需要布局）/`effect`（副作用）
   /`caps`（能力），`zhulong webapi --list` 可查；R-L1-a 布局依赖全名单标注，几何调用
@@ -276,9 +284,10 @@ M8 新增三个 crate：`zl-api`（方法表宏 + 唯一分发 + 内存令牌 + 
 
 ## 已知限制
 
-- **没有 JavaScript；网络只到「能加载页面」这一层**。M6 已搭好脚本通路（独立进程 + IPC + trait + 绑定骨架），
-  但引擎本体待用户批准依赖后接入，当前仅 `stub|fake` 桩实现，**不执行真实 JavaScript**；
-  页面 `<script>` 标签仍不会被执行。`zhulong open` 接受
+- **JavaScript 为有限 v1；网络只到「能加载页面」这一层**。M6B 已接入 Boa 0.22：`--engine boa` 执行真实 JS，
+  页面**内联** `<script>` 按文档顺序自动执行、单段失败隔离、可写回内核 DOM，`--no-js` 一键关闭。
+  边界：外部脚本 `src` 只识别不执行（P1）；`async` 忽略、`defer` 与内联同义；无 `DOMContentLoaded`/`load` 事件；
+  不承诺 Test262 全量与重框架页面流畅（**未复测第三方基准**）。`zhulong open` 接受
   `http(s)://` 与 `file://` 地址，两种协议均已实测可访问公网。HTTPS 用 Windows
   SChannel 系统信任链校验服务器证书；非 Windows 平台明确报 `Unsupported`
   （与「请求失败」分开）。HTTP 客户端 v1 不支持代理，也不支持 keep-alive
@@ -330,13 +339,13 @@ M8 新增三个 crate：`zl-api`（方法表宏 + 唯一分发 + 内存令牌 + 
     以及审批人鉴权（内核在 `decide()` 前校验 `SideEffect` 能力，无权主体零副作用）。
   设计见 `docs/05-m5-design.md`（v1.3 + D-14），批次 A 结论见 `docs/06-m5-batch-a-signoff.md`。
   **剩余边界**：任务终止与内存只有阶段边界保证（1 秒终止只对阶段边界成立，无进程级内存硬顶）。
-- **M6 脚本**（骨架已完成，2026-12-03，基线 1780 / 0 / 6，QA Round 2 `ROUTE: NoOne`）：
-  用户裁定「先搭骨架，引擎延后」。已交付：脚本独立进程 + 自研 13 字节帧 IPC（`zl-ipc`）、
-  可注入 `ScriptEngine` trait + 诚实桩（`zl-js`）、Web API 绑定与 R-L1-a 布局依赖标注（`zl-webapi`）、
-  脚本宿主 `zhulong-script`、崩溃隔离与 Job Object 降级、`zhulong ipc --trace` / `webapi --list`。
-  设计见 `docs/09-m6-design.md`（含 D-15~D-18 裁定），PRD 见 `docs/08-m6-prd.md`。
-  **待批准**：JS 引擎本体（Boa / QuickJS / 自研三选一）= M6-19（P2），须逐项批准依赖后接入，
-  届时页面 `<script>` 执行（M6-20）与引擎兼容性冒烟（M6-21）随之解锁。
+- **M6 脚本**（骨架 2026-12-03，基线 1780 / 0 / 6，QA Round 2 `ROUTE: NoOne`；**引擎接入 M6B 2026-12-07 完成**，基线 2145 / 0 / 6，QA Round 1 `ROUTE: NoOne`）：
+  骨架交付：脚本独立进程 + 自研 13 字节帧 IPC（`zl-ipc`）、可注入 `ScriptEngine` trait + 诚实桩（`zl-js`）、
+  Web API 绑定与 R-L1-a 布局依赖标注（`zl-webapi`）、脚本宿主 `zhulong-script`、崩溃隔离与 Job Object 降级、
+  `zhulong ipc --trace` / `webapi --list`。骨架设计见 `docs/09-m6-design.md`（含 D-15~D-18 裁定），PRD 见 `docs/08-m6-prd.md`。
+  M6B 交付（用户批准 Boa 0.22）：`zl-js-boa` 适配器（`--engine boa`）、页面内联 `<script>` 自动执行（M6-20）、
+  兼容冒烟与耗时基线（M6-21）、`--no-js`；PRD 见 `docs/14-m6b-prd.md`（U-M6B-1~3），设计见 `docs/15-m6b-design.md`（D-43~D-53）。
+  **未做**：外部脚本 `src` 真实加载（M6-20-e，P1）、句柄/启动优化（M6-19-e，P1）、真实 `async` 并发与严格 `defer`（M6-20-f，P2）。
 - **M7 语义**（已完成，2026-12-05，基线 1912 / 0 / 6，QA Round 1 抓 5 缺陷修复后 Round 2 `ROUTE: NoOne`）：
   语义快照 v1 与 DOM 路径互转（`zl-semantic`）、八组规则提取与模板、模型闸门（`NoModel` 默认）、
   `render_need` 八规则与 Semantic 执行器、人机接管、追加式知识库（`zl-kb`）、面板与 `zhulong kb query/export`。
