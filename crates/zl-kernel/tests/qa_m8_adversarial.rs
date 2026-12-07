@@ -120,6 +120,11 @@ fn qa_越权导入组件写_wasm_denied_事件且携带组件定位() {
     assert_eq!(events[0].get("version").and_then(Value::as_str), Some("0.9.9"));
     let reason = events[0].get("reason").and_then(Value::as_str).unwrap_or("");
     assert!(reason.contains("kb_read"), "拒绝原因应定位到导入项：{reason}");
+    // 越权导入属授权拒绝：不得混入提取阶段事件。
+    assert!(
+        events_of(&kernel, id, "wasm_extract").is_empty(),
+        "越权导入应只写 wasm_denied：{events:?}"
+    );
     // D-34：加载期拒绝不影响任务——任务仍在正常状态。
     assert_eq!(kernel.task(id).unwrap().state, TaskState::Running);
 }
@@ -140,6 +145,12 @@ fn qa_死循环组件_fuel_烧干写_wasm_meter_任务不失败快照照常() {
     assert_eq!(events.len(), 1, "实际：{events:?}");
     let reason = events[0].get("reason").and_then(Value::as_str).unwrap_or("");
     assert!(reason.contains("fuel"), "应指出 fuel 耗尽：{reason}");
+    // 必修 2 独立回归：失败事件的读数必须是 trap 前 last-known，不得为 0。
+    assert!(
+        event_int(&events[0], "fuel_consumed") > 0,
+        "wasm_meter 事件须带非零 fuel 消耗（§5.10）：{:?}",
+        events[0]
+    );
     // Task 不必然失败：快照其余分组照常产出。
     assert!(kernel.semantic_snapshot(id, doc).is_some(), "语义快照应照常");
     assert_eq!(kernel.task(id).unwrap().state, TaskState::Running, "任务不得失败");
@@ -218,6 +229,30 @@ fn qa_输出不是合法_json_整批拒绝() {
     assert_eq!(events[0].get("ok").and_then(Value::as_bool), Some(false));
     let reason = events[0].get("reason").and_then(Value::as_str).unwrap_or("");
     assert!(reason.contains("JSON"), "应报输出不是合法 JSON：{reason}");
+}
+
+#[test]
+fn qa_非UTF8输出归_wasm_extract_且_wasm_denied为零() {
+    let mut kernel = kernel();
+    let id = semantic_task(&mut kernel, "QA 非法 UTF-8");
+    kernel
+        .attach_document(PrincipalId::HUMAN, id, "https://qa.example.test/badutf8", PLAIN.as_bytes())
+        .expect("应当能挂载文档");
+    wasm_bridge::mount_extractor(&mut kernel, id, binding("qa_bad_utf8.wasm", "qa_probe"))
+        .expect("挂载应当成功");
+    run_one_step(&mut kernel, id);
+
+    let extract = events_of(&kernel, id, "wasm_extract");
+    assert_eq!(extract.len(), 1, "输出解码失败应归 wasm_extract：{extract:?}");
+    assert_eq!(extract[0].get("ok").and_then(Value::as_bool), Some(false));
+    let reason = extract[0].get("reason").and_then(Value::as_str).unwrap_or("");
+    assert!(reason.contains("UTF-8"), "拒绝原因应指向输出解码：{reason}");
+    // 裁定：wasm_denied 只承载越权授权拒绝，输出校验失败不得占用该类别。
+    assert!(
+        events_of(&kernel, id, "wasm_denied").is_empty(),
+        "非 UTF-8 属提取阶段失败，不是授权拒绝"
+    );
+    assert_eq!(kernel.task(id).unwrap().state, TaskState::Running);
 }
 
 #[test]

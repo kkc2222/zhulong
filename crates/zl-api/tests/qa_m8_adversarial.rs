@@ -256,7 +256,6 @@ fn qa_作用域矩阵_无作用域令牌对一切方法_E_NO_SCOPE() {
 }
 
 #[test]
-#[ignore = "Round 1 源码缺陷（P0-1）：kb:write-only 令牌调 kb.insert/update/delete 被拒。根因：KbBridge::new 无条件校验 KbRead（crates/zl-kernel/src/kb_bridge.rs:36），而方法表声明 kb.insert 仅需 kb:write（crates/zl-api/src/methods.rs）。复现：cargo test -p zl-api --test qa_m8_adversarial qa_作用域矩阵 -- --ignored 或去掉本 #[ignore]。待工程师拆分读写授权后移除本行。"]
 fn qa_作用域矩阵_kb读写分离_互不越权() {
     // kb:read 只读令牌：query 放行、insert 拒绝。
     let (mut kernel, _r, reader, _root) = setup(&["auth", "kb:read"], "只读");
@@ -265,20 +264,45 @@ fn qa_作用域矩阵_kb读写分离_互不越权() {
     let error = dispatch(&mut kernel, reader, "kb.insert",
         object(&[("namespace", s("矩阵")), ("schema", s("qa矩阵")), ("fields", fields.clone())]))
         .unwrap_err();
-    assert_eq!(error.code, ApiErrorCode::NoScope);
-    // 查询不存在的命名空间也不该因为作用域被拒（这里只验作用域语义放行）。
+    assert_eq!(error.code, ApiErrorCode::NoScope, "只读令牌不得插入");
+    // 只写三方法（update/delete）对只读令牌同样拒绝。
+    let error = dispatch(&mut kernel, reader, "kb.update",
+        object(&[("namespace", s("矩阵")), ("record_id", s("R-不存在")),
+                 ("fields", object(&[("qa字段", s("改"))]))]))
+        .unwrap_err();
+    assert_eq!(error.code, ApiErrorCode::NoScope, "只读令牌不得更新");
+    let error = dispatch(&mut kernel, reader, "kb.delete",
+        object(&[("namespace", s("矩阵")), ("record_id", s("R-不存在"))]))
+        .unwrap_err();
+    assert_eq!(error.code, ApiErrorCode::NoScope, "只读令牌不得删除");
+    // 查询路径不应因为作用域被拒（这里只验作用域语义放行）。
     let outcome = dispatch(&mut kernel, reader, "kb.query", object(&[("namespace", s("矩阵"))]));
     assert!(outcome.is_ok(), "kb:read 令牌应当能查询：{outcome:?}");
 
-    // kb:write 只写令牌：insert 放行、query 拒绝。
+    // kb:write 只写令牌：insert/update/delete 放行、query 拒绝。
     let (mut kernel2, _r2, writer, _root2) = setup(&["auth", "kb:write"], "只写");
     let inserted = dispatch(&mut kernel2, writer, "kb.insert",
         object(&[("namespace", s("矩阵2")), ("schema", s("qa矩阵")), ("fields", fields)]))
         .expect("只写令牌应当能插入");
-    assert!(inserted.get("record_id").is_some());
+    let record_id = inserted
+        .get("record_id")
+        .and_then(Value::as_str)
+        .expect("插入结果应带 record_id")
+        .to_string();
+    let updated = dispatch(&mut kernel2, writer, "kb.update",
+        object(&[("namespace", s("矩阵2")), ("record_id", s(&record_id)),
+                 ("fields", object(&[("qa字段", s("改"))]))]))
+        .expect("只写令牌应当能更新");
+    assert!(updated.get("updated").or_else(|| updated.get("record_id")).is_some(),
+        "更新应答应可核对：{updated:?}");
+    let deleted = dispatch(&mut kernel2, writer, "kb.delete",
+        object(&[("namespace", s("矩阵2")), ("record_id", s(&record_id))]))
+        .expect("只写令牌应当能删除");
+    assert!(deleted.get("deleted").or_else(|| deleted.get("record_id")).is_some(),
+        "删除应答应可核对：{deleted:?}");
     let error = dispatch(&mut kernel2, writer, "kb.query", object(&[("namespace", s("矩阵2"))]))
         .unwrap_err();
-    assert_eq!(error.code, ApiErrorCode::NoScope);
+    assert_eq!(error.code, ApiErrorCode::NoScope, "只写令牌不得查询");
 }
 
 #[test]

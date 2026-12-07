@@ -183,6 +183,21 @@ fn qa_伪造高位_out_ptr_负数域_i64_宿主拒绝() {
 }
 
 #[test]
+fn qa_非UTF8输出宿主解码拒绝并带非零消耗读数() {
+    let mut extractor = WasmExtractor::load(&fixture("qa_bad_utf8.wasm"), WasmLimits::default())
+        .expect("应当能加载");
+    let error = extractor.extract(DOM_JSON).unwrap_err();
+    match error {
+        ExtractorError::BadOutput(reason) => {
+            assert!(reason.contains("UTF-8"), "应报输出解码失败：{reason}");
+        }
+        other => panic!("应为 BadOutput，实际：{other}"),
+    }
+    // 非 fuel 类失败也须带回 trap 前 last-known 读数，不得默认零（§5.10）。
+    assert!(extractor.usage().fuel_consumed > 0, "失败提取应带非零 fuel 读数");
+}
+
+#[test]
 fn qa_组件内越界读写触发_trap_提取失败不_panic() {
     let mut extractor =
         WasmExtractor::load(&fixture("qa_oob_rw.wasm"), WasmLimits::default()).expect("应当能加载");
@@ -219,8 +234,15 @@ fn qa_死循环组件_fuel_烧干_读数等于预算() {
         other => panic!("应为 Limit，实际：{other}"),
     }
     // D-34 组件级口径：fuel 烧干 → 本次提取失败；Task 层行为在桥接层验证。
-    // （注：失败提取的 fuel 消耗值未随事件记录——与设计 §5.10「wasm_meter
-    // 事件携带消耗值」存在偏差，已在验收报告单列，不阻塞 D-34 判定。）
+    // 修复后读数为 trap 前 last-known：OutOfFuel 消耗等于整份预算（设计 §5.10）。
+    let usage = extractor.usage();
+    assert!(usage.fuel_consumed > 0, "fuel 烧干必须带回非零消耗读数：{usage:?}");
+    let budget = small_fuel().fuel_limit;
+    assert!(usage.fuel_consumed <= budget, "消耗不得超过预算：{usage:?}");
+    assert!(
+        usage.fuel_consumed * 10 >= budget * 9,
+        "死循环烧干时消耗应接近整份预算（wasmi trap 前可能余少量单位）：{usage:?}"
+    );
 }
 
 // ── 输出契约边界：空输出与失败提取后的复用 ─────────────────────────────────
