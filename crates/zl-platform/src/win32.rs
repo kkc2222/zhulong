@@ -19,6 +19,7 @@ use std::ptr::{null, null_mut};
 use std::time::{Duration, Instant};
 
 use super::quota::{Job, JobLimits, ProcessMemory, QuotaBackend};
+use super::text_input::CharDecoder;
 use super::traits::{EventSource, PlatformError, WindowBackend};
 use super::{Cursor, Event, Key};
 use zl_paint::Canvas;
@@ -32,6 +33,7 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
 const WM_PAINT: u32 = 0x000F;
 const WM_KEYDOWN: u32 = 0x0100;
+const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETCURSOR: u32 = 0x0020;
@@ -48,6 +50,9 @@ const PM_NOYIELD: u32 = 0x0002;
 // 虚拟键码
 const VK_ESCAPE: usize = 0x1B;
 const VK_MENU: i32 = 0x12;
+const VK_CONTROL: i32 = 0x11;
+const VK_BACK: usize = 0x08;
+const VK_RETURN: usize = 0x0D;
 const VK_LEFT: usize = 0x25;
 const VK_RIGHT: usize = 0x27;
 const VK_F5: usize = 0x74;
@@ -57,6 +62,8 @@ const VK_END: usize = 0x23;
 const VK_HOME: usize = 0x24;
 const VK_UP: usize = 0x26;
 const VK_DOWN: usize = 0x28;
+const VK_DELETE: usize = 0x2E;
+const VK_L: usize = 0x4C;
 
 const WM_SIZE_MINIMIZED: usize = 1;
 const HTCLIENT: isize = 1;
@@ -313,6 +320,8 @@ struct State {
     height: i32,
     pending: VecDeque<Event>,
     cursor: Handle,
+    /// `WM_CHAR` 码元解码器：把 UTF-16 码元流（含代理对）合并成字符。
+    decoder: CharDecoder,
 }
 
 /// 一帧的只读视图：只保存裸指针与长度，避免跨 Win32 调用持有引用。
@@ -399,6 +408,7 @@ impl WindowBackend for Window {
                 height: height as i32,
                 pending: VecDeque::new(),
                 cursor: arrow,
+                decoder: CharDecoder::new(),
             });
             SetWindowLongPtrW(handle, GWLP_USERDATA, state.as_mut() as *mut State as isize);
             ShowWindow(handle, SW_SHOW);
@@ -676,20 +686,28 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
                 0
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
-                // Alt 状态从系统队列里读，比消息参数可靠（WM_KEYDOWN 不带 Alt 位）
+                // Alt 与 Ctrl 状态从系统队列里读，比消息参数可靠（WM_KEYDOWN 不带修饰键位）
                 let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
-                let key = match (alt, w) {
-                    (true, VK_LEFT) => Some(Key::Back),
-                    (true, VK_RIGHT) => Some(Key::Forward),
-                    (true, VK_HOME) => Some(Key::HomePage),
-                    (false, VK_F5) => Some(Key::Reload),
-                    (false, VK_UP) => Some(Key::Up),
-                    (false, VK_DOWN) => Some(Key::Down),
-                    (false, VK_PRIOR) => Some(Key::PageUp),
-                    (false, VK_NEXT) => Some(Key::PageDown),
-                    (false, VK_HOME) => Some(Key::Home),
-                    (false, VK_END) => Some(Key::End),
-                    (false, VK_ESCAPE) => Some(Key::Escape),
+                let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+                let key = match (alt, ctrl, w) {
+                    (true, _, VK_LEFT) => Some(Key::Back),
+                    (true, _, VK_RIGHT) => Some(Key::Forward),
+                    (true, _, VK_HOME) => Some(Key::HomePage),
+                    // Ctrl+L：聚焦地址栏（外壳负责清空文本与预选）
+                    (false, true, VK_L) => Some(Key::FocusAddress),
+                    (false, false, VK_F5) => Some(Key::Reload),
+                    (false, false, VK_UP) => Some(Key::Up),
+                    (false, false, VK_DOWN) => Some(Key::Down),
+                    (false, false, VK_PRIOR) => Some(Key::PageUp),
+                    (false, false, VK_NEXT) => Some(Key::PageDown),
+                    (false, false, VK_HOME) => Some(Key::Home),
+                    (false, false, VK_END) => Some(Key::End),
+                    (false, false, VK_ESCAPE) => Some(Key::Escape),
+                    (false, false, VK_LEFT) => Some(Key::Left),
+                    (false, false, VK_RIGHT) => Some(Key::Right),
+                    (false, false, VK_RETURN) => Some(Key::Enter),
+                    (false, false, VK_BACK) => Some(Key::Backspace),
+                    (false, false, VK_DELETE) => Some(Key::Delete),
                     _ => None,
                 };
                 match key {
@@ -699,6 +717,15 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
                     }
                     None => DefWindowProcW(window, code, w, l),
                 }
+            }
+            WM_CHAR => {
+                // WPARAM 是一个 UTF-16 码元：BMP 字符一次到位，增补平面字符
+                // 拆成高低代理各送一次，由解码器合并；控制字符被解码器丢弃
+                // （Enter / Backspace 已在 WM_KEYDOWN 翻译，不重复）。
+                if let Some(ch) = (*state).decoder.push(w as u16) {
+                    (*state).pending.push_back(Event::Key(Key::Char(ch)));
+                }
+                0
             }
             WM_SETCURSOR => {
                 if lo(l) == HTCLIENT as i32 {

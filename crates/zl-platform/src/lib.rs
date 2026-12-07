@@ -26,12 +26,14 @@ pub mod font;
 pub mod path;
 pub mod quota;
 pub mod schannel;
+pub mod text_input;
 pub mod traits;
 pub mod window_set;
 
 pub use font::{FontLocator, SystemFontLocator};
 pub use path::{data_dir, file_url_to_path, path_to_file_url, FileUrlParts, PathError};
 pub use quota::{Job, JobLimits, JobObject, ProcessMemory, QuotaBackend, UnsupportedQuota, entropy};
+pub use text_input::CharDecoder;
 pub use traits::{EventQueue, EventSink, EventSource, PlatformError, WindowBackend};
 pub use window_set::{WindowKey, WindowSet};
 
@@ -65,6 +67,20 @@ pub enum Key {
     Back,
     /// Alt+→：前进。
     Forward,
+    /// ←（不带 Alt）：编辑地址栏时把插入符左移；页面态无动作。
+    Left,
+    /// →（不带 Alt）：编辑地址栏时把插入符右移；页面态无动作。
+    Right,
+    /// Enter：编辑地址栏时确认导航；页面态无动作。
+    Enter,
+    /// Backspace：编辑地址栏时删除插入符前一个字符；页面态无动作。
+    Backspace,
+    /// Delete：编辑地址栏时删除插入符后一个字符；页面态无动作。
+    Delete,
+    /// 键入的可打印字符（`WM_CHAR` 翻译而来，含中文与符号）。
+    Char(char),
+    /// Ctrl+L：聚焦地址栏（清空文本、插入符到行首）。
+    FocusAddress,
     /// F5：刷新。
     Reload,
     /// Alt+Home：回到首页。

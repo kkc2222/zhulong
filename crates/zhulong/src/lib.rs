@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod address_bar;
 pub mod script_runner;
 
 use std::path::{Path, PathBuf};
@@ -22,6 +23,7 @@ use zl_text::{BitmapFont, PixelSink, SharedTextEngine, TextEngine};
 // （`zhulong::FONT_CANDIDATES`、`zhulong::load_font_detailed` 等）一行都不用改。
 pub use zl_platform::font::{system_font_dirs, FONT_CANDIDATES};
 pub use zl_text::{FontLoadError, load_font_detailed};
+pub use address_bar::AddressEditor;
 
 /// 渲染背景色：白。
 pub const BACKGROUND: Color = Color::WHITE;
@@ -130,6 +132,10 @@ const BUTTON_H: f32 = 32.0;
 const BUTTON_GAP: f32 = 4.0;
 const BUTTON_LABELS: [&str; 4] = ["< 后退", "> 前进", "R 刷新", "H 首页"];
 const HISTORY_LIMIT: usize = 100;
+/// 地址栏文字与插入符的字号。
+const EDIT_FONT_SIZE: f32 = 13.0;
+/// 地址栏文字距输入框左边缘的内边距。
+const EDIT_INSET: f32 = 6.0;
 
 /// 工具栏按钮。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -395,6 +401,8 @@ pub struct BrowserShell {
     status: Option<String>,
     /// 加载 URL 用的会话；`None` 表示只支持本地文件。
     session: Option<Session>,
+    /// 地址栏编辑态；`None` 表示地址栏未聚焦。
+    editor: Option<AddressEditor>,
 }
 
 impl BrowserShell {
@@ -412,6 +420,7 @@ impl BrowserShell {
             height,
             status: None,
             session: None,
+            editor: None,
         })
     }
 
@@ -439,6 +448,7 @@ impl BrowserShell {
             height,
             status: None,
             session,
+            editor: None,
         })
     }
 
@@ -472,6 +482,21 @@ impl BrowserShell {
     /// 工具栏上的提示语。
     pub fn status(&self) -> Option<&str> {
         self.status.as_deref()
+    }
+
+    /// 地址栏是否处于编辑态（已聚焦、出现插入符）。
+    pub fn is_editing(&self) -> bool {
+        self.editor.is_some()
+    }
+
+    /// 编辑中的文本；非编辑态返回 `None`。
+    pub fn editing_text(&self) -> Option<&str> {
+        self.editor.as_ref().map(|editor| editor.text())
+    }
+
+    /// 编辑中的插入符位置（字符下标）；非编辑态返回 `None`。
+    pub fn editing_caret(&self) -> Option<usize> {
+        self.editor.as_ref().map(|editor| editor.caret())
     }
 
     /// 能否后退 / 前进（用于绘制灰掉的按钮）。
@@ -513,7 +538,57 @@ impl BrowserShell {
     }
 
     /// 键盘滚动与快捷键。
+    ///
+    /// 地址栏处于编辑态时按键先交给编辑器：字符增删、插入符移动、
+    /// Enter 确认导航、Esc 失焦；↑↓/PgUp/PgDn 等页面滚动键被吞掉，
+    /// 后退 / 前进 / 刷新 / 首页仍然可用。非编辑态行为与 M2 完全一致。
     pub fn key(&mut self, key: Key, text: &dyn TextEngine) -> ShellCommand {
+        if let Some(editor) = self.editor.as_mut() {
+            match key {
+                Key::Escape => {
+                    self.editor = None;
+                    return ShellCommand::Repaint;
+                }
+                Key::Char(ch) => {
+                    editor.insert(ch);
+                    return ShellCommand::Repaint;
+                }
+                Key::Backspace => {
+                    editor.backspace();
+                    return ShellCommand::Repaint;
+                }
+                Key::Delete => {
+                    editor.delete();
+                    return ShellCommand::Repaint;
+                }
+                Key::Left => {
+                    editor.left();
+                    return ShellCommand::Repaint;
+                }
+                Key::Right => {
+                    editor.right();
+                    return ShellCommand::Repaint;
+                }
+                Key::Home => {
+                    editor.move_home();
+                    return ShellCommand::Repaint;
+                }
+                Key::End => {
+                    editor.move_end();
+                    return ShellCommand::Repaint;
+                }
+                Key::Enter => return self.commit_address(text),
+                // 编辑态再按 Ctrl+L：重新清空，方便整行推翻重输
+                Key::FocusAddress => {
+                    self.editor = Some(AddressEditor::new(String::new()));
+                    return ShellCommand::Repaint;
+                }
+                // 编辑态不触发页面滚动键
+                Key::Up | Key::Down | Key::PageUp | Key::PageDown => return ShellCommand::None,
+                // 后退 / 前进 / 刷新 / 首页仍可用，落到下面的原有分支
+                Key::Back | Key::Forward | Key::Reload | Key::HomePage => {}
+            }
+        }
         match key {
             Key::Escape => ShellCommand::Quit,
             Key::Back => {
@@ -546,7 +621,41 @@ impl BrowserShell {
                 self.scroll = self.page.clamp_scroll(self.scroll);
                 ShellCommand::Repaint
             }
+            // Ctrl+L：聚焦地址栏（交互约定：清空现有文本、插入符到行首）
+            Key::FocusAddress => {
+                self.editor = Some(AddressEditor::new(String::new()));
+                ShellCommand::Repaint
+            }
+            // 页面态下这些键没有动作（←/→/Enter/Backspace/Delete/字符键）
+            Key::Left | Key::Right | Key::Enter | Key::Backspace | Key::Delete | Key::Char(_) => {
+                ShellCommand::None
+            }
         }
+    }
+
+    /// 编辑态按 Enter：用当前文本导航。
+    ///
+    /// 交互约定：
+    ///
+    /// - 空文本（或纯空白）：只退出编辑态，不导航；
+    /// - 打开成功：退出编辑态，地址栏显示新位置（`navigate_to` 清掉提示语）；
+    /// - 打开失败（文件读不到、URL 拉不下来）：**保持编辑态**，输入原样保留，
+    ///   中文错误照旧写进工具栏提示语，用户可直接改了再按 Enter。
+    fn commit_address(&mut self, text: &dyn TextEngine) -> ShellCommand {
+        let Some(editor) = self.editor.take() else {
+            return ShellCommand::None;
+        };
+        let input = editor.text().trim().to_string();
+        if input.is_empty() {
+            return ShellCommand::Repaint;
+        }
+        let target = resolve_target(&input);
+        self.navigate_to(&target, text, true);
+        if self.status.is_some() {
+            // 打开失败：navigate_to 已写提示语且未改动当前位置，留在编辑态
+            self.editor = Some(editor);
+        }
+        ShellCommand::Repaint
     }
 
     fn scroll_by(&mut self, dy: f32) -> ShellCommand {
@@ -555,8 +664,34 @@ impl BrowserShell {
         ShellCommand::Repaint
     }
 
-    /// 鼠标按下：先判工具栏，再判网页链接。返回是否需要重绘。
+    /// 鼠标按下：先判地址栏，再判工具栏按钮，最后判网页链接。返回是否需要重绘。
+    ///
+    /// 地址栏交互约定：
+    ///
+    /// - 未聚焦时点地址栏：进入编辑态，文本预填**当前位置的显示文本**
+    ///   （本地路径或 URL 原文），插入符在行尾；
+    /// - 编辑态点地址栏内部：把插入符移到点击处（取最近字符边界）；
+    /// - 编辑态点地址栏以外：先退出编辑态，再按普通点击处理——
+    ///   点到按钮 / 链接照常导航，点到空白处只是失焦。
     pub fn mouse_down(&mut self, x: f32, y: f32, text: &dyn TextEngine) -> bool {
+        let bar = address_bar_rect(self.width);
+        let in_bar = x >= bar.x && x < bar.right() && y >= bar.y && y < bar.bottom();
+        // 编辑态点到地址栏以外会失焦，失焦本身就需要一次重绘（去掉插入符）
+        let mut blurred = false;
+        if let Some(editor) = self.editor.as_mut() {
+            if in_bar {
+                // 点地址栏内部：插入符移到点击处
+                editor.move_to(editor.caret_at_x(x - (bar.x + EDIT_INSET), text, EDIT_FONT_SIZE));
+                return true;
+            }
+            // 点地址栏以外：退出编辑态，下面继续按普通点击处理
+            self.editor = None;
+            blurred = true;
+        } else if in_bar {
+            // 聚焦：预填当前位置显示文本，插入符在行尾
+            self.editor = Some(AddressEditor::new(self.location.display()));
+            return true;
+        }
         if let Some(button) = self.button_at(x, y) {
             match button {
                 ToolbarButton::Back => self.go_back(text),
@@ -567,10 +702,12 @@ impl BrowserShell {
             return true;
         }
         if y < TOOLBAR_HEIGHT as f32 {
-            return false;
+            return blurred;
         }
         let href = self.page.link_at(x, y - TOOLBAR_HEIGHT as f32, self.scroll);
-        let Some(href) = href else { return false };
+        let Some(href) = href else {
+            return blurred;
+        };
         match resolve_link_location(&self.location, &href) {
             Location::File(target) => {
                 self.navigate(&target, text, true);
@@ -672,12 +809,22 @@ impl BrowserShell {
             text,
             self.status.as_deref(),
             self.history_flags(),
+            self.editor.as_ref(),
         )
     }
 }
 
 fn content_height(height: u32) -> u32 {
     height.saturating_sub(TOOLBAR_HEIGHT)
+}
+
+/// 地址栏矩形（窗口坐标）：四个工具栏按钮右侧的长条输入区。
+///
+/// 绘制（`shell_canvas`）与命中测试（`mouse_down`）共用这一个矩形，
+/// 保证「画在哪里」与「点哪里聚焦」永远一致。
+pub fn address_bar_rect(window_width: u32) -> Rect {
+    let bar_x = BUTTON_X0 + 4.0 * (BUTTON_W + BUTTON_GAP) + 4.0;
+    Rect::new(bar_x, BUTTON_Y, (window_width as f32 - bar_x - 8.0).max(1.0), BUTTON_H)
 }
 
 /// 位置的显示文本：本地路径原样，URL 当作路径文本用。
@@ -709,6 +856,14 @@ fn fit_text(text: &str, text_engine: &dyn TextEngine, size: f32, max_width: f32)
 }
 
 /// 把工具栏与网页内容合成一张画布（可脱离窗口用于截图与回归测试）。
+///
+/// 这是纯绘制函数：页面、路径、滚动、窗口尺寸、工具条状态与地址栏
+/// 编辑态都是平铺的输入。
+///
+/// 地址栏绘制约定：编辑态显示**编辑文本 + 插入符**（静态竖线，不做闪烁），
+/// 文本过长时把插入符顶在内框右缘；此时若有失败提示语且右侧还有
+/// 至少 60px 空间，就把提示语以红色挤在剩余空间里，放不下则不画
+/// （编辑中的文本优先于提示语）。
 // 这是纯绘制函数：页面、路径、滚动、窗口尺寸与工具条状态都是平铺的输入。
 #[allow(clippy::too_many_arguments)]
 pub fn shell_canvas(
@@ -720,6 +875,7 @@ pub fn shell_canvas(
     text: &dyn TextEngine,
     status: Option<&str>,
     history_flags: (bool, bool),
+    editor: Option<&AddressEditor>,
 ) -> Canvas {
     let mut canvas = Canvas::new(width as usize, height as usize);
     canvas.fill(Color::WHITE);
@@ -751,18 +907,43 @@ pub fn shell_canvas(
         let ink = if enabled { Color::rgb8(30, 30, 30) } else { Color::rgb8(140, 140, 140) };
         text.draw(&mut canvas, label, r.x + 6.0, r.y + 21.0, 12.0, ink);
     }
-    // 地址栏：优先显示提示语，否则显示「标题 — 路径」
-    let bar_x = BUTTON_X0 + 4.0 * (BUTTON_W + BUTTON_GAP) + 4.0;
-    let bar = Rect::new(bar_x, BUTTON_Y, (width as f32 - bar_x - 8.0).max(1.0), BUTTON_H);
+    // 地址栏：编辑态画「编辑文本 + 插入符」；非编辑态优先显示提示语，
+    // 否则显示「标题 — 路径」
+    let bar = address_bar_rect(width);
     canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, Color::WHITE);
     draw_border(&mut canvas, bar, Edges::all(1.0), Edges::all(BorderStyle::Solid), Edges::all(Color::rgb8(160, 160, 160)));
-    let label = match status {
-        Some(s) => format!("提示：{s}"),
-        None => format!("{} — {}", title_of(page, path), path.display()),
-    };
-    let ink = if status.is_some() { Color::rgb8(180, 60, 40) } else { Color::rgb8(40, 40, 40) };
-    let shown = fit_text(&label, text, 13.0, bar.width - 12.0);
-    text.draw(&mut canvas, &shown, bar.x + 6.0, bar.y + 21.0, 13.0, ink);
+    let ink = Color::rgb8(40, 40, 40);
+    if let Some(editor) = editor {
+        // 编辑态：文字左对齐；插入符超出内框时把整行左移、插入符顶在最右
+        let inner_w = (bar.width - 2.0 * EDIT_INSET).max(1.0);
+        let caret_rel = editor.caret_x(text, EDIT_FONT_SIZE);
+        let text_x = if caret_rel <= inner_w {
+            bar.x + EDIT_INSET
+        } else {
+            (bar.right() - EDIT_INSET - caret_rel).max(bar.x + 1.0)
+        };
+        text.draw(&mut canvas, editor.text(), text_x, bar.y + 21.0, EDIT_FONT_SIZE, ink);
+        // 插入符：一条 2px 的静态竖线（不做闪烁，宁可简单正确）
+        let caret_x = (text_x + caret_rel).min(bar.right() - EDIT_INSET - 2.0).max(bar.x + 1.0);
+        canvas.fill_rect(caret_x, bar.y + 8.0, 2.0, bar.height - 16.0, ink);
+        // 失败提示语：编辑文本之后还有空间就挤进去，没有就放弃
+        if let Some(s) = status {
+            let text_w = text.advance(editor.text(), EDIT_FONT_SIZE);
+            let remaining = bar.right() - EDIT_INSET - (text_x + text_w) - 8.0;
+            if remaining > 60.0 {
+                let msg = fit_text(&format!("提示：{s}"), text, EDIT_FONT_SIZE, remaining);
+                text.draw(&mut canvas, &msg, text_x + text_w + 8.0, bar.y + 21.0, EDIT_FONT_SIZE, Color::rgb8(180, 60, 40));
+            }
+        }
+    } else {
+        let label = match status {
+            Some(s) => format!("提示：{s}"),
+            None => format!("{} — {}", title_of(page, path), path.display()),
+        };
+        let ink = if status.is_some() { Color::rgb8(180, 60, 40) } else { Color::rgb8(40, 40, 40) };
+        let shown = fit_text(&label, text, EDIT_FONT_SIZE, bar.width - 12.0);
+        text.draw(&mut canvas, &shown, bar.x + 6.0, bar.y + 21.0, EDIT_FONT_SIZE, ink);
+    }
     canvas
 }
 

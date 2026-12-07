@@ -88,6 +88,7 @@ fn qa_shell_canvas_public_api_matches_render() {
         &BitmapFont,
         shell.status(),
         shell.history_flags(),
+        None,
     )
     .rgba8();
     assert_eq!(a, b, "render() 应等价于公共 shell_canvas()");
