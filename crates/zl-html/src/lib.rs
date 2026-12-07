@@ -11,9 +11,11 @@
 
 pub mod document;
 pub mod entities;
+pub mod scripts;
 mod tokenizer;
 
 pub use document::parse_document;
+pub use scripts::{script_sources, ScriptKind, ScriptSource};
 pub use tokenizer::{Token, Tokenizer, RAW_TEXT_ELEMENTS};
 
 use std::borrow::Cow;

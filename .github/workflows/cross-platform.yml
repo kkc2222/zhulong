@@ -28,5 +28,5 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
       - name: 校验 Cargo.lock 第三方来源仅落在 wasmi 闭包内
         # 检查实现（唯一事实来源）：crates/zl-platform/tests/deps_allowlist.rs。
-        # 白名单显式列出 cargo tree -p wasmi --target all 的闭包；闭包外包一律失败。
+        # 双闭包白名单：显式列出 wasmi 与 boa_engine 两枚依赖闭包；闭包外包一律失败。
         run: cargo test --offline -p zl-platform --test deps_allowlist

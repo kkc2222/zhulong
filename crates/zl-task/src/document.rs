@@ -104,6 +104,26 @@ impl Document {
         &self.styled
     }
 
+    /// 可写 DOM；脚本写入节点后调用方应同步 `revision`。
+    ///
+    /// 会一并丢弃已有布局与帧，避免导出到修改前的陈旧产物；下一次提升级别时
+    /// 由 `Kernel::pump` 的自然周期重新布局与绘制（Q-M6B-7）。
+    pub fn dom_mut(&mut self) -> &mut zl_engine::Dom {
+        self.layout = None;
+        self.frame = None;
+        self.styled.dom_mut()
+    }
+
+    /// DOM 写入完成后重算样式并同步修订号。
+    ///
+    /// 不重算的话，新插入的节点没有计算样式，布局与 PNG 仍会是旧内容。
+    pub fn restyle_after_dom_edit(&mut self) {
+        self.styled.restyle();
+        self.revision = self.styled.dom().revision() as u32;
+        self.layout = None;
+        self.frame = None;
+    }
+
     /// 按任务规格对齐视口（D-19）。视口变化时重算样式，保证 `vw/vh`
     /// 与语义提取看到的是同一份计算样式；已有布局/帧保持不变，由调用方
     /// 在步末按降级策略处置。

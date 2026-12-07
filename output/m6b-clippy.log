@@ -1,0 +1,39 @@
+    Checking zl-json v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-json)
+    Checking zl-geom v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-geom)
+    Checking zl-inflate v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-inflate)
+    Checking zl-text v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-text)
+    Checking zl-dom v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-dom)
+    Checking zl-ipc v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-ipc)
+error: approximate value of `f{32, 64}::consts::PI` found
+  --> crates\zl-json\tests\qa_m5_a2_json.rs:48:34
+   |
+48 |         ("3.14159", Value::Float(3.14159)),
+   |                                  ^^^^^^^
+   |
+   = help: consider using the constant directly
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#approx_constant
+   = note: `#[deny(clippy::approx_constant)]` on by default
+
+error: useless use of `format!`
+   --> crates\zl-json\tests\qa_m5_a2_json.rs:138:24
+    |
+138 |     let with_control = format!("\"a\u{0001}b\"");
+    |                        ^^^^^^^^^^^^^^^^^^^^^^^^^ help: consider using `.to_string()`: `"\"a\u{0001}b\"".to_string()`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#useless_format
+    = note: `-D clippy::useless-format` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::useless_format)]`
+
+error: could not compile `zl-json` (test "qa_m5_a2_json") due to 2 previous errors
+warning: build failed, waiting for other jobs to finish...
+error: equality checks against false can be replaced by a negation
+   --> crates\zl-dom\src\dirty.rs:241:17
+    |
+241 |         assert!(dom.set_text(doc, "x".into()) == false);
+    |                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: try: `!dom.set_text(doc, "x".into())`
+    |
+    = help: for further information visit https://rust-lang.github.io/rust-clippy/rust-1.100.0/index.html#bool_comparison
+    = note: `-D clippy::bool-comparison` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(clippy::bool_comparison)]`
+
+error: could not compile `zl-dom` (lib test) due to 1 previous error

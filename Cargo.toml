@@ -37,6 +37,8 @@ zl-taskcenter = { path = "crates/zl-taskcenter" }
 # M6 脚本骨架：四个新增自有 crate（零第三方依赖，D-15~D-18 护栏见 docs/09-m6-design.md）。
 zl-ipc = { path = "crates/zl-ipc" }
 zl-js = { path = "crates/zl-js" }
+# M6B：Boa 真实 JS 引擎适配器（唯一新增第三方依赖 boa_engine 只在该 crate 声明）。
+zl-js-boa = { path = "crates/zl-js-boa" }
 zl-webapi = { path = "crates/zl-webapi" }
 zl-scripthost = { path = "crates/zl-scripthost" }
 zl-semantic = { path = "crates/zl-semantic" }

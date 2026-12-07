@@ -1,0 +1,56 @@
+    Checking zl-css v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-css)
+    Checking zl-html v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-html)
+    Checking zl-js v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-js)
+    Checking zl-webapi v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-webapi)
+    Checking zl-js-boa v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-js-boa)
+    Checking zl-layout v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-layout)
+    Checking zl-scripthost v0.1.0 (C:\Users\Administrator\WorkBuddy\2026-11-25-18-58-24\zhulong\crates\zl-scripthost)
+error: function `几何API本轮只提供标注不执行真实读取` should have a snake case name
+  --> crates\zl-webapi\tests\geometry.rs:59:4
+   |
+59 | fn 几何API本轮只提供标注不执行真实读取() {
+   |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `几何_api本轮只提供标注不执行真实读取`
+   |
+   = note: `-D non-snake-case` implied by `-D warnings`
+   = help: to override `-D warnings` add `#[allow(non_snake_case)]`
+
+error: function `其他几何API的needs检查同样先于handler` should have a snake case name
+   --> crates\zl-webapi\tests\qa_m6_rl1a.rs:153:4
+    |
+153 | fn 其他几何API的needs检查同样先于handler() {
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `其他几何_api的needs检查同样先于handler`
+    |
+    = note: `-D non-snake-case` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(non_snake_case)]`
+
+error: function `非几何API不发布局查询直接执行handler` should have a snake case name
+   --> crates\zl-webapi\tests\qa_m6_rl1a.rs:201:4
+    |
+201 | fn 非几何API不发布局查询直接执行handler() {
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `非几何_api不发布局查询直接执行handler`
+
+error: function `表外API返回明确错误且不查询布局` should have a snake case name
+   --> crates\zl-webapi\tests\qa_m6_rl1a.rs:213:4
+    |
+213 | fn 表外API返回明确错误且不查询布局() {
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `表外_api返回明确错误且不查询布局`
+
+error: could not compile `zl-webapi` (test "geometry") due to 1 previous error
+warning: build failed, waiting for other jobs to finish...
+error: could not compile `zl-webapi` (test "qa_m6_rl1a") due to 3 previous errors
+error: function `非几何读API不触发布局查询` should have a snake case name
+   --> crates\zl-webapi\tests\registry.rs:109:4
+    |
+109 | fn 非几何读API不触发布局查询() {
+    |    ^^^^^^^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `非几何读_api不触发布局查询`
+    |
+    = note: `-D non-snake-case` implied by `-D warnings`
+    = help: to override `-D warnings` add `#[allow(non_snake_case)]`
+
+error: function `表外API返回明确错误` should have a snake case name
+   --> crates\zl-webapi\tests\registry.rs:117:4
+    |
+117 | fn 表外API返回明确错误() {
+    |    ^^^^^^^^^^^^^^^^^^^ help: convert the identifier to snake case: `表外_api返回明确错误`
+
+error: could not compile `zl-webapi` (test "registry") due to 2 previous errors

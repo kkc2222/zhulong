@@ -60,14 +60,64 @@ impl NodeList {
     }
 }
 
-/// `Node.appendChild` 的 P1 骨架：本轮不执行真实 DOM 写入。
+/// `Node.appendChild` 的最小闭环：经宿主请求把元素插入内核 DOM。
+///
+/// v1 的节点描述由 `document.createElement` 返回，形如 `ZL-NODE:标签名`；
+/// 它是只读描述，不预先写 DOM。真正的插入由内核 `Dom.Set` 分支完成，
+/// 失败时返回明确中文错误，绝不伪造成功。
 pub fn append_child(
-    _ctx: &mut dyn HostContext,
-    _this: ObjectHandle,
-    _args: &[Value],
+    ctx: &mut dyn HostContext,
+    this: ObjectHandle,
+    args: &[Value],
 ) -> Result<Value, JsError> {
-    Err(JsError::new(
-        JsErrorKind::UnsupportedByStub,
-        "DOM 写入已标注为需要审批的副作用，本轮只提供绑定骨架，不执行插入",
-    ))
+    let native = ctx.engine().unwrap(this).ok_or_else(|| {
+        JsError::new(
+            JsErrorKind::HostCall,
+            "当前对象没有可还原的文档坐标，无法执行节点插入",
+        )
+    })?;
+    let (doc, parent) = decode_native(native);
+    let description = match args.first() {
+        Some(Value::String(text)) => text.as_str(),
+        _ => {
+            return Err(JsError::new(
+                JsErrorKind::Type,
+                "appendChild 需要一个节点描述字符串，收到的是其它类型",
+            ))
+        }
+    };
+    let tag = description.strip_prefix("ZL-NODE:").unwrap_or(description);
+    if tag.is_empty() || !tag.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return Err(JsError::new(
+            JsErrorKind::Type,
+            "节点描述中的标签名非法，只接受英文字母与数字",
+        ));
+    }
+    let text = match args.get(1) {
+        Some(Value::String(value)) => value.clone(),
+        Some(Value::Undefined) | None => String::new(),
+        _ => {
+            return Err(JsError::new(
+                JsErrorKind::Type,
+                "节点文本参数必须是字符串或省略",
+            ))
+        }
+    };
+
+    let mut params = zl_js::Json::object();
+    params.insert("op".to_string(), zl_js::Json::String("insert".to_string()));
+    params.insert("doc".to_string(), zl_js::Json::Int(i64::from(doc)));
+    params.insert("parent".to_string(), zl_js::Json::Int(i64::from(parent)));
+    params.insert("tag".to_string(), zl_js::Json::String(tag.to_string()));
+    params.insert("text".to_string(), zl_js::Json::String(text));
+    let ack = ctx.host_request("Dom.Set", params).map_err(|error| {
+        JsError::new(JsErrorKind::HostCall, format!("内核拒绝 DOM 插入请求：{error}"))
+    })?;
+    if ack.get("ok").and_then(zl_js::Json::as_bool) == Some(false) {
+        return Err(JsError::new(
+            JsErrorKind::HostCall,
+            "内核明确拒绝 DOM 插入请求，未伪造成功",
+        ));
+    }
+    Ok(Value::Bool(true))
 }

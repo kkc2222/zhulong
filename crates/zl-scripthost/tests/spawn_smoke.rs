@@ -65,13 +65,14 @@ fn 脚本进程握手并完成一次桩指令往返() {
 
 #[test]
 fn 未知引擎名被中文错误拒绝且不启动会话() {
-    let child = spawn_script(&["--engine", "boa"]);
+    // 旧负例用 boa；U-M6B-1 后 boa 已是合法引擎，改用未知值保持负例强度。
+    let child = spawn_script(&["--engine", "nope"]);
     let output = child.wait_with_output().expect("应当能等待进程退出");
     assert!(!output.status.success(), "未知引擎必须以失败退出");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("未知引擎"),
-        "应输出中文错误并点名 boa：{stderr}"
+        "应输出中文错误并点名未知值：{stderr}"
     );
     assert!(
         stderr.contains("--engine stub|fake"),

@@ -273,20 +273,20 @@ fn 主动杀死脚本进程后内核存活留痕且并行任务产物逐字节�
     kernel.pump(Duration::from_millis(10));
 }
 
-// ── 4. `--engine boa` 被拒绝（C-04：本轮只有 stub|fake） ──────────────
+// ── 4. 未知引擎值被拒绝（旧负例 `--engine boa` 已随 U-M6B-1 失效） ─────
 
 #[test]
 fn 未知引擎参数返回中文错误并退出非零() {
     let child = Command::new(script_binary())
         .arg("--engine")
-        .arg("boa")
+        .arg("nope")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .expect("zhulong-script 应当能启动");
     let output = child.wait_with_output().expect("应当能等待退出");
-    assert_ne!(output.status.code(), Some(0), "boa 必须被拒绝，退出码非零");
+    assert_ne!(output.status.code(), Some(0), "未知引擎必须被拒绝，退出码非零");
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("stub|fake"), "错误文案应说明可选值：{stderr}");
     assert!(stderr.contains("未知引擎"), "错误文案应说明未知引擎：{stderr}");

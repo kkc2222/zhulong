@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use zl_ipc::transport::{handshake, PipeTransport, Transport};
 use zl_ipc::{ConnId, Endpoint, Handler, Hello, IpcError, MessageKind, Notification, Request};
 use zl_json::Value as Json;
+use zl_dom::{Element, NodeId, NodeKind};
 use zl_platform::{JobLimits, JobObject};
 use zl_principal::ElevationPolicy;
 use zl_task::{
@@ -187,6 +188,72 @@ impl<'a> ScriptDispatcher<'a> {
         Ok(ack)
     }
 
+    /// 处理 `Dom.Set` 的最小 DOM 写入闭环（M6-20-b④）。
+    ///
+    /// 只接受 `op=insert`：在指定文档的父节点下分配元素与可选文本节点，
+    /// 同步 `Document::revision`，写一条中文类别时间线后回确认。任何参数缺失、
+    /// 文档/父节点不存在都返回明确中文错误，不伪造成功。
+    fn dom_set(&mut self, params: &Json) -> Result<Json, IpcError> {
+        let op = params.get("op").and_then(Json::as_str).unwrap_or("");
+        if op != "insert" {
+            return Err(IpcError::Protocol(format!(
+                "暂不支持的 DOM 写入操作「{op}」，本轮只接受插入节点"
+            )));
+        }
+        let doc = required_number(params, "doc")?;
+        let parent = required_number(params, "parent")?;
+        let tag = params
+            .get("tag")
+            .and_then(Json::as_str)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| IpcError::Protocol("缺少或非法参数 tag".to_string()))?;
+        let text = params.get("text").and_then(Json::as_str).unwrap_or("").to_string();
+
+        let mut data = Json::object();
+        data.insert("category".to_string(), Json::String("ScriptDomSet".to_string()));
+        data.insert("op".to_string(), Json::String(op.to_string()));
+        data.insert("doc".to_string(), Json::Int(i64::from(doc)));
+        data.insert("parent".to_string(), Json::Int(i64::from(parent)));
+        data.insert("tag".to_string(), Json::String(tag.to_string()));
+
+        let node = {
+            let document = self.documents.get_mut(&(self.task_id.0, doc)).ok_or_else(|| {
+                IpcError::Protocol(format!("任务 T-{} 中找不到文档 D-{doc}", self.task_id.0))
+            })?;
+            let parent_exists = {
+                let dom = document.styled().dom();
+                (parent as usize) < dom.len() && dom.element(NodeId(parent)).is_some()
+            };
+            if !parent_exists {
+                return Err(IpcError::Protocol(format!(
+                    "文档 D-{doc} 中找不到可作为父节点的元素 {parent}，未执行插入"
+                )));
+            }
+            let created = {
+                let dom = document.dom_mut();
+                let node = dom.alloc(NodeKind::Element(Element {
+                    tag: tag.to_string(),
+                    attrs: Vec::new(),
+                }));
+                if !text.is_empty() {
+                    let text_node = dom.alloc(NodeKind::Text(text));
+                    dom.append(node, text_node);
+                }
+                dom.append(NodeId(parent), node);
+                node
+            };
+            document.restyle_after_dom_edit();
+            created.0
+        };
+        data.insert("node".to_string(), Json::Int(i64::from(node)));
+        self.record("ScriptDomSet", &data);
+
+        let mut ack = Json::object();
+        ack.insert("ok".to_string(), Json::Bool(true));
+        ack.insert("node".to_string(), Json::Int(i64::from(node)));
+        Ok(ack)
+    }
+
     /// 记一条脚本事件到时间线（类别由调用方给定）。
     fn record(&mut self, category: &str, params: &Json) {
         let mut data = params.clone();
@@ -201,8 +268,8 @@ impl Handler for ScriptDispatcher<'_> {
     fn on_request(&mut self, _conn: ConnId, request: &Request) -> Result<Json, IpcError> {
         match request.kind {
             MessageKind::HostLayoutQuery => self.layout_query(&request.params),
-            MessageKind::DomGet | MessageKind::DomSet | MessageKind::NetFetch
-            | MessageKind::TimerNow => Err(IpcError::Protocol(format!(
+            MessageKind::DomSet => self.dom_set(&request.params),
+            MessageKind::DomGet | MessageKind::NetFetch | MessageKind::TimerNow => Err(IpcError::Protocol(format!(
                 "消息类型编号 {} 本轮只提供骨架，暂不处理",
                 request.kind.as_u16()
             ))),

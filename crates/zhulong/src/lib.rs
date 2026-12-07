@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod script_runner;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

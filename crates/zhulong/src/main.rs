@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use zhulong::script_runner::{ScriptRunOptions, run_page_scripts};
 use zhulong::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Location, TextEngineChoice, load_file, resolve_text_engine};
 
 const USAGE: &str = "\
@@ -18,8 +19,9 @@ zhulong 0.1 — 烛龙浏览器内核
 
 用法：
   zhulong open   [文件.html | http://… | file://…] [--width W] [--height H] [--font 字体.ttf]
-                 [--headless] [--out 输出.png]
+                 [--headless] [--out 输出.png] [--engine boa] [--no-js]
                                                        打开浏览器窗口；省略文件时打开 examples/index.html
+                                                       --engine boa 用 Boa 执行页面内联脚本；--no-js 不创建脚本进程
                                                        --headless 直接离屏渲染出 PNG（不尝试开窗口）；
                                                        没有图形会话时也会自动降级为离屏渲染
   zhulong render <文件.html> [--width W] [--height H] [--out 输出.png] [--full] [--font 字体.ttf]
@@ -59,6 +61,10 @@ struct Options {
     font: Option<PathBuf>,
     /// `open` 的显式离屏开关。
     headless: bool,
+    /// 页面脚本引擎；只有 `boa` 会启动脚本进程。
+    engine: String,
+    /// 是否禁用页面脚本。
+    no_js: bool,
 }
 
 fn main() -> ExitCode {
@@ -133,6 +139,24 @@ fn run() -> Result<(), String> {
     }
     match options.command.as_str() {
         "open" => {
+            if options.engine == "boa" && !options.no_js {
+                if let Location::File(path) = &location {
+                    let html = std::fs::read(path)
+                        .map_err(|error| format!("无法读取页面以收集脚本：{error}"))?;
+                    let script_options = ScriptRunOptions {
+                        engine: options.engine.clone(),
+                        no_js: options.no_js,
+                        timeout: std::time::Duration::from_secs(10),
+                    };
+                    let report = run_page_scripts(&html, &script_options)?;
+                    eprintln!(
+                        "zhulong：已处理 {} 段页面脚本（失败 {} 段，跳过 {} 段）",
+                        report.segments, report.failed, report.skipped
+                    );
+                } else {
+                    eprintln!("zhulong：当前地址暂不执行页面脚本，仅本地文件支持该选项");
+                }
+            }
             // URL 需要一个网络会话：请求要经过网络上下文。
             let session = location.is_url().then(zhulong::Session::new);
             let outcome = zhulong::run_window_or_headless_at(
@@ -184,7 +208,7 @@ fn load_local(
 }
 
 fn parse_args(command: &str, rest: &[String]) -> Result<Options, String> {
-    let mut options = Options { command: command.to_string(), target: None, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, out: None, full: false, font: None, headless: false };
+    let mut options = Options { command: command.to_string(), target: None, width: DEFAULT_WIDTH, height: DEFAULT_HEIGHT, out: None, full: false, font: None, headless: false, engine: "stub".to_string(), no_js: false };
     let number = |flag: &str, value: &str| -> Result<u32, String> {
         value.parse::<u32>().ok().filter(|v| *v > 0).ok_or_else(|| format!("{flag} 需要一个正整数，收到「{value}」"))
     };
@@ -210,6 +234,14 @@ fn parse_args(command: &str, rest: &[String]) -> Result<Options, String> {
             "--full" => options.full = true,
             "--headless" => options.headless = true,
             "--font" => options.font = Some(PathBuf::from(value()?)),
+            "--engine" => {
+                let engine = value()?;
+                if !["stub", "fake", "boa"].contains(&engine.as_str()) {
+                    return Err(format!("未知引擎「{engine}」：仅支持 stub|fake|boa"));
+                }
+                options.engine = engine;
+            }
+            "--no-js" => options.no_js = true,
             _ if arg.starts_with('-') => return Err(format!("未知选项 {arg}")),
             _ if options.target.is_none() => options.target = Some(arg.to_string()),
             _ => return Err(format!("多余的参数 {arg}")),

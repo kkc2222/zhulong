@@ -13,6 +13,7 @@ path = "src/main.rs"
 # 脚本进程**绝不依赖 zl-kernel**（依赖禁令 D-14）：只经 zl-ipc 与内核通信。
 zl-ipc.workspace = true
 zl-js.workspace = true
+zl-js-boa.workspace = true
 zl-webapi.workspace = true
 zl-json.workspace = true
 

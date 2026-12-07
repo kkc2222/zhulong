@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>脚本冒烟夹具</title></head>
+<body>
+  <h1>JavaScript 冒烟</h1>
+  <p>本页含两段内联脚本：第一段纯算术与字符串，第二段含 DOM 读写。</p>
+  <!-- 第一段：纯算术与字符串方法，不依赖任何宿主绑定。 -->
+  <script id="smoke-arith">
+    if ((1 + 2 * 3) !== 7) {
+      throw new Error('算术冒烟失败');
+    }
+    if ('ab'.concat('cd') !== 'abcd') {
+      throw new Error('字符串冒烟失败');
+    }
+  </script>
+  <!-- 第二段：通过 document 绑定创建并插入一个段落，产生 DOM 写入副作用。 -->
+  <script id="smoke-dom">
+    var node = document.createElement('p');
+    document.appendChild(node, '脚本写入成功');
+  </script>
+</body>
+</html>
