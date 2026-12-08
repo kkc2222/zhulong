@@ -452,6 +452,33 @@ impl BrowserShell {
         })
     }
 
+    /// 用已经建好的页面建立外壳（页面脚本改写 DOM 后的入口）。
+    ///
+    /// 与 [`BrowserShell::open_location`] 的唯一区别是**不再读文件**：
+    /// 页面由调用方按脚本写回后的 DOM 构造，其余状态（历史栈、会话、滚动）
+    /// 与正常打开时完全一致。
+    pub fn from_page(
+        page: Page,
+        location: &Location,
+        width: u32,
+        height: u32,
+        session: Option<Session>,
+    ) -> BrowserShell {
+        BrowserShell {
+            page,
+            path: location_display_path(location),
+            location: location.clone(),
+            history: vec![location.clone()],
+            index: 0,
+            scroll: (0.0, 0.0),
+            width,
+            height,
+            status: None,
+            session,
+            editor: None,
+        }
+    }
+
     /// 当前页面。
     pub fn page(&self) -> &Page {
         &self.page
@@ -1086,6 +1113,47 @@ pub fn run_window_or_headless_at(
         out,
         |title, w, h| Window::open(title, w, h).map_err(|error| error.to_string()),
     )
+}
+
+/// 由脚本改写后的 DOM 构造页面：窗口路径要扣掉工具栏高度。
+pub fn page_from_dom_for_window(
+    dom: zl_engine::Dom,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+) -> Page {
+    Page::from_dom(dom, viewport(width, content_height(height)), text)
+}
+
+/// 用现成页面走「窗口 / 离屏渲染」分流。
+///
+/// 与 [`run_window_or_headless_at`] 只差页面来源：这里不读文件，直接用调用方
+/// 给的页面（例如页面脚本写回 DOM 后构造的页面），历史栈、会话与降级规则一致。
+pub fn run_page_or_headless(
+    page: Page,
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    headless: bool,
+    out: Option<&Path>,
+) -> Result<OpenOutcome, String> {
+    let shell = BrowserShell::from_page(page, location, width, height, session);
+    if headless {
+        let path = save_shell_png(&shell, text, location, out)?;
+        return Ok(OpenOutcome::Headless { path, reason: HeadlessReason::Explicit });
+    }
+    let window = match Window::open(&shell.title(), width, height) {
+        Ok(window) => window,
+        // 打不开窗口不等于任务失败：同一张画布换个交付形态。
+        Err(_) => {
+            let path = save_shell_png(&shell, text, location, out)?;
+            return Ok(OpenOutcome::Headless { path, reason: HeadlessReason::NoDisplay });
+        }
+    };
+    run_window_loop(shell, window, text)?;
+    Ok(OpenOutcome::Window)
 }
 
 /// 打开一个带工具栏的浏览器窗口，直到用户关闭窗口。

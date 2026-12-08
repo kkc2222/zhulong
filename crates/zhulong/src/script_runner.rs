@@ -46,24 +46,39 @@ pub struct ScriptReport {
     pub skipped: usize,
 }
 
-/// 在内存 DOM 上执行页面脚本，返回段数统计。
+/// 一次页面脚本执行的完整结果：段数统计 + 脚本改写后的 DOM。
+///
+/// `dom` 为 `None` 表示没有创建脚本进程（`--no-js` / 非 `boa`），
+/// 调用方应退回原来的「按文件重新加载」路径，保证既有产物逐字节不变。
+#[derive(Debug, Clone)]
+pub struct ScriptRun {
+    /// 段数统计。
+    pub report: ScriptReport,
+    /// 脚本执行后的内存 DOM；直接用于布局与绘制。
+    pub dom: Option<zl_engine::Dom>,
+}
+
+/// 在内存 DOM 上执行页面脚本，只需段数统计时的兼容入口。
 ///
 /// `no_js` 或引擎不是 `boa` 时完全不创建脚本进程，逐字节保持既有行为。
 pub fn run_page_scripts(html: &[u8], options: &ScriptRunOptions) -> Result<ScriptReport, String> {
+    run_page_scripts_with_dom(html, options).map(|run| run.report)
+}
+
+/// 在内存 DOM 上执行页面脚本，并把脚本写回后的 DOM 一并返回。
+///
+/// 脚本操作的 DOM 与随后布局绘制的 DOM 是**同一棵树**：
+/// 容器节点与脚本来源都从内核文档的 DOM 里取，不再单独解析一遍，
+/// 避免两次解析的节点编号错位导致插入落到别的节点上。
+pub fn run_page_scripts_with_dom(
+    html: &[u8],
+    options: &ScriptRunOptions,
+) -> Result<ScriptRun, String> {
     let mut report = ScriptReport::default();
     if options.no_js || options.engine != "boa" {
-        return Ok(report);
+        return Ok(ScriptRun { report, dom: None });
     }
 
-    let dom = zl_html::parse_document(html);
-    // `document` 全局包装指向页面容器元素，脚本插入的节点挂在它下面；
-    // 脚本自身的 NodeId 仍单独写入时间线，两者不混用。
-    let container = dom
-        .descendants(dom.document())
-        .find(|node| dom.tag(*node) == Some("body"))
-        .or_else(|| dom.descendants(dom.document()).find(|node| dom.element(*node).is_some()))
-        .map_or(0, |node| node.0);
-    let sources = script_sources(&dom);
     let mut kernel = Kernel::new();
     let who = PrincipalId::HUMAN;
     let task_id = kernel
@@ -72,6 +87,20 @@ pub fn run_page_scripts(html: &[u8], options: &ScriptRunOptions) -> Result<Scrip
     let doc_id = kernel
         .attach_document(who, task_id, "file:///page.html", html)
         .map_err(|error| format!("挂载页面脚本文档失败：{error}"))?;
+    // `document` 全局包装指向页面容器元素，脚本插入的节点挂在它下面；
+    // 容器与脚本来源都取自内核文档自己的 DOM，节点编号与后续写回同源。
+    let (container, sources) = {
+        let document = kernel
+            .document(task_id, doc_id)
+            .ok_or_else(|| "刚挂载的页面脚本文档不存在".to_string())?;
+        let dom = document.styled().dom();
+        let container = dom
+            .descendants(dom.document())
+            .find(|node| dom.tag(*node) == Some("body"))
+            .or_else(|| dom.descendants(dom.document()).find(|node| dom.element(*node).is_some()))
+            .map_or(0, |node| node.0);
+        (container, script_sources(dom))
+    };
     let conn = kernel
         .spawn_script_process(task_id, &mut script_command(), options.timeout)
         .map_err(|error| format!("启动脚本进程失败：{error}"))?;
@@ -162,8 +191,11 @@ pub fn run_page_scripts(html: &[u8], options: &ScriptRunOptions) -> Result<Scrip
         }
     }
 
+    let dom = kernel
+        .document(task_id, doc_id)
+        .map(|document| document.styled().dom().clone());
     kernel.close_script_session(task_id);
-    Ok(report)
+    Ok(ScriptRun { report, dom })
 }
 
 /// 构造脚本进程命令：优先用当前可执行文件同目录的 `zhulong-script`。

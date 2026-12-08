@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use zhulong::script_runner::{ScriptRunOptions, run_page_scripts};
+use zhulong::script_runner::{ScriptRunOptions, run_page_scripts_with_dom};
 use zhulong::{DEFAULT_HEIGHT, DEFAULT_WIDTH, Location, TextEngineChoice, load_file, resolve_text_engine};
 
 const USAGE: &str = "\
@@ -141,6 +141,8 @@ fn run() -> Result<(), String> {
     }
     match options.command.as_str() {
         "open" => {
+            // 页面脚本写回后的 DOM：有它就按它渲染，没有就退回原来的读文件路径。
+            let mut scripted_dom = None;
             if options.engine == "boa" && !options.no_js {
                 if let Location::File(path) = &location {
                     let html = std::fs::read(path)
@@ -150,26 +152,47 @@ fn run() -> Result<(), String> {
                         no_js: options.no_js,
                         timeout: std::time::Duration::from_secs(10),
                     };
-                    let report = run_page_scripts(&html, &script_options)?;
+                    let run = run_page_scripts_with_dom(&html, &script_options)?;
                     eprintln!(
                         "zhulong：已处理 {} 段页面脚本（失败 {} 段，跳过 {} 段）",
-                        report.segments, report.failed, report.skipped
+                        run.report.segments, run.report.failed, run.report.skipped
                     );
+                    scripted_dom = run.dom;
                 } else {
                     eprintln!("zhulong：当前地址暂不执行页面脚本，仅本地文件支持该选项");
                 }
             }
             // URL 需要一个网络会话：请求要经过网络上下文。
             let session = location.is_url().then(zhulong::Session::new);
-            let outcome = zhulong::run_window_or_headless_at(
-                &location,
-                width,
-                height,
-                choice.engine.as_ref(),
-                session,
-                options.headless,
-                options.out.as_deref(),
-            )?;
+            let outcome = match scripted_dom {
+                Some(dom) => {
+                    let page = zhulong::page_from_dom_for_window(
+                        dom,
+                        width,
+                        height,
+                        choice.engine.as_ref(),
+                    );
+                    zhulong::run_page_or_headless(
+                        page,
+                        &location,
+                        width,
+                        height,
+                        choice.engine.as_ref(),
+                        session,
+                        options.headless,
+                        options.out.as_deref(),
+                    )?
+                }
+                None => zhulong::run_window_or_headless_at(
+                    &location,
+                    width,
+                    height,
+                    choice.engine.as_ref(),
+                    session,
+                    options.headless,
+                    options.out.as_deref(),
+                )?,
+            };
             if let zhulong::OpenOutcome::Headless { path, reason } = outcome {
                 println!("{}", zhulong::headless_notice(reason, &path));
             }
@@ -206,6 +229,41 @@ fn load_local(
     match location {
         Location::File(path) => load_file(path, width, height, text),
         Location::Url(url) => Err(format!("这个命令暂不支持 URL（只支持本地文件）：{url}")),
+    }
+}
+
+/// `render` 的加载入口：`--engine boa` 时先执行页面脚本，再按写回后的 DOM 建页面。
+///
+/// 没有脚本进程、脚本没有改动 DOM 或用的是 `stub` 引擎时，与 [`load_local`] 完全同路。
+fn load_for_render(
+    location: &Location,
+    options: &Options,
+    text: &dyn zl_text::TextEngine,
+) -> Result<zl_engine::Page, String> {
+    let Location::File(path) = location else {
+        return load_local(location, options.width, options.height, text);
+    };
+    if options.engine != "boa" || options.no_js {
+        return load_local(location, options.width, options.height, text);
+    }
+    let html = std::fs::read(path).map_err(|error| format!("无法读取页面以收集脚本：{error}"))?;
+    let script_options = ScriptRunOptions {
+        engine: options.engine.clone(),
+        no_js: options.no_js,
+        timeout: std::time::Duration::from_secs(10),
+    };
+    let run = run_page_scripts_with_dom(&html, &script_options)?;
+    eprintln!(
+        "zhulong：已处理 {} 段页面脚本（失败 {} 段，跳过 {} 段）",
+        run.report.segments, run.report.failed, run.report.skipped
+    );
+    match run.dom {
+        Some(dom) => Ok(zl_engine::Page::from_dom(
+            dom,
+            zhulong::viewport(options.width, options.height),
+            text,
+        )),
+        None => load_local(location, options.width, options.height, text),
     }
 }
 
@@ -256,7 +314,7 @@ fn parse_args(command: &str, rest: &[String]) -> Result<Options, String> {
 fn render(location: &Location, options: &Options, choice: &TextEngineChoice) -> Result<(), String> {
     let started = Instant::now();
     let text = choice.engine.as_ref();
-    let page = load_local(location, options.width, options.height, text)?;
+    let page = load_for_render(location, options, text)?;
     let canvas = if options.full {
         page.snapshot(text)
     } else {
