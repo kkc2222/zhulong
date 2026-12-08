@@ -70,7 +70,7 @@ target/release/zhulong kb migrate <命名空间>
 运行测试：`cargo test --workspace --offline`（含 6 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手等）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 2145 通过 / 0 失败 / 6 忽略（运行时实测，工程师与 QA 独立求和一致；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 2230 通过 / 0 失败 / 6 忽略（2026-12-08 合并后运行时实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -381,4 +381,9 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
 
 ## 许可
 
-MIT OR Apache-2.0
+双许可 `MIT OR Apache-2.0`，可任选其一：
+
+- `LICENSE-MIT`：MIT 许可证全文
+- `LICENSE-APACHE`：Apache License 2.0 全文
+
+对外分发时请随附对应许可证文件。

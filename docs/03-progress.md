@@ -6,9 +6,9 @@
 | 项 | 值 |
 | --- | --- |
 | 快照日期 | 2026-12-08 |
-| 当前 HEAD | `9a891cc`（M6B 真实 JS 引擎终态，QA Round 1 `ROUTE: NoOne`）；本页之后另有收尾文档提交，见 `git log -1` |
-| 远程 | `origin/main` 同步至 M8 终态 `b7c1d22`；M6B 的代码/QA/文档提交本次收尾推送 |
-| 全量测试基线 | **2145 通过 / 0 失败 / 6 忽略**（`CARGO_INCREMENTAL=0 cargo test --workspace --offline` 运行时实测，遍历全部 `test result:` 行求和；M8 终态 2123 全保持，工程师与 QA 各自新增向量后双方独立求和一致，忽略项不增） |
+| 当前 HEAD | `1ff7e39`（`doubao` 四个提交已快进合并到 `main`：D-54 脚本 DOM 合流 / 双击 exe 开窗 / 裸域名按 https / 本地页带网络会话）；本页之后另有收尾提交，见 `git log -1` |
+| 远程 | `origin/main` 原同步至 `d9cf500`，本次收尾将 `main` 整体推送同步 |
+| 全量测试基线 | **2230 通过 / 0 失败 / 6 忽略**（`CARGO_INCREMENTAL=0 cargo test --workspace --offline` 运行时实测，遍历全部 `test result:` 行求和；M6B 终态 2145 → 地址栏 QA 2223 → D-54 合流 2226 → 合并后实测 2230，忽略项不增） |
 | 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
 | 依赖 | 30 个自有 crate + **用户批准的两枚第三方闭包**：`wasmi = "=0.32.3"`（仅 `zl-wasm`）与 **`boa_engine = "=0.22.0"`（仅 `zl-js-boa`，U-M6B-1）**；`Cargo.lock` 里 `source =` 157 行，逐包核验全部落在 wasmi ∪ boa 双闭包内（D-44/D-45 判定口径；QA 用自写解析器独立核对 + 假包负例拦截实证） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（25 处 `// SAFETY:`，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；M7/M8/M6B 新增 crate 全部 `forbid(unsafe_code)`（含 `zl-js-boa`，宿主回调走 D-46 零 unsafe 桥接） |
