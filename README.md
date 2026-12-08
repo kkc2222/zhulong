@@ -82,6 +82,24 @@ target/release/zhulong kb migrate <命名空间>
 - 点击网页中的本地链接会压入历史栈（最多 100 条）。用 `zhulong open http://…` 启动的窗口带网络会话，页面里的 `http(s)` 链接可以直接点开；从本地文件启动的窗口没有会话，点外链会提示「暂不支持网络，无法打开」。
 - 鼠标悬停在按钮或链接上会变成手形指针。`zhulong open` 不带文件名时打开中文首页。
 
+### 双击即用的打包版
+
+`dist\` 里的 `烛龙浏览器.exe` 是同一个内核的「浏览器入口」：可执行文件名里含
+`browser` 或 `烛龙浏览器` 时，第一个参数不是子命令就自动补 `open`，所以双击 exe
+（没有参数）会直接开窗，`烛龙浏览器.exe https://example.com` 也等价于
+`zhulong.exe open https://…`。`zhulong.exe` 自己的行为一字未改：无参数仍然打印用法。
+
+打包目录约定（`examples\` 必须与 exe 同目录，首页是 `examples\index.html`）：
+
+```
+dist\
+  烛龙浏览器.exe      双击即开窗；也可带网址/文件当命令行用
+  zhulong.exe         纯命令行入口（open/render/dom/layout/kb/api…）
+  zhulong-script.exe  页面脚本进程（仅 --engine boa 需要）
+  examples\           首页与示例页
+  使用说明.txt        给使用者的能力边界与快捷键
+```
+
 ### 字体
 
 - `render` / `open` / `layout` 都接受 `--font <路径>`。文件不存在、被截断、不是字体，

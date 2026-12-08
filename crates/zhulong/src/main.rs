@@ -80,8 +80,33 @@ fn main() -> ExitCode {
     }
 }
 
+/// 命令行子命令全集。四条老命令在前，后面是各自带参数体系的新命令。
+const COMMANDS: [&str; 10] = [
+    "open", "render", "dom", "layout", "task", "taskcenter", "ipc", "webapi", "kb", "api",
+];
+
+/// 是不是「浏览器入口」——可执行文件叫 `zhulong-browser` 或 `烛龙浏览器.exe`。
+///
+/// 双击 exe 时没有子命令，用户期望直接看到页面而不是用法说明；
+/// 这类入口把首参当成地址，自动补一个 `open`。`zhulong.exe` 的行为不变。
+fn is_browser_entry() -> bool {
+    let Some(stem) = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
+    else {
+        return false;
+    };
+    stem.to_ascii_lowercase().contains("browser") || stem.contains("烛龙浏览器")
+}
+
 fn run() -> Result<(), String> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if is_browser_entry()
+        && (args.is_empty() || !COMMANDS.contains(&args[0].as_str()))
+        && !args.first().is_some_and(|arg| arg.starts_with('-'))
+    {
+        args.insert(0, "open".to_string());
+    }
     let Some((command, rest)) = args.split_first() else {
         print!("{USAGE}");
         return Ok(());
@@ -90,9 +115,7 @@ fn run() -> Result<(), String> {
         print!("{USAGE}");
         return Ok(());
     }
-    if !["open", "render", "dom", "layout", "task", "taskcenter", "ipc", "webapi", "kb", "api"]
-        .contains(&command.as_str())
-    {
+    if !COMMANDS.contains(&command.as_str()) {
         return Err(format!("未知命令 {command}"));
     }
     // 新命令使用自己的参数体系；四条老命令的解析路径一字未改（T-02）。
