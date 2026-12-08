@@ -880,3 +880,20 @@ graph TD
 ---
 
 > **结语**：本设计严格锁定 M6-19 + M6-20 + M6-21 三项（C6），所有新增裁定自 D-43 起编号，历史原文一字未改。工程师按 §10 的 12 项任务顺序实施；QA 按 §8/§10 判据独立验收。
+
+---
+
+## 15. 追加裁定（2026-12-08）：脚本 DOM 与渲染合流（D-54）
+
+**问题**：M6B 的 `run_page_scripts` 在一棵临时内核 DOM 上执行脚本，拿到段数统计后即销毁；`open` / `render` 再把原文件重新加载一遍。结果是脚本无论写了什么，渲染产物都不变——脚本等于白跑。同时容器节点与脚本来源来自 `parse_document` 的**另一棵树**，与内核 `Document`（`Document::new` → `StyledDocument::load` 的片段解析）节点编号可能错位，插入可能落到别的节点。
+
+**裁定**：
+
+1. 新增 `script_runner::ScriptRun`，把 `report` 与脚本写回后的 `Option<zl_engine::Dom>` 一起返回；`run_page_scripts` 保留为只取统计的兼容入口。
+2. 容器节点与脚本来源一律从**内核文档自身的 DOM** 取（`kernel.document(...).styled().dom()`），不另解析一遍——写入与渲染同一棵树、同一套节点编号。
+3. `open`（窗口 / 离屏）与 `render` 在 `--engine boa` 且拿到 DOM 时，统一走 `Page::from_dom`；新增 `BrowserShell::from_page` 与 `run_page_or_headless`，不读文件、不改历史栈语义。
+4. `stub` 引擎与 `--no-js` 保持原路径：不创建脚本进程，产物逐字节不变。
+
+**验收**：`crates/zhulong/tests/m6b_script_dom_merge.rs` 三条——改 DOM 必变产物、静默脚本逐字节一致、离屏同样生效。全量 2226 / 0 / 6。
+
+**已知边界（P1）**：窗口内导航与刷新仍按文件重载，脚本只在首次加载执行一次；外部 `src` 仍不加载；DOM 只有 `appendChild` 写入，无读取/查询。

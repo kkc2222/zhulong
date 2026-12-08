@@ -285,9 +285,10 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
 ## 已知限制
 
 - **JavaScript 为有限 v1；网络只到「能加载页面」这一层**。M6B 已接入 Boa 0.22：`--engine boa` 执行真实 JS，
-  页面**内联** `<script>` 按文档顺序自动执行、单段失败隔离、可写回内核 DOM，`--no-js` 一键关闭。
+  页面**内联** `<script>` 按文档顺序自动执行、单段失败隔离、可写回内核 DOM，`--no-js` 一键关闭；
+  写回后的 DOM 直接参与 `open`（窗口 / 离屏）与 `render` 的布局绘制（2026-12-08 合流）。
   边界：外部脚本 `src` 只识别不执行（P1）；`async` 忽略、`defer` 与内联同义；无 `DOMContentLoaded`/`load` 事件；
-  不承诺 Test262 全量与重框架页面流畅（**未复测第三方基准**）。`zhulong open` 接受
+  DOM 只有 `appendChild` 插入，尚无读取/查询；不承诺 Test262 全量与重框架页面流畅（**未复测第三方基准**）。`zhulong open` 接受
   `http(s)://` 与 `file://` 地址，两种协议均已实测可访问公网。HTTPS 用 Windows
   SChannel 系统信任链校验服务器证书；非 Windows 平台明确报 `Unsupported`
   （与「请求失败」分开）。HTTP 客户端 v1 不支持代理，也不支持 keep-alive
@@ -345,6 +346,7 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
   `zhulong ipc --trace` / `webapi --list`。骨架设计见 `docs/09-m6-design.md`（含 D-15~D-18 裁定），PRD 见 `docs/08-m6-prd.md`。
   M6B 交付（用户批准 Boa 0.22）：`zl-js-boa` 适配器（`--engine boa`）、页面内联 `<script>` 自动执行（M6-20）、
   兼容冒烟与耗时基线（M6-21）、`--no-js`；PRD 见 `docs/14-m6b-prd.md`（U-M6B-1~3），设计见 `docs/15-m6b-design.md`（D-43~D-53）。
+  2026-12-08 补合流：脚本写回的 DOM 直接供 `open`/`render` 布局绘制，容器与脚本来源改取内核文档自身的 DOM（同源节点编号）。
   **未做**：外部脚本 `src` 真实加载（M6-20-e，P1）、句柄/启动优化（M6-19-e，P1）、真实 `async` 并发与严格 `defer`（M6-20-f，P2）。
 - **M7 语义**（已完成，2026-12-05，基线 1912 / 0 / 6，QA Round 1 抓 5 缺陷修复后 Round 2 `ROUTE: NoOne`）：
   语义快照 v1 与 DOM 路径互转（`zl-semantic`）、八组规则提取与模板、模型闸门（`NoModel` 默认）、
