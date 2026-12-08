@@ -101,7 +101,8 @@ fn is_browser_entry() -> bool {
 
 fn run() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    if is_browser_entry()
+    let browser_entry = is_browser_entry();
+    if browser_entry
         && (args.is_empty() || !COMMANDS.contains(&args[0].as_str()))
         && !args.first().is_some_and(|arg| arg.starts_with('-'))
     {
@@ -142,6 +143,8 @@ fn run() -> Result<(), String> {
     }
     let options = parse_args(command, rest)?;
     let location = match options.target.clone() {
+        // 浏览器入口按地址栏口径解析：`烛龙浏览器.exe www.baidu.com` 也能开。
+        Some(text) if browser_entry => zhulong::resolve_address_input(&text),
         Some(text) => zhulong::resolve_target(&text),
         None if options.command == "open" => Location::File(zhulong::default_home()),
         None => return Err("请指定要打开的 HTML 文件".to_string()),
@@ -185,8 +188,9 @@ fn run() -> Result<(), String> {
                     eprintln!("zhulong：当前地址暂不执行页面脚本，仅本地文件支持该选项");
                 }
             }
-            // URL 需要一个网络会话：请求要经过网络上下文。
-            let session = location.is_url().then(zhulong::Session::new);
+            // 窗口里的地址栏和链接都可能去网络，所以本地页也带一个会话；
+            // 只有明确离屏渲染、且目标就是本地文件时才省掉这次初始化。
+            let session = (!options.headless || location.is_url()).then(zhulong::Session::new);
             let outcome = match scripted_dom {
                 Some(dom) => {
                     let page = zhulong::page_from_dom_for_window(

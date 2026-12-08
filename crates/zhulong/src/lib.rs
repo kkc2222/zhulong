@@ -263,6 +263,54 @@ fn is_absolute_url(text: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
 }
 
+/// 地址栏里的输入该当网址还是路径。
+///
+/// 地址栏是「浏览器」的地方：`www.baidu.com`、`example.com/a` 这种没写协议的
+/// 输入按网址理解（补 `https://`），其它情况仍然按本地文件处理。
+/// 命令行 `open` 不走这里，[`resolve_target`] 的「没协议就是文件」保持原样。
+pub fn resolve_address_input(arg: &str) -> Location {
+    let trimmed = arg.trim();
+    if is_absolute_url(trimmed) {
+        return Location::Url(trimmed.to_string());
+    }
+    let as_path = PathBuf::from(trimmed);
+    // 真实存在的文件优先：地址栏里粘一个本地路径也要能打开。
+    if as_path.is_file() {
+        return Location::File(as_path);
+    }
+    if looks_like_host(trimmed) {
+        return Location::Url(format!("https://{trimmed}"));
+    }
+    Location::File(as_path)
+}
+
+/// `www.baidu.com` / `example.com/path?q=1` 这类「主机 + 可选路径」的输入。
+///
+/// 判定刻意保守：不含空白、主机段必须有点、不能有冒号（避免把 `C:\…` 当网址）、
+/// 也不能是常见本地文件后缀（`demo.html` 这种没写目录的仍然当文件）。
+fn looks_like_host(text: &str) -> bool {
+    if text.is_empty() || text.starts_with('-') || text.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let authority = text.split(['/', '?', '#']).next().unwrap_or("");
+    if !authority.contains('.') || authority.contains(':') || authority.contains('\\') {
+        return false;
+    }
+    if !authority
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return false;
+    }
+    const FILE_SUFFIXES: [&str; 8] = [".html", ".htm", ".txt", ".css", ".js", ".json", ".png", ".svg"];
+    let lower = text.to_ascii_lowercase();
+    if FILE_SUFFIXES.iter().any(|suffix| lower.ends_with(suffix)) {
+        return false;
+    }
+    true
+}
+
+
 /// 一次浏览会话：一个网络上下文 + 一个文档加载器。
 ///
 /// 会话里的请求**一定**经过网络上下文，因此 Cookie、缓存与重定向
@@ -676,7 +724,7 @@ impl BrowserShell {
         if input.is_empty() {
             return ShellCommand::Repaint;
         }
-        let target = resolve_target(&input);
+        let target = resolve_address_input(&input);
         self.navigate_to(&target, text, true);
         if self.status.is_some() {
             // 打开失败：navigate_to 已写提示语且未改动当前位置，留在编辑态
