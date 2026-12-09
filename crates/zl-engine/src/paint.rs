@@ -4,10 +4,10 @@
 //! [`Page`](crate::Page) 与 [`StyledDocument`](crate::StyledDocument) 共用这里的实现，
 //! 因此 GUI 与 Headless 走的是同一套像素口径。
 
-use zl_css::Position;
+use zl_css::{Overflow, Position};
 use zl_geom::{Color, Rect};
-use zl_layout::{Fragment, LayoutTree};
-use zl_paint::{paint_tree, paint_z, Canvas};
+use zl_layout::{ContainerScroll, Fragment, LayoutTree};
+use zl_paint::{paint_tree_scrolled, paint_z, Canvas};
 use zl_text::TextEngine;
 
 use crate::styled::StyledDocument;
@@ -24,17 +24,41 @@ pub fn paint_styled(
     text: &dyn TextEngine,
     background: Color,
 ) {
+    paint_styled_with_scroll(styled, layout, canvas, scroll, text, background, &ContainerScroll::new());
+}
+
+/// 带容器滚动偏移的绘制；页面级 `scroll` 语义与 [`paint_styled`] 完全一致。
+pub fn paint_styled_with_scroll(
+    styled: &StyledDocument,
+    layout: &LayoutTree,
+    canvas: &mut Canvas,
+    scroll: (f32, f32),
+    text: &dyn TextEngine,
+    background: Color,
+    container_scroll: &ContainerScroll,
+) {
     let (dx, dy) = clamp_scroll(styled, layout, scroll);
     canvas.fill(styled.canvas_background(background));
-    paint_tree(layout, text, canvas, (dx, dy));
+    paint_tree_scrolled(layout, text, canvas, (dx, dy), container_scroll);
 }
 
 /// 视口坐标 `(x, y)` 处最上层的元素；`scroll` 按布局内容尺寸夹取。
 pub fn hit_test(layout: &LayoutTree, x: f32, y: f32, scroll: (f32, f32)) -> Option<Hit> {
+    hit_test_with_scroll(layout, x, y, scroll, &ContainerScroll::new())
+}
+
+/// 带容器滚动偏移的命中测试；与绘制共用同一份偏移表与同一换算公式（D-70）。
+pub fn hit_test_with_scroll(
+    layout: &LayoutTree,
+    x: f32,
+    y: f32,
+    scroll: (f32, f32),
+    container_scroll: &ContainerScroll,
+) -> Option<Hit> {
     let (dx, dy) = clamp_layout_scroll(layout, scroll);
     // dx/dy 是「视口 = 文档 + 偏移」的偏移，每一层按自己的坐标空间换算；
     // fixed 子树会把它归零（S5）。
-    hit(&layout.root.children, x, y, -dx, -dy, None)
+    hit(&layout.root.children, x, y, -dx, -dy, (0.0, 0.0), None, container_scroll)
 }
 
 /// 文档内容的总尺寸（不小于视口）。
@@ -96,12 +120,23 @@ pub(crate) fn viewport_outside(rect: Rect, viewport: Rect) -> Rect {
 }
 
 /// 命中顺序与 `zl_paint::paint_children` 严格相反：层级降序、同层树序倒序（S10）。
-/// `x/y` 是视口坐标，`dx/dy` 是本层「视口 = 文档 + 偏移」的偏移；fixed 子树归零（S5）。
-/// 裁剪盒用文档坐标比较，被祖先裁剪挡住的点直接跳过（B07）。
-fn hit(children: &[Fragment], x: f32, y: f32, dx: f32, dy: f32, clip: Option<Rect>) -> Option<Hit> {
-    let (doc_x, doc_y) = (x - dx, y - dy);
+/// `x/y` 是视口坐标，`dx/dy` 是页面平移，`view` 是「−Σ祖先容器偏移」；fixed 子树归零（S5）。
+/// `clip` 与 `view` 处在同一坐标系（偏移后的文档坐标），被祖先裁剪挡住的点直接跳过（B07）。
+// 命中递归的x/y、页面平移、容器视图偏移与裁剪盒各自独立，合成结构体没有额外收益。
+#[allow(clippy::too_many_arguments)]
+fn hit(
+    children: &[Fragment],
+    x: f32,
+    y: f32,
+    dx: f32,
+    dy: f32,
+    view: (f32, f32),
+    clip: Option<Rect>,
+    container_scroll: &ContainerScroll,
+) -> Option<Hit> {
+    let (space_x, space_y) = (x - dx - view.0, y - dy - view.1);
     if let Some(c) = clip {
-        if doc_x < c.x || doc_y < c.y || doc_x >= c.right() || doc_y >= c.bottom() {
+        if space_x < c.x || space_y < c.y || space_x >= c.right() || space_y >= c.bottom() {
             return None;
         }
     }
@@ -112,12 +147,11 @@ fn hit(children: &[Fragment], x: f32, y: f32, dx: f32, dy: f32, clip: Option<Rec
         if fragment.style.visibility == zl_css::Visibility::Hidden {
             continue;
         }
-        let (ddx, ddy) = if fragment.style.position == Position::Fixed {
-            (0.0, 0.0)
-        } else {
-            (dx, dy)
-        };
-        let (fx, fy) = (x - ddx, y - ddy);
+        let fixed = fragment.style.position == Position::Fixed;
+        let (ivx, ivy) = if fixed { (0.0, 0.0) } else { view };
+        let (tdx, tdy) = if fixed { (0.0, 0.0) } else { (dx, dy) };
+        let (fx, fy) = (x - tdx - ivx, y - tdy - ivy);
+        // 裁剪盒与 rect 一样留在文档坐标：doc = viewport − tx − view。
         let nested_clip = match (clip, fragment.clip) {
             (Some(a), Some(b)) => Some(intersect_rect(a, b)),
             (Some(a), None) => Some(a),
@@ -129,7 +163,17 @@ fn hit(children: &[Fragment], x: f32, y: f32, dx: f32, dy: f32, clip: Option<Rec
                 continue;
             }
         }
-        if let Some(found) = hit(&fragment.children, x, y, ddx, ddy, nested_clip) {
+        let scrolled = if !fixed && fragment.clip.is_some() && matches!(fragment.style.overflow, Overflow::Scroll | Overflow::Auto) {
+            fragment.node.and_then(|n| container_scroll.get(&n)).copied()
+        } else {
+            None
+        };
+        let (child_view, child_clip) = match scrolled {
+            Some((cx, cy)) => ((view.0 - cx, view.1 - cy), nested_clip.map(|c| c.translate(cx, cy))),
+            None => (view, nested_clip),
+        };
+        let child_view = if fixed { (0.0, 0.0) } else { child_view };
+        if let Some(found) = hit(&fragment.children, x, y, tdx, tdy, child_view, child_clip, container_scroll) {
             return Some(found);
         }
         let Some(node) = fragment.node else { continue };

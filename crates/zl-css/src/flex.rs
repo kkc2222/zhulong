@@ -75,6 +75,24 @@ pub enum AlignItems {
     Baseline,
 }
 
+/// `align-self`：单个 flex item 覆盖容器的 `align-items`。初始值 `Auto`，不继承。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlignSelf {
+    /// 沿用容器的 `align-items`。
+    #[default]
+    Auto,
+    /// 交叉轴起点。
+    Start,
+    /// 交叉轴居中。
+    Center,
+    /// 交叉轴终点。
+    End,
+    /// 拉伸填满交叉轴。
+    Stretch,
+    /// 按基线对齐；本内核按起点处理。
+    Baseline,
+}
+
 fn ident(v: &[Value], word: &str) -> bool {
     matches!(v, [Value::Ident(k)] if k.eq_ignore_ascii_case(word))
 }
@@ -162,6 +180,25 @@ pub(crate) fn p_align_items(v: &[Value], _ctx: &Ctx) -> Option<AlignItems> {
     })
 }
 
+/// 解析 `align-self`；非法值返回 `None`，计算样式保持 `Auto`（裁定 D-62）。
+pub(crate) fn p_align_self(v: &[Value], _ctx: &Ctx) -> Option<AlignSelf> {
+    Some(if ident(v, "auto") {
+        AlignSelf::Auto
+    } else if ident(v, "stretch") {
+        AlignSelf::Stretch
+    } else if ident(v, "flex-start") || ident(v, "start") {
+        AlignSelf::Start
+    } else if ident(v, "center") {
+        AlignSelf::Center
+    } else if ident(v, "flex-end") || ident(v, "end") {
+        AlignSelf::End
+    } else if ident(v, "baseline") {
+        AlignSelf::Baseline
+    } else {
+        return None;
+    })
+}
+
 /// 解析 `gap`（也用于 `row-gap` / `column-gap`）。
 pub(crate) fn p_gap(v: &[Value], ctx: &Ctx) -> Option<f32> {
     let x = v.first()?;
@@ -240,6 +277,30 @@ mod tests {
         let node = dom.descendants(dom.document()).find(|&n| dom.has_class(n, "target")).unwrap();
         assert_eq!(tree.get(node).unwrap().gap, 0.0);
         assert_eq!(tree.get(node).unwrap().display, crate::Display::Block);
+    }
+
+    #[test]
+    fn align_self_全值解析且不继承() {
+        use crate::AlignSelf;
+        for (value, expected) in [
+            ("auto", AlignSelf::Auto),
+            ("flex-start", AlignSelf::Start),
+            ("start", AlignSelf::Start),
+            ("center", AlignSelf::Center),
+            ("flex-end", AlignSelf::End),
+            ("end", AlignSelf::End),
+            ("stretch", AlignSelf::Stretch),
+            ("baseline", AlignSelf::Baseline),
+            ("bogus", AlignSelf::Auto),
+        ] {
+            assert_eq!(style_of(&format!(".target {{ align-self: {value} }}")).align_self, expected, "取值 {value}");
+        }
+        let dom = parse(b"<div style='align-self:stretch'><div class='target'>x</div></div>");
+        let sheet = parse_stylesheet("");
+        let tree = compute_styles(&dom, std::slice::from_ref(&sheet), 800.0, 600.0);
+        let node = dom.descendants(dom.document()).find(|&n| dom.has_class(n, "target")).unwrap();
+        assert_eq!(tree.get(node).unwrap().align_self, AlignSelf::Auto, "align-self 不继承");
+        assert!(!crate::style::is_inherited("align-self"));
     }
 
     #[test]

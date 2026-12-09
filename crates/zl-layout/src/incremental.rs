@@ -34,7 +34,12 @@ fn reusable_document(dom: &Dom, styles: &StyleTree, dirty: &DirtySet, prev: &Lay
         return false;
     }
     for node in dom.descendants(dom.document()) {
+        // D-72：表格标签一律整树降级，跨格片段永不复用。
+        if matches!(dom.tag(node), Some("table" | "tr" | "th" | "td" | "thead" | "tbody" | "tfoot")) {
+            return false;
+        }
         let Some(style) = styles.get(node) else { continue };
+        // style.overflow.clips() 已覆盖 overflow:auto|scroll：含滚动容器也整树降级。
         if style.position != Position::Static
             || style.float != zl_css::Float::None
             || style.clear != zl_css::Clear::None
@@ -50,6 +55,9 @@ fn reusable_document(dom: &Dom, styles: &StyleTree, dirty: &DirtySet, prev: &Lay
     }
     // 旧树自身也必须没有合并/裁剪/视觉偏移留下的痕迹。
     for frag in prev.fragments() {
+        if matches!(frag.kind, FragmentKind::Table | FragmentKind::Row | FragmentKind::Cell) {
+            return false;
+        }
         if frag.clip.is_some() || frag.style.position != Position::Static || frag.margin != Edges::all(0.0) {
             return false;
         }
@@ -179,6 +187,22 @@ mod tests {
                     let doc = dom.document();
                     dom.append(doc, text);
                 }
+            });
+        }
+    }
+
+    #[test]
+    fn table_and_scroll_containers_fall_back_to_full() {
+        // D-72：表格与滚动容器整树降级，增量结果仍与全量逐字节一致。
+        let cases = [
+            "<table style='width:300px'><tr><td id='a'>甲</td><td>乙</td></tr></table>",
+            "<table style='width:300px'><thead><tr><th>甲</th></tr></thead><tbody><tr><td>乙</td></tr></tbody></table>",
+            "<div style='width:50px;height:20px;overflow:auto'><div>甲</div></div>",
+        ];
+        for html in cases {
+            assert_dump_matches(html, |dom| {
+                let node = dom.descendants(dom.document()).find(|&n| dom.text(n) == Some("甲")).unwrap();
+                dom.set_text(node, "变更后的文字".into());
             });
         }
     }

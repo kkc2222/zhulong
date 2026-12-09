@@ -6,7 +6,7 @@ use zl_dom::{DirtySet, Dom, NodeId};
 use zl_geom::{Color, Edges};
 
 use crate::color::color_from_value;
-use crate::flex::{p_align_items, p_flex, p_flex_basis, p_flex_direction, p_flex_factor, p_flex_wrap, p_gap, p_justify_content, AlignItems, FlexDirection, FlexWrap, JustifyContent};
+use crate::flex::{p_align_items, p_align_self, p_flex, p_flex_basis, p_flex_direction, p_flex_factor, p_flex_wrap, p_gap, p_justify_content, AlignItems, AlignSelf, FlexDirection, FlexWrap, JustifyContent};
 use crate::parser::{parse_inline_declarations, Declaration, Rule, Stylesheet, Unit, Value};
 use crate::position::{p_clear, p_float, p_insets, p_overflow, p_position, p_vertical_align, p_visibility, p_z_index, Clear, Float, Overflow, Position, VerticalAlign, Visibility};
 use crate::selector::Specificity;
@@ -165,6 +165,8 @@ pub struct Style {
     pub justify_content: JustifyContent,
     /// 交叉轴对齐。
     pub align_items: AlignItems,
+    /// 单个项目的交叉轴覆盖；初始值 `Auto`，不继承。
+    pub align_self: AlignSelf,
     /// 项目之间的间隙。
     pub gap: f32,
 }
@@ -206,6 +208,7 @@ impl Style {
         flex_basis: Length::Auto,
         justify_content: JustifyContent::Start,
         align_items: AlignItems::Stretch,
+        align_self: AlignSelf::Auto,
         gap: 0.0,
     };
 
@@ -391,6 +394,7 @@ impl Style {
         out.insert("flex_basis", json_length(self.flex_basis));
         out.insert("justify_content", Value::String(format!("{:?}", self.justify_content)));
         out.insert("align_items", Value::String(format!("{:?}", self.align_items)));
+        out.insert("align_self", Value::String(format!("{:?}", self.align_self)));
         out.insert("gap", json_float(self.gap));
         out
     }
@@ -791,6 +795,7 @@ longhands! {
     ("flex-basis", false, flex_basis, p_flex_basis);
     ("justify-content", false, justify_content, p_justify_content);
     ("align-items", false, align_items, p_align_items);
+    ("align-self", false, align_self, p_align_self);
     ("gap", false, gap, p_gap);
     ("row-gap", false, gap, p_gap);
     ("column-gap", false, gap, p_gap);

@@ -11,8 +11,7 @@
 //! 中日韩文字按字换行与中英标点禁则、`text-align`、`min/max-width|height`、
 //! 相对/绝对/固定定位、浮动与 `clear`、单轴 flex、溢出裁剪与滚动条占位。
 //!
-//! 尚未支持：表格布局、grid、多层 flex 交叉轴覆盖、真正的滚动条交互、`white-space: pre`
-//! 的保留换行渲染。
+//! 尚未支持：grid、真基线对齐、真正的滚动条交互、`white-space: pre` 的保留换行渲染。
 
 pub mod flex;
 pub mod float;
@@ -20,6 +19,7 @@ pub mod incremental;
 pub mod margin;
 pub mod overflow;
 pub mod positioned;
+pub mod table;
 
 pub use incremental::layout_incremental;
 
@@ -45,7 +45,18 @@ pub enum FragmentKind {
     InlineBox,
     /// 一行里的一段文本。
     Text,
+    /// 表格盒（由 `<table>` 生成）。
+    Table,
+    /// 行盒（由 `<tr>` 生成，行组 `thead/tbody/tfoot` 穿透）。
+    Row,
+    /// 单元格盒（由 `<td>` / `<th>` 生成）。
+    Cell,
 }
+
+/// 容器滚动偏移表：键为可滚容器节点，值为文档坐标下的正向滚动量 `(dx, dy)`。
+///
+/// 偏移只参与绘制与命中的视图变换，不写回 [`LayoutTree`] 的几何字段。
+pub type ContainerScroll = HashMap<NodeId, (f32, f32)>;
 
 /// 布局树中的一个节点。
 #[derive(Debug, Clone)]
@@ -181,6 +192,9 @@ impl fmt::Display for Fragment {
                 FragmentKind::AnonymousBlock => "anon",
                 FragmentKind::InlineBox => "inline",
                 FragmentKind::Text => "text",
+                FragmentKind::Table => "table",
+                FragmentKind::Row => "row",
+                FragmentKind::Cell => "cell",
             };
             let r = frag.rect;
             write!(f, "{:indent$}", "", indent = depth * 2)?;
@@ -545,8 +559,17 @@ impl<'a> Layouter<'a> {
             (rect.width - border.sum_h()).max(0.0),
             (rect.height - border.sum_v()).max(0.0),
         ));
+        // 表格角色按元素标签判定（裁定 D-56）：UA 把这些标签设为 block，
+        // computed display 不能用来识别表格；此处只覆盖片段类型，不改盒模型。
+        let kind = match node.and_then(|n| self.dom.tag(n)) {
+            Some("table") => FragmentKind::Table,
+            Some("tr") => FragmentKind::Row,
+            Some("td") | Some("th") => FragmentKind::Cell,
+            Some(_) => FragmentKind::Block,
+            None => FragmentKind::AnonymousBlock,
+        };
         let mut frag = Fragment {
-            kind: if node.is_some() { FragmentKind::Block } else { FragmentKind::AnonymousBlock },
+            kind,
             node,
             style: *style,
             rect,
@@ -602,6 +625,12 @@ impl<'a> Layouter<'a> {
         let in_flow: Vec<NodeId> = kids.iter().copied().filter(|&k| !self.is_out_of_flow(k)).collect();
         let out_of_flow: Vec<NodeId> = kids.iter().copied().filter(|&k| self.is_out_of_flow(k)).collect();
 
+        // 表格在 flex 判定之前分派：识别只看元素标签，行组由 table 模块穿透（D-56）。
+        if let Some(table) = node.filter(|&n| self.dom.tag(n) == Some("table")) {
+            let mut flow = self.table_children(table, width, x, y);
+            flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, style));
+            return flow;
+        }
         if self.is_flex_container(style) {
             let mut flow = self.flex_children(node, style, width, x, y, item_cb, flex_axis);
             flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, style));

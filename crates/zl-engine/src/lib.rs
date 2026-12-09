@@ -31,8 +31,9 @@ pub use zl_paint::Canvas;
 pub use paint::{content_size, hit_test, paint_styled};
 pub use styled::StyledDocument;
 
-use zl_layout::layout_incremental;
-use zl_paint::paint_tree_region;
+use zl_css::Overflow;
+use zl_layout::{layout_incremental, ContainerScroll};
+use zl_paint::{paint_tree_region, paint_tree_region_scrolled};
 use zl_text::{PixelSink, TextEngine};
 
 /// 视口尺寸（CSS 像素）。
@@ -63,6 +64,8 @@ pub struct Page {
     styled: StyledDocument,
     /// 布局层（L1）快照。
     layout: LayoutTree,
+    /// 容器视图滚动偏移（绘制/命中的视图变换，不写回布局树，D-66）。
+    container_scroll: ContainerScroll,
 }
 
 impl Page {
@@ -79,13 +82,14 @@ impl Page {
     /// 从样式文档补上布局快照。
     fn from_styled(styled: StyledDocument, text: &dyn TextEngine) -> Page {
         let layout = styled.ensure_layout(text);
-        Page { styled, layout }
+        Page { styled, layout, container_scroll: ContainerScroll::new() }
     }
 
     /// 修改 DOM 之后调用：重新计算样式与布局。
     pub fn relayout(&mut self, text: &dyn TextEngine) {
         self.styled.restyle();
         self.layout = self.styled.ensure_layout(text);
+        self.prune_container_scroll();
     }
 
     /// 脏增量重排，返回需要重绘的**视口坐标**矩形（相对滚动位置 0）；无变化时返回 `Rect::ZERO`。
@@ -108,7 +112,69 @@ impl Page {
             viewport.height,
             text,
         );
+        self.prune_container_scroll();
         self.dirty_rect_from(&prev_layout, dirty.all)
+    }
+
+    /// 片段是否是可滚容器：有裁剪盒且 `overflow:auto|scroll`（D-67）。
+    fn is_scrollable(fragment: &Fragment) -> bool {
+        fragment.clip.is_some() && matches!(fragment.style.overflow, Overflow::Auto | Overflow::Scroll)
+    }
+
+    /// 重排后清除失效节点的偏移；过滤本身不产生脏区（D-73）。
+    fn prune_container_scroll(&mut self) {
+        self.container_scroll.retain(|node, _| {
+            self.layout.fragments().iter().any(|f| f.node == Some(*node) && Self::is_scrollable(f))
+        });
+    }
+
+    /// 单个节点的可滚范围；非可滚节点返回 `None`。
+    fn scroll_range_for(&self, node: NodeId) -> Option<((f32, f32), (f32, f32))> {
+        let fragment = self.layout.fragments().into_iter()
+            .find(|f| f.node == Some(node) && Self::is_scrollable(f))?;
+        let clip = fragment.clip?;
+        let mut content = Rect::ZERO;
+        for child in &fragment.children {
+            content = content.union(child.rect);
+        }
+        // 内容并集取未滚动 doc 坐标；范围下界恒为 0（D-68）。
+        Some((
+            (0.0, 0.0),
+            ((content.right() - clip.right()).max(0.0), (content.bottom() - clip.bottom()).max(0.0)),
+        ))
+    }
+
+    /// 设置容器滚动；返回是否产生偏移变化。非可滚节点返回 `false`（D-67）。
+    ///
+    /// 偏移会夹到 [`Page::scroll_range`]；NaN / 无穷按 0 处理。
+    pub fn set_container_scroll(&mut self, node: NodeId, offset: (f32, f32)) -> bool {
+        let Some(((min_x, min_y), (max_x, max_y))) = self.scroll_range_for(node) else {
+            return false;
+        };
+        let sanitize = |v: f32| if v.is_finite() { v } else { 0.0 };
+        let next = (
+            sanitize(offset.0).clamp(min_x, max_x),
+            sanitize(offset.1).clamp(min_y, max_y),
+        );
+        if self.container_scroll.get(&node).copied().unwrap_or((0.0, 0.0)) == next {
+            return false;
+        }
+        if next == (0.0, 0.0) {
+            self.container_scroll.remove(&node);
+        } else {
+            self.container_scroll.insert(node, next);
+        }
+        true
+    }
+
+    /// 读取容器滚动偏移；未设置或节点不可滚时返回 `(0.0, 0.0)`。
+    pub fn container_scroll(&self, node: NodeId) -> (f32, f32) {
+        self.container_scroll.get(&node).copied().unwrap_or((0.0, 0.0))
+    }
+
+    /// 两轴可滚范围 `((min_x, max_x), (min_y, max_y))`；不可滚节点返回全零。
+    pub fn scroll_range(&self, node: NodeId) -> ((f32, f32), (f32, f32)) {
+        self.scroll_range_for(node).unwrap_or(((0.0, 0.0), (0.0, 0.0)))
     }
 
     /// 滚动到新位置：整数像素平移旧画布，只重绘露出的边条与 `fixed` 子树区域。
@@ -172,7 +238,12 @@ impl Page {
         }
         // 先清整个脏区再一次性重画：避免「画了但没清」造成的字形二次合成。
         canvas.fill_rect(dirty.x, dirty.y, dirty.width, dirty.height, bg);
-        paint_tree_region(&self.layout, text, canvas, (nx, ny), dirty.translate(nx, ny))
+        let region = dirty.translate(nx, ny);
+        if self.container_scroll.is_empty() {
+            paint_tree_region(&self.layout, text, canvas, (nx, ny), region)
+        } else {
+            paint_tree_region_scrolled(&self.layout, text, canvas, (nx, ny), region, &self.container_scroll)
+        }
     }
 
     /// 前后布局快照的几何差 → 视口脏矩形；无法逐片段对齐时整屏覆盖。
@@ -261,7 +332,7 @@ impl Page {
     /// 把当前视口画到画布上。画布尺寸应等于视口尺寸；`background` 是画布底色，
     /// 但根元素的背景色会像浏览器一样铺满整个画布。
     pub fn paint(&self, canvas: &mut Canvas, scroll: (f32, f32), text: &dyn TextEngine, background: Color) {
-        paint_styled(&self.styled, &self.layout, canvas, scroll, text, background);
+        paint::paint_styled_with_scroll(&self.styled, &self.layout, canvas, scroll, text, background, &self.container_scroll);
     }
 
     /// 画布底色：根元素（`html`）设置了背景时用它，否则用调用方给的底色。
@@ -280,7 +351,7 @@ impl Page {
     /// 命中测试：视口坐标 `(x, y)` 处最上层的元素。`scroll` 是当前滚动位置。
     pub fn hit_test(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<Hit> {
         let (dx, dy) = self.clamp_scroll(scroll);
-        paint::hit_test(&self.layout, x, y, (dx, dy))
+        paint::hit_test_with_scroll(&self.layout, x, y, (dx, dy), &self.container_scroll)
     }
 
     /// 视口坐标处链接的 `href`。

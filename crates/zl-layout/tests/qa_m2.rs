@@ -330,8 +330,18 @@ fn qa_flex_align_items_start_end_stretch() {
     assert!(close(f.frag("c").children[0].rect.y, 0.0), "{}", f.tree);
     let f = lay("<div id='c' style='display:flex;width:100px;height:60px;align-items:flex-end'><span style='width:20px;height:10px'></span></div>");
     assert!(close(f.frag("c").children[0].rect.y, 50.0), "{}", f.tree);
-    let f = lay("<div id='c' style='display:flex;width:100px;height:60px;align-items:stretch'><span style='width:20px;height:10px'></span></div>");
+    // D-64 / L1-F04：旧断言把「显式 height:10px 被拉到 60」写成期望，该期望编码了 R21 缺陷。
+    // 按 CSS 规范更正夹具为交叉轴尺寸 auto 的 item，断言 60 不变；显式尺寸的独立断言见下。
+    // start/end 两条断言逐字保留，测试函数名不变。
+    let f = lay("<div id='c' style='display:flex;width:100px;height:60px;align-items:stretch'><span style='width:20px'></span></div>");
     assert!(close(f.frag("c").children[0].rect.height, 60.0), "stretch 填满容器交叉轴：{}", f.tree);
+}
+
+#[test]
+fn qa_flex_stretch_does_not_override_explicit_cross_size() {
+    // D-64 / L1-F04：显式 height:10px 的 item 在 stretch 下保持 10px。
+    let f = lay("<div id='c' style='display:flex;width:100px;height:60px;align-items:stretch'><span id='a' style='width:20px;height:10px'></span></div>");
+    assert!(close(f.frag("a").rect.height, 10.0), "显式交叉尺寸不被拉伸：{}", f.tree);
 }
 
 #[test]

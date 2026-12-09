@@ -12,12 +12,12 @@ use std::path::Path;
 
 use zl_css::BorderStyle;
 use zl_geom::{Color, Edges, Rect};
-use zl_layout::{Fragment, FragmentKind, LayoutTree};
+use zl_layout::{ContainerScroll, Fragment, FragmentKind, LayoutTree};
 use zl_text::{PixelSink, TextEngine};
 
 pub mod region;
 
-pub use region::paint_tree_region;
+pub use region::{paint_tree_region, paint_tree_region_scrolled};
 
 /// 像素矩形画布。
 #[derive(Debug, Clone)]
@@ -264,7 +264,21 @@ fn dashed(canvas: &mut Canvas, r: Rect, horizontal: bool, on: f32, off: f32, col
 /// `scroll` 是滚动偏移（从布局坐标里减去）；布局是整篇文档的，滚动不触发重新布局。
 /// 画布底色不在这里处理：文档自己的背景就是根元素盒子的背景。
 pub fn paint_tree(tree: &LayoutTree, text: &dyn TextEngine, canvas: &mut Canvas, scroll: (f32, f32)) {
-    paint_fragment(&tree.root, text, canvas, -scroll.0, -scroll.1, None, None);
+    paint_tree_scrolled(tree, text, canvas, scroll, &ContainerScroll::new());
+}
+
+/// 带容器滚动偏移的整树绘制。
+///
+/// `container_scroll` 是文档坐标下的正向滚动量；页面级 `scroll` 语义不变。
+/// 没有容器偏移时与 [`paint_tree`] 逐像素一致。
+pub fn paint_tree_scrolled(
+    tree: &LayoutTree,
+    text: &dyn TextEngine,
+    canvas: &mut Canvas,
+    scroll: (f32, f32),
+    container_scroll: &ContainerScroll,
+) {
+    paint_fragment(&tree.root, text, canvas, -scroll.0, -scroll.1, (0.0, 0.0), None, None, container_scroll);
 }
 
 /// 绘制 / 命中共用的层级键：数值越小越先画，命中时按相反的次序取。
@@ -284,11 +298,23 @@ pub fn paint_z(frag: &Fragment) -> i32 {
 }
 
 /// 按层级键升序、同层按树序绘制子片段；`region` 为视口坐标的绘制窗口。
-fn paint_children(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, clip: Option<Rect>, region: Option<Rect>) {
+// 绘制递归的参数都是独立坐标/裁剪输入，合成结构体没有额外收益。
+#[allow(clippy::too_many_arguments)]
+fn paint_children(
+    frag: &Fragment,
+    text: &dyn TextEngine,
+    canvas: &mut Canvas,
+    dx: f32,
+    dy: f32,
+    view: (f32, f32),
+    clip: Option<Rect>,
+    region: Option<Rect>,
+    container_scroll: &ContainerScroll,
+) {
     let mut indices: Vec<usize> = (0..frag.children.len()).collect();
     indices.sort_by_key(|&i| (paint_z(&frag.children[i]), i as i64));
     for i in indices {
-        paint_fragment(&frag.children[i], text, canvas, dx, dy, clip, region);
+        paint_fragment(&frag.children[i], text, canvas, dx, dy, view, clip, region, container_scroll);
     }
 }
 
@@ -336,22 +362,36 @@ impl PixelSink for ClippedSink<'_> {
     }
 }
 
-/// `inherited_clip` 始终是文档坐标里的裁剪盒；每一层按自己的 dx/dy 换算到视口坐标。
-/// `position: fixed` 的子树把 dx/dy 归零，因此滚动不会让它漂移（S5）。
-fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, dx: f32, dy: f32, inherited_clip: Option<Rect>, region: Option<Rect>) {
+/// 绘制侧与命中侧共用同一换算：`viewport = doc + tx + view`，`view = −Σ祖先容器偏移`。
+/// `inherited_clip` 在「本层偏移后的文档坐标」里；`position: fixed` 的 tx 与 view 都归零（S5）。
+// 与 paint_children 同理：坐标、裁剪与偏移表各自独立传入。
+#[allow(clippy::too_many_arguments)]
+fn paint_fragment(
+    frag: &Fragment,
+    text: &dyn TextEngine,
+    canvas: &mut Canvas,
+    dx: f32,
+    dy: f32,
+    view: (f32, f32),
+    inherited_clip: Option<Rect>,
+    region: Option<Rect>,
+    container_scroll: &ContainerScroll,
+) {
     if frag.style.display == zl_css::Display::None || frag.style.visibility == zl_css::Visibility::Hidden {
         return;
     }
-    let (ddx, ddy) = if frag.style.position == zl_css::Position::Fixed { (0.0, 0.0) } else { (dx, dy) };
-    let rect = frag.rect.translate(ddx, ddy);
+    let fixed = frag.style.position == zl_css::Position::Fixed;
+    // 裁剪盒始终留在文档坐标；只有写入视口坐标时才叠加 tx + view。
+    let (tdx, tdy) = if fixed { (0.0, 0.0) } else { (dx + view.0, dy + view.1) };
+    let rect = frag.rect.translate(tdx, tdy);
     let clip_doc = match (inherited_clip, frag.clip) {
         (Some(a), Some(b)) => Some(intersect_rect(a, b)),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
     };
-    // 自己的背景与边框只受祖先裁剪；自己的 clip 只约束子内容
-    let own_clip = inherited_clip.map(|c| c.translate(ddx, ddy));
+    // 自己的背景与边框只受祖先裁剪；自己的 clip 只约束子内容。
+    let own_clip = inherited_clip.map(|c| c.translate(tdx, tdy));
     if let Some(c) = own_clip {
         if rect.x >= c.right() || rect.y >= c.bottom() || rect.right() <= c.x || rect.bottom() <= c.y {
             return;
@@ -363,7 +403,7 @@ fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, d
         if !in_region {
             return;
         }
-        let limited = intersect_rect(rect, clip_doc.map(|c| c.translate(ddx, ddy)).unwrap_or(rect));
+        let limited = intersect_rect(rect, clip_doc.map(|c| c.translate(tdx, tdy)).unwrap_or(rect));
         if limited.width <= 0.0 || limited.height <= 0.0 {
             return;
         }
@@ -372,9 +412,9 @@ fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, d
         if let Some(r) = region {
             // 字形必须裁到脏区：否则跨边界文本会在调用方未清的像素上二次合成而变暗。
             let mut sink = ClippedSink { canvas, clip: r };
-            text.draw_styled(&mut sink, &frag.text, limited.x, frag.baseline + ddy, frag.style.font_size, frag.style.color, style);
+            text.draw_styled(&mut sink, &frag.text, limited.x, frag.baseline + tdy, frag.style.font_size, frag.style.color, style);
         } else {
-            text.draw_styled(canvas, &frag.text, limited.x, frag.baseline + ddy, frag.style.font_size, frag.style.color, style);
+            text.draw_styled(canvas, &frag.text, limited.x, frag.baseline + tdy, frag.style.font_size, frag.style.color, style);
         }
         return;
     }
@@ -389,16 +429,32 @@ fn paint_fragment(frag: &Fragment, text: &dyn TextEngine, canvas: &mut Canvas, d
         }
         draw_border(canvas, paint_rect, frag.border, frag.style.border_style, frag.style.border_color);
     }
-    paint_children(frag, text, canvas, ddx, ddy, clip_doc, region);
-    // 滚动条占位画在内容之上（B07）
+
+    // 只有可滚容器命中偏移表时才换算子层坐标；clip 同步进入子层坐标系（D-70）。
+    let scrolled = if !fixed && frag.clip.is_some() && matches!(frag.style.overflow, zl_css::Overflow::Scroll | zl_css::Overflow::Auto) {
+        frag.node.and_then(|n| container_scroll.get(&n)).copied()
+    } else {
+        None
+    };
+    let (child_view, child_clip) = match scrolled {
+        // 内容上移 c 后，可见窗口在内容坐标里下移 c，所以裁剪盒沿文档坐标 +c。
+        Some((cx, cy)) => ((view.0 - cx, view.1 - cy), clip_doc.map(|c| c.translate(cx, cy))),
+        None => (view, clip_doc),
+    };
+    let child_view = if fixed { (0.0, 0.0) } else { child_view };
+    let child_tx = if fixed { (0.0, 0.0) } else { (dx, dy) };
+    paint_children(frag, text, canvas, child_tx.0, child_tx.1, child_view, child_clip, region, container_scroll);
+
+    // 滚动条占位画在内容之上（B07）：内容并集按未滚动 doc 坐标算，条固定在 clip 右缘（D-69）。
     if in_region {
         if let Some(c) = frag.clip {
-            let clip = c.translate(ddx, ddy);
             if matches!(frag.style.overflow, zl_css::Overflow::Scroll | zl_css::Overflow::Auto) {
+                let clip = c.translate(tdx, tdy);
                 let mut content = Rect::ZERO;
                 for child in &frag.children {
-                    content = content.union(child.rect.translate(ddx, ddy));
+                    content = content.union(child.rect);
                 }
+                let content = content.translate(tdx, tdy);
                 if let Some(bar) = zl_layout::overflow::scrollbar(clip, content) {
                     let bar = match region {
                         Some(r) => intersect_rect(bar, r),

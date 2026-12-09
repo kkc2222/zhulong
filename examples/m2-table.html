@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>烛龙 · 表格布局展示</title>
+<style>
+    html { background: #f5f7fa; }
+    body { margin: 0; font-size: 16px; color: #222; }
+    h1 { font-size: 24px; margin: 12px 16px; }
+    table { width: 300px; margin: 0 16px 16px; }
+    th, td { border: 1px solid #8899aa; padding: 4px; background: #ffffff; }
+    th { background: #dce6f1; }
+    .note { margin: 0 16px; }
+</style>
+</head>
+<body>
+<h1>表格布局（独立基线，不进十页回归）</h1>
+<table id="t">
+    <thead>
+        <tr><th id="h1">列一</th><th id="h2">列二</th><th id="h3">列三</th></tr>
+    </thead>
+    <tbody>
+        <tr><td id="a">A</td><td id="b">B</td><td id="c">C</td></tr>
+        <tr><td id="d" colspan="2">合并两列</td><td id="e">E</td></tr>
+        <tr><td id="f" rowspan="2">跨两行</td><td id="g">G</td><td id="h">很长很长的文本内容用来验证单元格内按内容宽度断行不溢出</td></tr>
+        <tr><td id="i">I</td><td id="j">J</td></tr>
+    </tbody>
+</table>
+<table id="nested" style="width: 300px; margin: 0 16px 16px">
+    <tr>
+        <td id="outer" style="padding: 0">
+            <table id="inner" style="width: 100%">
+                <tr><th id="n1">内一</th><th id="n2">内二</th></tr>
+                <tr><td id="n3">内三</td><td id="n4">内四</td></tr>
+            </table>
+        </td>
+        <td id="side">侧栏</td>
+    </tr>
+</table>
+<p class="note">以上为表格占位语义展示：colspan / rowspan 只占槽，不做跨格内容重排。</p>
+</body>
+</html>

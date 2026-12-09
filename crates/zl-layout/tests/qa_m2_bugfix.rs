@@ -224,7 +224,9 @@ fn fix_all_examples_content_height_covers_fragments() {
         }
         checked += 1;
     }
-    assert_eq!(checked, 10, "示例页面数：{checked}");
+    // D-59 / L1-T05：新增表格夹具 examples/m2-table.html，示例总数从 10 增至 11；
+    // 该夹具只进独立快照目录，不加入 render_regression 的十页 PAGES。
+    assert_eq!(checked, 11, "示例页面数：{checked}");
 }
 
 #[test]

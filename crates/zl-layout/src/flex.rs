@@ -3,7 +3,7 @@
 //! 只实现一维主轴 + 交叉轴对齐的常见子集，不做网格与嵌套 flex 的完整规范。
 //! 所有函数都是 `Layouter` 的私有扩展，复用块级布局的产物作为 flex item 的测量结果。
 
-use zl_css::{AlignItems, Display, FlexWrap, JustifyContent, Length, Style};
+use zl_css::{AlignItems, AlignSelf, Display, FlexWrap, JustifyContent, Length, Style};
 use zl_dom::NodeId;
 use zl_geom::Rect;
 
@@ -105,6 +105,21 @@ impl<'a> Layouter<'a> {
             width
         };
 
+        // 交叉轴尺寸先于放置算完：wrap-reverse 需要最终交叉轴范围做单次镜像（D-63）。
+        for line in &mut lines {
+            for &i in &line.items {
+                let cross = if row { items[i].rect.height + items[i].margin.sum_v() } else { items[i].rect.width + items[i].margin.sum_h() };
+                line.cross = line.cross.max(cross);
+            }
+        }
+        let cross_extent = if align_cross > 0.0 {
+            align_cross
+        } else {
+            (lines.iter().map(|line| line.cross).sum::<f32>() + gap * lines.len().saturating_sub(1) as f32).max(0.0)
+        };
+        let rev_main = style.flex_direction.is_reverse();
+        let rev_cross = style.flex_wrap == FlexWrap::WrapReverse;
+
         let mut cross_cursor = 0.0f32;
         let mut out = Vec::with_capacity(items.len());
         for line in &mut lines {
@@ -122,14 +137,11 @@ impl<'a> Layouter<'a> {
                     }
                 }
             }
-            // line.cross 只用于推进 cross_cursor；对齐用 align_cross。
-            for &i in &line.items {
-                let cross = if row { items[i].rect.height + items[i].margin.sum_v() } else { items[i].rect.width + items[i].margin.sum_h() };
-                line.cross = line.cross.max(cross);
-            }
             let used: f32 = line.items.iter().map(|&i| bases[i]).sum::<f32>() + gap * (line.items.len().saturating_sub(1)) as f32;
             let justify_free = if definite_main { main_inner - used } else { 0.0 };
             let (before, between) = justify_offsets(style.justify_content, justify_free, line.items.len());
+            // 主轴 indefinite（列向 auto 高）时按本行实际占用做镜像，避免负坐标。
+            let mirror_main = if main_inner > 0.0 { main_inner } else { used };
             let mut main_cursor = before;
             for (pos, &i) in line.items.iter().enumerate() {
                 if pos > 0 {
@@ -142,21 +154,42 @@ impl<'a> Layouter<'a> {
                 let cross_margin = if row { m.sum_v() } else { m.sum_h() };
                 let line_cross = if align_cross > 0.0 { align_cross } else { line.cross };
                 let cross_available = (line_cross - cross_margin).max(0.0);
+
+                // ① 有效交叉轴对齐：item 显式 align-self 覆盖容器 align-items（D-61）。
+                let effective_align = if styles[i].align_self == AlignSelf::Auto {
+                    style.align_items
+                } else {
+                    match styles[i].align_self {
+                        AlignSelf::Start | AlignSelf::Baseline => AlignItems::Start,
+                        AlignSelf::Center => AlignItems::Center,
+                        AlignSelf::End => AlignItems::End,
+                        AlignSelf::Stretch => AlignItems::Stretch,
+                        AlignSelf::Auto => unreachable!("Auto 分支已在上方处理"),
+                    }
+                };
+                // ② 交叉轴尺寸是否 auto 只读样式，不读测量值（R21 唯一判据，D-64）。
+                let cross_is_auto = if row { styles[i].height == Length::Auto } else { styles[i].width == Length::Auto };
                 let mut cross_size = if row { f.rect.height } else { f.rect.width };
-                if style.align_items == AlignItems::Stretch {
+                if effective_align == AlignItems::Stretch && cross_is_auto {
                     cross_size = cross_available;
                 }
-                let cross_offset = match style.align_items {
+                let cross_offset = match effective_align {
                     AlignItems::Stretch => 0.0,
                     AlignItems::Center => (cross_available - cross_size) / 2.0,
                     AlignItems::End => (cross_available - cross_size).max(0.0),
                     AlignItems::Start | AlignItems::Baseline => 0.0,
                 };
+
+                // ③ 先按正向算逻辑坐标，写回物理坐标时只镜像一次；Line.items 始终保 DOM 序。
+                let logical_main = main_cursor + if row { m.left } else { m.top };
+                let logical_cross = cross_cursor + cross_offset + if row { m.top } else { m.left };
+                let main_start = if rev_main { mirror_main - logical_main - main_size } else { logical_main };
+                let cross_start = if rev_cross { cross_extent - logical_cross - cross_size } else { logical_cross };
                 let old_rect = f.rect;
                 let (new_x, new_y) = if row {
-                    (x + main_cursor + m.left, y + cross_cursor + cross_offset + m.top)
+                    (x + main_start, y + cross_start)
                 } else {
-                    (x + cross_cursor + cross_offset + m.left, y + main_cursor + m.top)
+                    (x + cross_start, y + main_start)
                 };
                 if row {
                     f.rect = Rect::new(new_x, new_y, main_size, cross_size);

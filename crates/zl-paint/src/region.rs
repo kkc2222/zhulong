@@ -5,7 +5,7 @@
 //! 因此仍然生效。本函数**不清底色**：调用方先用背景色填同一矩形，再按序重绘。
 
 use zl_geom::Rect;
-use zl_layout::LayoutTree;
+use zl_layout::{ContainerScroll, LayoutTree};
 use zl_text::TextEngine;
 
 use crate::{paint_fragment, Canvas};
@@ -23,8 +23,30 @@ pub fn paint_tree_region(
     scroll: (f32, f32),
     region: Rect,
 ) -> Rect {
+    paint_tree_region_scrolled(tree, text, canvas, scroll, region, &ContainerScroll::new())
+}
+
+/// 带容器滚动偏移的局部重绘；`region` 是文档坐标（含容器偏移），其余同 [`paint_tree_region`]。
+pub fn paint_tree_region_scrolled(
+    tree: &LayoutTree,
+    text: &dyn TextEngine,
+    canvas: &mut Canvas,
+    scroll: (f32, f32),
+    region: Rect,
+    container_scroll: &ContainerScroll,
+) -> Rect {
     let viewport_region = region.translate(-scroll.0, -scroll.1);
-    paint_fragment(&tree.root, text, canvas, -scroll.0, -scroll.1, None, Some(viewport_region));
+    paint_fragment(
+        &tree.root,
+        text,
+        canvas,
+        -scroll.0,
+        -scroll.1,
+        (0.0, 0.0),
+        None,
+        Some(viewport_region),
+        container_scroll,
+    );
 
     let x0 = viewport_region.x.max(0.0);
     let y0 = viewport_region.y.max(0.0);
