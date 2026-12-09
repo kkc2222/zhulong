@@ -24,6 +24,8 @@ pub struct StyledDocument {
     dom: Dom,
     /// 文档中收集到的作者样式表。
     stylesheets: Vec<Stylesheet>,
+    /// 外链样式表的原文缓存（`href` → CSS），供 `reload_stylesheets` 重放。
+    external_css: Vec<(String, String)>,
     /// 视口尺寸（CSS 像素）。
     viewport: Viewport,
     /// 计算样式树。
@@ -44,6 +46,18 @@ impl StyledDocument {
         StyledDocument::from_dom(parse(html), viewport)
     }
 
+    /// 带外链样式表的入口：`<link rel="stylesheet">` 通过 `resolve` 取 CSS 文本。
+    ///
+    /// 取不到的链接按空样式处理，不中断加载；`<style>` 与链接的先后顺序
+    /// 决定层叠顺序（与浏览器一致）。
+    pub fn load_with_css(
+        html: &[u8],
+        viewport: Viewport,
+        resolve: StylesheetResolver<'_>,
+    ) -> StyledDocument {
+        StyledDocument::from_dom_with_css(parse(html), viewport, resolve)
+    }
+
     /// Semantic 文档入口：先补全 `html>head>body`，再按同一口径计算样式（D-21）。
     ///
     /// 与 [`StyledDocument::load`] 并列；`load()` 的片段解析行为与字节产物保持不变。
@@ -53,10 +67,20 @@ impl StyledDocument {
 
     /// 用已有的 DOM 构建样式文档；同样不需要文本引擎。
     pub fn from_dom(dom: Dom, viewport: Viewport) -> StyledDocument {
-        let stylesheets = author_stylesheets(&dom);
+        StyledDocument::from_dom_with_css(dom, viewport, &|_| None)
+    }
+
+    /// 用已有的 DOM + 外链样式解析器构建样式文档（[`StyledDocument::from_dom`] 的带资源版本）。
+    pub fn from_dom_with_css(
+        dom: Dom,
+        viewport: Viewport,
+        resolve: StylesheetResolver<'_>,
+    ) -> StyledDocument {
+        let (stylesheets, external_css) = author_stylesheets_with_cache(&dom, resolve);
         let mut document = StyledDocument {
             dom,
             stylesheets,
+            external_css,
             viewport,
             styles: StyleTree::default(),
             last_revision: u64::MAX,
@@ -130,8 +154,20 @@ impl StyledDocument {
     }
 
     /// 重新收集 `<style>` 元素与行内样式之外的作者样式。
+    ///
+    /// 外链 `<link>` 用**首次加载时**取到的 CSS 文本重放（不在重排时再发网络请求）；
+    /// 加载之后新插入的 `<link>` 不会因为这一次重放而拉取，需要重新打开页面。
     pub fn reload_stylesheets(&mut self) {
-        self.stylesheets = author_stylesheets(&self.dom);
+        let cache = self.external_css.clone();
+        let resolve = |href: &str| {
+            cache
+                .iter()
+                .find(|(known, _)| known == href)
+                .map(|(_, css)| css.clone())
+        };
+        let (stylesheets, external_css) = author_stylesheets_with_cache(&self.dom, &resolve);
+        self.stylesheets = stylesheets;
+        self.external_css = external_css;
         self.styles_dirty = true;
     }
 
@@ -222,13 +258,59 @@ impl StyledDocument {
     }
 }
 
-/// 收集文档里所有 `<style>` 元素的样式表（按文档顺序）。
-fn author_stylesheets(dom: &Dom) -> Vec<Stylesheet> {
-    dom.descendants(dom.document())
-        .filter(|&node| dom.tag(node) == Some("style"))
-        .filter_map(|node| element_text(dom, node))
-        .map(|css| parse_stylesheet(&css))
-        .collect()
+/// 外链样式表的取数回调：给出 `<link href>` 的原文，返回 CSS 文本。
+///
+/// `None` 表示这次取不到（文件不存在、网络失败、不是样式表……）——
+/// 按空样式处理，页面仍然照常渲染，不因为一个外链失败就打不开。
+pub type StylesheetResolver<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+/// 收集文档里的作者样式：`<style>` 文本 + `<link rel="stylesheet">` 外链（按文档顺序）。
+///
+/// 同时把取到的外链原文记进缓存（`href` → CSS），供下次 `reload_stylesheets` 重放。
+fn author_stylesheets_with_cache(
+    dom: &Dom,
+    resolve: StylesheetResolver<'_>,
+) -> (Vec<Stylesheet>, Vec<(String, String)>) {
+    let mut sheets = Vec::new();
+    let mut cache: Vec<(String, String)> = Vec::new();
+    for node in dom.descendants(dom.document()) {
+        let css = match dom.tag(node) {
+            Some("style") => element_text(dom, node).map(|text| text.into_owned()),
+            Some("link") => {
+                // `rel` 按空白分词、大小写不敏感；`disabled` 的链接不参与层叠。
+                let rel = dom.attr(node, "rel").unwrap_or_default().to_ascii_lowercase();
+                if dom.attr(node, "disabled").is_some()
+                    || !rel.split_whitespace().any(|token| token == "stylesheet")
+                {
+                    continue;
+                }
+                // `media` 只认全媒体与屏幕：纯打印样式不进屏幕渲染。
+                let media = dom.attr(node, "media").unwrap_or_default().to_ascii_lowercase();
+                let print_only = media.contains("print")
+                    && !media.contains("all")
+                    && !media.contains("screen");
+                if print_only {
+                    continue;
+                }
+                let Some(href) = dom.attr(node, "href").map(str::trim).filter(|h| !h.is_empty()) else {
+                    continue;
+                };
+                match resolve(href) {
+                    Some(css) => {
+                        cache.push((href.to_string(), css.clone()));
+                        Some(css)
+                    }
+                    // 取不到就跳过这一份，页面照常渲染。
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(css) = css {
+            sheets.push(parse_stylesheet(&css));
+        }
+    }
+    (sheets, cache)
 }
 
 #[cfg(test)]

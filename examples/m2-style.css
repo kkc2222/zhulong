@@ -1,0 +1,34 @@
+body {
+  margin: 24px;
+  background: #f7f8fb;
+  color: #1f2330;
+}
+.hero {
+  background: #24406b;
+  color: #ffffff;
+  padding: 20px 24px;
+  border-radius: 10px;
+}
+.hero h1 { font-size: 26px; margin: 0 0 8px 0; }
+.hero .lead { margin: 0; font-size: 15px; color: #d6e2f5; }
+.cards { display: flex; margin-top: 18px; }
+.card {
+  width: 280px;
+  margin-right: 14px;
+  padding: 12px;
+  background: #ffffff;
+  border: 1px solid #c8d2e2;
+  border-radius: 8px;
+}
+.card h2 { font-size: 17px; margin: 0 0 6px 0; color: #24406b; }
+.card p { font-size: 14px; margin: 0; }
+.foot { margin-top: 18px; font-size: 13px; color: #55617a; }
+.scroller {
+  width: 320px;
+  height: 90px;
+  overflow: scroll;
+  border: 1px solid #9aa8c0;
+  background: #fffdf0;
+  padding: 8px;
+}
+.scroller p { margin: 0 0 8px 0; font-size: 13px; }

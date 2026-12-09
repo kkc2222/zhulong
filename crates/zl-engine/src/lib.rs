@@ -29,7 +29,7 @@ pub use zl_layout::{Fragment, FragmentKind, LayoutTree};
 pub use zl_paint::Canvas;
 
 pub use paint::{content_size, hit_test, paint_styled};
-pub use styled::StyledDocument;
+pub use styled::{StylesheetResolver, StyledDocument};
 
 use zl_css::Overflow;
 use zl_layout::{layout_incremental, ContainerScroll};
@@ -74,9 +74,29 @@ impl Page {
         Page::from_styled(StyledDocument::load(html, viewport), text)
     }
 
+    /// 解析 HTML 并完成样式计算与布局；`<link rel="stylesheet">` 用 `resolve` 取 CSS。
+    pub fn load_with_css(
+        html: &[u8],
+        viewport: Viewport,
+        text: &dyn TextEngine,
+        resolve: StylesheetResolver<'_>,
+    ) -> Page {
+        Page::from_styled(StyledDocument::load_with_css(html, viewport, resolve), text)
+    }
+
     /// 用已有的 DOM 构建页面。
     pub fn from_dom(dom: Dom, viewport: Viewport, text: &dyn TextEngine) -> Page {
         Page::from_styled(StyledDocument::from_dom(dom, viewport), text)
+    }
+
+    /// 用已有的 DOM 构建页面；外链样式表用 `resolve` 取 CSS（脚本写回 DOM 的路径用这个）。
+    pub fn from_dom_with_css(
+        dom: Dom,
+        viewport: Viewport,
+        text: &dyn TextEngine,
+        resolve: StylesheetResolver<'_>,
+    ) -> Page {
+        Page::from_styled(StyledDocument::from_dom_with_css(dom, viewport, resolve), text)
     }
 
     /// 从样式文档补上布局快照。
@@ -327,6 +347,24 @@ impl Page {
     /// 把滚动位置限制在文档范围内。
     pub fn clamp_scroll(&self, scroll: (f32, f32)) -> (f32, f32) {
         paint::clamp_scroll(&self.styled, &self.layout, scroll)
+    }
+
+    /// 点在（视口坐标 + 页面滚动）下命中的**最内层可竖向滚动容器**。
+    ///
+    /// 命中沿 DOM 祖先链回溯：滚动容器里的文字节点先被命中，再往上找最近的
+    /// `overflow:auto|scroll` 且有竖向余量的元素。给外壳的滚轮分派用。
+    pub fn scrollable_container_at(&self, x: f32, y: f32, scroll: (f32, f32)) -> Option<NodeId> {
+        let hit = self.hit_test(x, y, scroll)?;
+        let mut cursor = Some(hit.node);
+        while let Some(node) = cursor {
+            if self.layout.fragments().iter().any(|f| f.node == Some(node) && Self::is_scrollable(f))
+                && self.scroll_range(node).1.1 > 0.0
+            {
+                return Some(node);
+            }
+            cursor = self.styled.dom().parent(node);
+        }
+        None
     }
 
     /// 把当前视口画到画布上。画布尺寸应等于视口尺寸；`background` 是画布底色，

@@ -115,7 +115,61 @@ fn choice_of(path: &Path) -> Result<TextEngineChoice, String> {
 /// `text` 是布局与绘制共用的文本引擎，见 [`resolve_text_engine`]。
 pub fn load_file(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<Page, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("无法读取 {}：{e}", path.display()))?;
-    Ok(Page::load(&bytes, viewport(width, height), text))
+    let location = Location::File(path.to_path_buf());
+    let resolve = stylesheet_resolver(&location, None);
+    Ok(Page::load_with_css(&bytes, viewport(width, height), text, &resolve))
+}
+
+/// 外链样式表的取数回调：按页面的基底把 `href` 解析成本地文件或绝对 URL。
+///
+/// - 页面是本地文件：相对路径按所在目录拼，`file://` 直接转路径；
+/// - 页面是 URL：相对路径按 URL 规则解析，再经 [`Session`] 走网络上下文；
+/// - `data:` 等内联协议暂不支持，返回 `None`（按空样式处理）。
+///
+/// 失败一律只丢这一份 CSS，不打断页面加载。
+pub fn stylesheet_resolver<'a>(
+    location: &'a Location,
+    session: Option<&'a Session>,
+) -> impl Fn(&str) -> Option<String> + 'a {
+    move |href: &str| stylesheet_text(href, location, session)
+}
+
+fn stylesheet_text(href: &str, location: &Location, session: Option<&Session>) -> Option<String> {
+    let href = href.trim();
+    if href.is_empty() {
+        return None;
+    }
+    let lower = href.to_ascii_lowercase();
+    if lower.starts_with("data:") || lower.starts_with("javascript:") {
+        return None;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        let session = session?;
+        return session.load(href).ok().map(|document| decode_css(&document.bytes));
+    }
+    if lower.starts_with("file://") {
+        let path = zl_platform::path::file_url_to_path(href).ok()?;
+        return std::fs::read(path).ok().map(|bytes| decode_css(&bytes));
+    }
+    // 剩下的都按「相对基底」处理。
+    match location {
+        Location::Url(base) => {
+            let absolute = resolve_url(base, href)?;
+            let session = session?;
+            session.load(&absolute).ok().map(|document| decode_css(&document.bytes))
+        }
+        Location::File(path) => {
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let clean = href.split(['?', '#']).next().unwrap_or(href);
+            let joined = parent.join(zl_platform::path::percent_decode(clean));
+            std::fs::read(joined).ok().map(|bytes| decode_css(&bytes))
+        }
+    }
+}
+
+/// CSS 文本按 UTF-8 解码；非法字节替换而不丢整份样式（中文注释/内容不会导致外链失效）。
+fn decode_css(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 /// 当前目录下的视口。
@@ -395,13 +449,23 @@ fn load_location(
                 let document = zl_kernel::DocumentLoader::new()
                     .load_file_url(url)
                     .map_err(|error| LoadFailure::Url(url.clone(), error.to_string()))?;
-                return Ok(Page::load(&document.bytes, viewport(width, height), text));
+                // 外链 CSS 按 `file:` 所在目录解析（file URL 里的百分号编码要先还原）。
+                let base_path = zl_platform::path::file_url_to_path(url).ok();
+                let base = base_path
+                    .as_ref()
+                    .map(|path| Location::File(path.clone()))
+                    .unwrap_or_else(|| Location::Url(url.clone()));
+                let resolve = stylesheet_resolver(&base, None);
+                return Ok(Page::load_with_css(&document.bytes, viewport(width, height), text, &resolve));
             }
             let Some(session) = session else {
                 return Err(LoadFailure::Url(url.clone(), "当前没有网络会话".to_string()));
             };
             let document = session.load(url).map_err(|error| LoadFailure::Url(url.clone(), error.to_string()))?;
-            Ok(Page::load(&document.bytes, viewport(width, height), text))
+            // 相对外链按**最终地址**解析（跟随过重定向后，基底是重定向之后的 URL）。
+            let base = Location::Url(document.final_url.clone());
+            let resolve = stylesheet_resolver(&base, Some(session));
+            Ok(Page::load_with_css(&document.bytes, viewport(width, height), text, &resolve))
         }
     }
 }
@@ -451,6 +515,8 @@ pub struct BrowserShell {
     session: Option<Session>,
     /// 地址栏编辑态；`None` 表示地址栏未聚焦。
     editor: Option<AddressEditor>,
+    /// 指针位置（窗口坐标，含工具栏）；滚轮分派据此判断「滚容器还是滚整页」。
+    pointer: (f32, f32),
 }
 
 impl BrowserShell {
@@ -469,6 +535,7 @@ impl BrowserShell {
             status: None,
             session: None,
             editor: None,
+            pointer: (0.0, 0.0),
         })
     }
 
@@ -497,6 +564,7 @@ impl BrowserShell {
             status: None,
             session,
             editor: None,
+            pointer: (0.0, 0.0),
         })
     }
 
@@ -524,6 +592,7 @@ impl BrowserShell {
             status: None,
             session,
             editor: None,
+            pointer: (0.0, 0.0),
         }
     }
 
@@ -604,12 +673,31 @@ impl BrowserShell {
     }
 
     /// 鼠标滚轮：只作用于内容区。
+    /// 更新指针位置（窗口坐标）；滚轮用这个位置判断指针下面是不是可滚容器。
+    pub fn set_pointer(&mut self, x: f32, y: f32) {
+        self.pointer = (x, y);
+    }
+
+    /// 滚轮：指针停在可竖向滚动的容器上就滚那个容器，否则滚整页。
+    ///
+    /// 容器滚到头再继续滚时把余量交给页面（浏览器的链式滚动），不会「卡死」。
     pub fn wheel(&mut self, delta: i32) -> bool {
+        if self.pointer.1 >= TOOLBAR_HEIGHT as f32 {
+            let page_y = self.pointer.1 - TOOLBAR_HEIGHT as f32;
+            if let Some(node) = self.page.scrollable_container_at(self.pointer.0, page_y, self.scroll) {
+                // 滚轮约定「向上为正」，容器偏移「向下为正」，两套符号在这里对一次（D-67）。
+                let (x, y) = self.page.container_scroll(node);
+                if self.page.set_container_scroll(node, (x, y - delta as f32)) {
+                    return true;
+                }
+            }
+        }
+        let previous = self.scroll;
         self.scroll.1 -= delta as f32;
-        let clamped = self.page.clamp_scroll(self.scroll);
-        let changed = clamped != self.scroll;
-        self.scroll = clamped;
-        changed
+        self.scroll = self.page.clamp_scroll(self.scroll);
+        // 判定「是否真的动了」必须跟滚动前的值比：拿夹取后的值跟自己比永远是 false，
+        // 窗口就不会重绘（旧实现的滚轮等于失效）。
+        self.scroll != previous
     }
 
     /// 键盘滚动与快捷键。
@@ -749,6 +837,7 @@ impl BrowserShell {
     /// - 编辑态点地址栏以外：先退出编辑态，再按普通点击处理——
     ///   点到按钮 / 链接照常导航，点到空白处只是失焦。
     pub fn mouse_down(&mut self, x: f32, y: f32, text: &dyn TextEngine) -> bool {
+        self.pointer = (x, y);
         let bar = address_bar_rect(self.width);
         let in_bar = x >= bar.x && x < bar.right() && y >= bar.y && y < bar.bottom();
         // 编辑态点到地址栏以外会失焦，失焦本身就需要一次重绘（去掉插入符）
@@ -1173,6 +1262,17 @@ pub fn page_from_dom_for_window(
     Page::from_dom(dom, viewport(width, content_height(height)), text)
 }
 
+/// [`page_from_dom_for_window`] 的带外链样式版本：脚本写回 DOM 后，`<link>` 仍然生效。
+pub fn page_from_dom_with_css_for_window(
+    dom: zl_engine::Dom,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    resolve: zl_engine::StylesheetResolver<'_>,
+) -> Page {
+    Page::from_dom_with_css(dom, viewport(width, content_height(height)), text, resolve)
+}
+
 /// 用现成页面走「窗口 / 离屏渲染」分流。
 ///
 /// 与 [`run_window_or_headless_at`] 只差页面来源：这里不读文件，直接用调用方
@@ -1261,6 +1361,7 @@ fn run_window_loop(mut shell: BrowserShell, mut window: Window, text: &dyn TextE
             }
             Event::MouseWheel { delta } => repaint = shell.wheel(delta),
             Event::MouseMove { x, y } => {
+                shell.set_pointer(x, y);
                 let cursor = if shell.is_hand_cursor(x, y) { Cursor::Hand } else { Cursor::Arrow };
                 if cursor != cursor_state {
                     window.set_cursor(cursor);

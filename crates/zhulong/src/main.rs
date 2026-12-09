@@ -193,12 +193,17 @@ fn run() -> Result<(), String> {
             let session = (!options.headless || location.is_url()).then(zhulong::Session::new);
             let outcome = match scripted_dom {
                 Some(dom) => {
-                    let page = zhulong::page_from_dom_for_window(
-                        dom,
-                        width,
-                        height,
-                        choice.engine.as_ref(),
-                    );
+                    // 解析器只借用 session 一小会儿：建完页面就释放，好把 session 交给窗口循环。
+                    let page = {
+                        let resolve = zhulong::stylesheet_resolver(&location, session.as_ref());
+                        zhulong::page_from_dom_with_css_for_window(
+                            dom,
+                            width,
+                            height,
+                            choice.engine.as_ref(),
+                            &resolve,
+                        )
+                    };
                     zhulong::run_page_or_headless(
                         page,
                         &location,

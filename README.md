@@ -77,6 +77,8 @@ target/release/zhulong kb migrate <命名空间>
 ### 窗口操作
 
 - 顶部工具栏四个按钮：**< 后退 / > 前进 / R 刷新 / H 首页**；地址栏显示「页面标题 — 本地路径」。
+- 滚轮（向上为正）：指针停在 `overflow:auto|scroll` 的容器上就滚那个容器，否则滚整页；
+  容器滚到头后余量交给页面（链式），不会卡死在容器里。
 - 快捷键：`Alt+←/→` 后退/前进、`F5` 刷新、`Alt+Home` 首页；`↑↓` 滚动、`PgUp/PgDn` 翻页、
   `Home/End` 到顶/底、`Esc` 退出。
 - 点击网页中的本地链接会压入历史栈（最多 100 条）。窗口都带网络会话：页面里的 `http(s)` 链接可以直接点开，地址栏也能直接输网址。
@@ -207,7 +209,10 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
   `row-reverse`/`column-reverse`/`wrap-reverse`）、
   **表格**（按标签识别 `table`/`thead`/`tbody`/`tfoot`/`tr`/`td`/`th`，列宽均分，`colspan`/`rowspan` 占槽位，
   嵌套表格、`th` 默认加粗居中）、**溢出裁剪与滚动条占位**、
-  **容器滚动 API**（`Page::set_container_scroll` / `container_scroll` / `scroll_range`，绘制与命中共享同一视图变换）、
+  **容器滚动 API**（`Page::set_container_scroll` / `container_scroll` / `scroll_range`、
+  `scrollable_container_at`，绘制与命中共享同一视图变换）、
+  **外链样式表**（`<link rel="stylesheet">`，本地相对路径与绝对 URL，网络经会话加载；
+  `media` 只认屏幕、`disabled` 跳过；取不到就按空样式降级，不影响页面打开）、
   `vertical-align: top/middle/baseline/bottom`、`<button>` UA 样式、
   中英标点禁则（`,` 不落行首、`(` 不落行尾）
 - **绘制**：抗锯齿矩形与遮罩、背景色、实线/虚线/点线边框、文字、透明度合成、PNG 输出
@@ -336,8 +341,10 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
 - 默认解析器是片段模式：不会自动补全 `<html>/<head>/<body>`；语义模式走 `parse_document()` 并列入口补全结构（不改变默认行为）。
 - 布局不支持：`grid`；表格是**占位语义**——列宽一律均分（不按内容自适应），`rowspan` 单元格高度取其跨越各行行高之和，
   跨行内容不做重排/分配，内容超高时会溢出格子；没有边框折叠（`border-collapse`）。
-- `overflow: auto/scroll` 的**容器滚动 API 已就绪**（`set_container_scroll` / `scroll_range`，绘制与命中共用视图变换，
-  滚动条仍是 10px 占位条），但 **GUI 外壳还没接**：滚轮与按键仍滚整页，滚动条不能拖拽，也没有横向滚动交互。
+- `overflow: auto/scroll` 的**容器滚动已接进外壳**：滚轮按指针位置分派（容器优先、到头链式滚整页），
+  滚动条仍是 10px 占位条、不能拖拽，也没有横向滚动交互；嵌套滚动按最内层处理。
+- 外链 CSS 只做 `<link rel="stylesheet">`：不处理 `@import`、`@media` 里的复杂条件、`charset` 声明；
+  外链 404/超时静默降级为空样式（不影响页面打开），但会让页面少一层样式。
 - 表格与滚动容器在增量路径上会整树降级（重排不产生脏区、只改偏移时 `relayout_dirty` 返回 ZERO），不做局部增量。
 - 增量渲染的**内核 API 已完成**（脏集 → 增量样式 → 增量布局 → 增量绘制），增量结果经 QA
   独立对抗验收与全量**逐节点/逐字节/逐像素相等**；但 **GUI 外壳目前仍走全量 `Page::paint`**，
