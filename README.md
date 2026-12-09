@@ -203,8 +203,12 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
   （断行、基线对齐、`<br>`、嵌套行内盒跨行拆分、匿名块）、`inline-block` 收缩适配、
   中日韩文字按字断行与行首行尾禁则、超长单词紧急断行、`text-align`、`line-height`、`white-space`、
   **外边距合并**（相邻/父子/负边距，`inline-block` 不合并）、**相对/绝对/固定定位**与 z-index 绘制顺序、
-  **浮动绕排与 `clear`**、**单轴 flex**（row/column、wrap、grow、align-items、gap）、
-  **溢出裁剪与滚动条占位**、`vertical-align: top/middle/baseline/bottom`、`<button>` UA 样式、
+  **浮动绕排与 `clear`**、**单轴 flex**（row/column、wrap、grow、align-items、`align-self`、gap、
+  `row-reverse`/`column-reverse`/`wrap-reverse`）、
+  **表格**（按标签识别 `table`/`thead`/`tbody`/`tfoot`/`tr`/`td`/`th`，列宽均分，`colspan`/`rowspan` 占槽位，
+  嵌套表格、`th` 默认加粗居中）、**溢出裁剪与滚动条占位**、
+  **容器滚动 API**（`Page::set_container_scroll` / `container_scroll` / `scroll_range`，绘制与命中共享同一视图变换）、
+  `vertical-align: top/middle/baseline/bottom`、`<button>` UA 样式、
   中英标点禁则（`,` 不落行首、`(` 不落行尾）
 - **绘制**：抗锯齿矩形与遮罩、背景色、实线/虚线/点线边框、文字、透明度合成、PNG 输出
 - **文字**：手写的 TrueType 解析器——sfnt 容器与 TTC 集合、`glyf` 简单/复合字形（偏移、缩放、点匹配，
@@ -214,7 +218,8 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
 - **CFF 轮廓**：自研 CFF1 与 CID-keyed CFF（Top DICT 的 `ROS` / `FDArray` / `FDSelect`，
   含真实字体常用的 `FDSelect` format 3）与 Type 2 CharString 解析，`zl-text` 公开 API 不变；
   本机没有真实 CFF 中文字体，只验证了按规范构造的字节可解析（R31）
-- **页面**：视口变化重排、滚动、整篇截图、命中测试、链接拾取、根元素背景铺满画布
+- **页面**：视口变化重排、滚动、整篇截图、命中测试、链接拾取、根元素背景铺满画布、
+  容器滚动偏移（`set_container_scroll`，偏移存 `Page`、不污染布局树）
 - **增量渲染**：DOM 脏集（`DomEdit` / `DirtySet` / `diff`，`lineage` 世系号解决 arena 的
   `NodeId` 稳定性）、增量样式（只重算脏子树，祖先选择器触发保守重算）、增量布局
   （安全门内复用干净子树并平移）、增量绘制（只重绘脏区 + 滚动平移画布）；
@@ -329,10 +334,11 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
   Noto Sans CJK / 思源黑体仍需实机确认；过渡期改用 TrueType 轮廓的中文字体
   （例如文泉驿），或用 `--font` 显式指定一个 `.ttf` 文件。
 - 默认解析器是片段模式：不会自动补全 `<html>/<head>/<body>`；语义模式走 `parse_document()` 并列入口补全结构（不改变默认行为）。
-- 布局不支持：`grid`、**表格**（`table/tr/td` 只按普通块级盒子排列，`rowspan/colspan` 不生效）、
-  多层 flex 的交叉轴覆盖（`align-self`）、真正的滚动条拖拽与横向滚动交互。
-- `overflow: auto/scroll` 只画滚动条占位，不提供拖动与滚动容器内的独立滚动；页面级滚动由窗口负责。
-- `display: inline-flex` 的交叉轴对齐按容器统一处理，不读取单个 item 的覆盖值。
+- 布局不支持：`grid`；表格是**占位语义**——列宽一律均分（不按内容自适应），`rowspan` 单元格高度取其跨越各行行高之和，
+  跨行内容不做重排/分配，内容超高时会溢出格子；没有边框折叠（`border-collapse`）。
+- `overflow: auto/scroll` 的**容器滚动 API 已就绪**（`set_container_scroll` / `scroll_range`，绘制与命中共用视图变换，
+  滚动条仍是 10px 占位条），但 **GUI 外壳还没接**：滚轮与按键仍滚整页，滚动条不能拖拽，也没有横向滚动交互。
+- 表格与滚动容器在增量路径上会整树降级（重排不产生脏区、只改偏移时 `relayout_dirty` 返回 ZERO），不做局部增量。
 - 增量渲染的**内核 API 已完成**（脏集 → 增量样式 → 增量布局 → 增量绘制），增量结果经 QA
   独立对抗验收与全量**逐节点/逐字节/逐像素相等**；但 **GUI 外壳目前仍走全量 `Page::paint`**，
   所以界面上还看不到增量带来的提速；GPU 合成仍无，整帧软件光栅化（对当前规模的页面在 10ms 量级）。
@@ -342,6 +348,9 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
 
 - **M1 文本**（已完成）：TrueType/OpenType 解析与字形光栅化（抗锯齿、中文）、`kern` 字距、合成加粗
 - **M2 布局**（已完成）：外边距合并、定位、浮动、单轴 flex、溢出裁剪、行内对齐与断行禁则、渲染基线、浏览器外壳
+  - **L1 布局补齐**（第一组，2026-12-09）：表格（占位语义 + 嵌套 + `th` 默认样式）、flex
+    `align-self` / `row-reverse` / `column-reverse` / `wrap-reverse`、容器滚动 API；
+    十页 PNG 逐字节零变化，表格 PNG 独立基线；全量 2290 / 0 / 6
 - **M3 网络**（已完成，2026-11-28）：HTTP/1.1 客户端、URL 解析与编码、GB18030/GBK 解码、
   网络上下文与内核接入、CFF 字体、SChannel TLS 后端、headless 降级、跨平台护栏；
   批次 A/B/C 全部交付，基线 1071 / 0 / 3，HTTPS 生产接线与握手残帧修复同日完成。
