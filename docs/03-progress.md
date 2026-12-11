@@ -6,9 +6,9 @@
 | 项 | 值 |
 | --- | --- |
 | 快照日期 | 2026-12-11 |
-| 当前 HEAD | `082963e`（第二组 GUI 增量渲染结项：工程师 `b3b069e` → P0 修复 `95cbb13` → QA 向量 `80aa9db` → 文档入库）；见 `git log -1` |
+| 当前 HEAD | `22819f1`（第二组 GUI 增量渲染结项：工程师 `b3b069e` → P0 修复 `95cbb13` → QA 向量 `80aa9db` + 扩散向量 `b690303` → 文档入库）；见 `git log -1` |
 | 远程 | `origin/main` 原同步至 `591e0b6`（第一组与可用性第一批收尾）；本次收尾将第二组 4 个提交整体推送同步 |
-| 全量测试基线 | **2326 通过 / 0 失败 / 6 忽略**（2026-12-11 `CARGO_INCREMENTAL=0 cargo test --workspace --offline` 运行时实测，遍历全部 `test result:` 行求和；M6B 终态 2145 → 地址栏 QA 2223 → D-54 合流 2226 → 合并后 2230 → L1 工程师 2263 → L1 QA 独立向量 2290 → 可用性第一批 2299 → 第二组工程师 2310 → P0 修复 + QA 15 + 回归 1 = 2326，忽略项不增） |
+| 全量测试基线 | **2330 通过 / 0 失败 / 6 忽略**（2026-12-11 `CARGO_INCREMENTAL=0 cargo test --workspace --offline` 运行时实测，遍历全部 `test result:` 行求和；M6B 终态 2145 → 地址栏 QA 2223 → D-54 合流 2226 → 合并后 2230 → L1 工程师 2263 → L1 QA 独立向量 2290 → 可用性第一批 2299 → 第二组工程师 2310 → P0 修复 + QA 15 + 回归 1 = 2326 → QA 同类隐患扩散 4 = 2330，忽略项不增；主理人在最终 HEAD 独立实测一致） |
 | 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
 | 依赖 | 30 个自有 crate + **用户批准的两枚第三方闭包**：`wasmi = "=0.32.3"`（仅 `zl-wasm`）与 **`boa_engine = "=0.22.0"`（仅 `zl-js-boa`，U-M6B-1）**；`Cargo.lock` 里 `source =` 157 行，逐包核验全部落在 wasmi ∪ boa 双闭包内（D-44/D-45 判定口径；QA 用自写解析器独立核对 + 假包负例拦截实证） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（25 处 `// SAFETY:`，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；M7/M8/M6B 新增 crate 全部 `forbid(unsafe_code)`（含 `zl-js-boa`，宿主回调走 D-46 零 unsafe 桥接） |
@@ -272,10 +272,11 @@
 | --- | --- |
 | 文档 | `docs/18-shell-incremental-prd.md`（12 条 P0 / C1–C8 / 10 个待确认问题）、`docs/19-shell-incremental-design.md`（5 阶段 T01–T05 / 12 工作项 W01–W12 / D-77~D-90 裁定） |
 | 代码提交 | `b3b069e`（外壳增量入口 `render_incremental` + `PaintStats` + `Page::repaint_region`/`container_scroll_entries` + 9 条自测） → `95cbb13`（P0 修复） |
-| QA 提交 | `80aa9db`（15 条独立对抗向量 `qa_g2_independent.rs`） |
-| 全量基线 | 2299 → 2310（工程师 +11）→ **2326 通过 / 0 失败 / 6 忽略**（QA +15、修复回归 +1），忽略项不增；主理人在最终提交态独立实测一致 |
+| QA 提交 | `80aa9db`（15 条独立对抗向量）+ `b690303`（Round 2 同类隐患扩散 4 条），共 19 条 `qa_g2_independent.rs` |
+| 全量基线 | 2299 → 2310（工程师 +11）→ 2326（QA +15、修复回归 +1）→ **2330 通过 / 0 失败 / 6 忽略**（QA 扩散 +4），忽略项不增；主理人在最终 HEAD 独立实测一致 |
 | 真走增量证伪 | QA 自造 `GlyphProbe`（代理层逐方法计数、避免 `draw_styled` 默认转调二次计数）+ 脏区面积 < 视口 + `paint_stats` 区域路径 + 机械「变化像素 ⊆ 脏区」+ 与 fresh 全量逐字节相等，**三方交叉全成立**；反例确认滚回顶部不借全量蒙混 |
-| QA Round 1 P0 | 半透明底色 `rgba(255,0,0,0.5)` 降级走 `full_repaint` 时复用带旧像素的持久画布，`color.over(旧像素)` 二次合成变暗（159376 字节不一致）；修复为 paint 前 `*content = Canvas::new(...)` 丢弃旧像素，与冻结 `render()` 全新画布语义一致；工程师排查全仓 3 处 `page.paint` 与 region/合成路径，无同类遗留 |
+| QA Round 1 P0 | 半透明底色 `rgba(255,0,0,0.5)` 降级走 `full_repaint` 时复用带旧像素的持久画布，`color.over(旧像素)` 二次合成变暗（159376 字节不一致）；修复为 paint 前 `*content = Canvas::new(...)` 丢弃旧像素，与冻结 `render()` 全新画布语义一致；加强版断言与 fresh 全量差异字节数精确为 0 |
+| Round 2 扩散证伪 | QA 另造 4 条向量、以全新 `Page::load` 为 oracle（零共享，杜绝共用坏画布自证）：首帧/resize/导航结构性全量、降级后连续两次滚动、`alpha<1` 下 region 路径恒 0 并全落 full_fallback、`compose_frame` 空转与地址栏态——全部逐字节相等，**未发现第二处二次合成**；19 条自造向量全绿 |
 | 裁定落地 | D-77 加法式 `render_incremental(&mut self)`、`render(&self)`/`shell_canvas()` 冻结不用 RefCell；D-78 持久状态全放外壳私有字段；D-79 工具栏逐字复制私有 helper；D-80 `Page::repaint_region` 加法式封装（有逐节点 getter 但无整表 getter，封装仍必需）；D-81 容器偏移 ZERO 不跳过、脏区含 10px 灰条；D-82 坐标单一口径（视口=文档−scroll，relayout 脏区先 −scroll、repaint 内部 +scroll）；D-83 统计真实调用点计数；D-84 降级六类→全量并记 full_fallback；D-85 判脏键 `self.scroll != previous`、`prev=painted_scroll`（禁止回退 0ab2929 老 bug）；D-86 三方交叉缺一判失败；D-87 CLI 排除；D-88 历史追记；D-89 平台层零改动；D-90 全量 oracle=全新 Page::load、禁 UPDATE_SNAPSHOTS |
 | 边界与红线 | 10 页 PNG 独立 SHA256 逐页零变化；`main.rs`/平台层/`wheel()` 本体 diff 0；`Page` 既有公开签名零删改；`Cargo.lock` diff 0、`source =` 157；unsafe 仅 win32 25/schannel 14；冻结类型零 diff；五处 PNG 检查点 P-1~P-5 全过 |
 | 遗留（P2，非本轮引入） | 内核 `Page::set_scroll`（M4 既有代码，本组零改动）对 `border-bottom` 元素 + 非对齐滚动量存在 1px 接缝；QA 调整夹具避开，不阻断结项；是否另立内核 QA 项由主理人裁定 |
