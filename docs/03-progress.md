@@ -6,10 +6,10 @@
 | 项 | 值 |
 | --- | --- |
 | 快照日期 | 2026-12-11 |
-| 当前 HEAD | 第三组字体与文本质量结项（工程师 `e5f538c` → P0 规范字段序修复 `a238fc4` → QA 独立向量 `83a713e` → PRD/设计 `c4643e9` → 文档快照收尾）；见 `git log -1` |
-| 远程 | `origin/main` 原同步至 `082160b`（第二组结项，基线 2330）；本次收尾将第三组 4 个提交 + 文档快照整体推送同步 |
-| 全量测试基线 | **2373 通过 / 0 失败 / 6 忽略**（2026-12-11 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测，遍历全部 242 条 `test result:` 行求和、零失败行、忽略项不增；第二组终态 2330 → 第三组工程师自测 + QA 独立 21 例 + 回归 = 2373；主理人在最终 HEAD 独立实测，与 QA Round 2 日志 `qa_full_round2.log` 一致） |
-| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强前完成三组**：第一组 CSS 布局补齐（表格 / flex reverse / align-self / 容器滚动）、第二组 GUI 外壳消费增量 API、第三组字体与文本质量（回退链 + GPOS 最小子集，QA Round 2 `ROUTE: NoOne`）；第四组浏览器实用小功能待启动；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
+| 当前 HEAD | 第四组浏览器实用小功能结项（工程师 `0cf1e65` → 自测 `6ef11cf` → QA 独立向量 `8d72820` → PRD/设计 `de92cbe` → 文档快照收尾）；见 `git log -1` |
+| 远程 | `origin/main` 原同步至 `b1978b7`（第三组结项，基线 2373）；本次收尾将第四组 4 个提交 + 文档快照整体推送同步 |
+| 全量测试基线 | **2439 通过 / 0 失败 / 6 忽略**（2026-12-11 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测，遍历全部 `test result:` 行求和、零失败行、忽略项不增；第三组终态 2373 → 第四组工程师自测 +26 = 2399 → QA 独立 40 例 = 2439；主理人在最终 HEAD 独立实测，与 QA 单进程全量日志 `qa_yan_full_baseline_final.log` 一致） |
+| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强全部完成**：第一组 CSS 布局补齐（表格 / flex reverse / align-self / 容器滚动）、第二组 GUI 外壳消费增量 API、第三组字体与文本质量（回退链 + GPOS 最小子集）、第四组浏览器实用小功能（Ctrl+F 查找 / Ctrl+D 收藏 / Ctrl+H 历史浮层，QA 自造 40 例 `ROUTE: NoOne`），四组均 QA 结项；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
 | 依赖 | 30 个自有 crate + **用户批准的两枚第三方闭包**：`wasmi = "=0.32.3"`（仅 `zl-wasm`）与 **`boa_engine = "=0.22.0"`（仅 `zl-js-boa`，U-M6B-1）**；`Cargo.lock` 里 `source =` 157 行，逐包核验全部落在 wasmi ∪ boa 双闭包内（D-44/D-45 判定口径；QA 用自写解析器独立核对 + 假包负例拦截实证） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（25 处 `// SAFETY:`，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；M7/M8/M6B 新增 crate 全部 `forbid(unsafe_code)`（含 `zl-js-boa`，宿主回调走 D-46 零 unsafe 桥接） |
 
@@ -296,10 +296,25 @@
 | 明确不做 | 默认 `resolve_text_engine` 自动装配链（保持既有单字体行为）；GSUB / liga；PairPos format 2；ScriptList / FeatureList 选择；真机 CFF 中文字体覆盖（R31/N21 单独排期） |
 | 边界与红线 | `TextEngine` 五方法签名 / `ShapedGlyph` 字段 / `Cmap::glyph()` 公开行为 / `tiny.ttf` 与 `tiny_font.rs` 全部零 diff；10 页 PNG + tiny.ttf 汇总 SHA256 与基线逐字节一致；`Cargo.lock` diff 0、`source =` 157；unsafe 仅 win32 25 / schannel 14；三路径无漂移（显式链、单元素链、默认单字体） |
 
+## 第四组 浏览器实用小功能落地实测（2026-12-11，QA 2 轮 `ROUTE: NoOne`）
+
+| 项 | 实测值 |
+| --- | --- |
+| 文档 | `docs/22-browser-utilities-prd.md`（6 P0 / 3 P1 / 5 P2，C1–C9）、`docs/23-browser-utilities-design.md`（927 行，D-109~D-132，T01–T05、Q1–Q15） |
+| 代码提交 | `0cf1e65`（实现：Key 18→21、find.rs/bookmarks.rs、render_with_overlays、窗口循环切换、收藏与历史交互） → `6ef11cf`（工程师自测 26 例） |
+| QA 提交 | `8d72820`（自造 40 例：纯函数 6 / 交互 7 / 收藏 8 / 历史 6 / 叠加像素 7 / 边界扩散 6） |
+| 全量基线 | 2373 → 2399（工程师 +26）→ **2439 通过 / 0 失败 / 6 忽略**（QA +40），忽略项不增；主理人在最终 HEAD 独立实测（运行时 `test result:` 行求和，零失败行）与 QA 单进程全量日志一致 |
+| 能力落地 | Ctrl+F 页面内查找（`collect_find_matches` 片段内子串匹配，ASCII 不区分大小写 / 中文原样，复用 `AddressEditor` 中文字符边界，Enter 循环、实时重算、中文提示）；Ctrl+D 本地收藏（`zl-json` 落 `data_dir()/bookmarks.json`，display 精确去重，失败回滚 + 中文原因）；Ctrl+H 历史浮层（最近 ≤20 条、↑↓/PgUp/PgDn/Enter/Escape + 点击条目直达）；新绘制入口 `render_with_overlays` 叠加高亮/查找框/浮层，三态互斥 R1/R2/R3 |
+| 主理人裁定 | C1 接受平台最小增量（Key 末尾追加三变体 + win32 三纯逻辑 arm，unsafe 不增）；C2/C3 缩放与多窗口重写确认不做移 P2；C4 收窄只做片段内匹配、跨片段作废移 P2；C5 高亮走新入口但**强制窗口循环两处 present 切换**（否则功能不可见）；C6 收藏落 data_dir；C7 历史下拉本组交付；C8 查找态 Esc 只关查找；C9 精确去重。追加裁定：U4 点击跳转必做、U5 编辑态 Ctrl+F 清编辑进查找、**U8 禁用 `unreachable!` 改 `ShellCommand::None`**（软约定可被直构状态绕过，panic 不可接受） |
+| QA 对抗要点 | 编译期源码断言窗口循环内 `render_with_overlays` 恰好 2 次、`render_incremental` 0 次；无叠加帧与冻结入口逐字节相等；工具条 760×48 全宽逐像素零覆盖；`CharDecoder.push(0x04)==None` 且 `0x64=='d'`，三态注入 Ctrl+D 增收藏不插 'd'、3 条预置收藏回滚顺序不变；R1/R2/R3 互斥帧与纯参考帧逐字节相等；跨标签词「烛〈span〉照」不命中（C4 成立）；25 次导航浮层只显最近 20 条 |
+| QA Round 1 | 抓到 6 个**测试自身缺陷**（同片段期望数错、Rust 字节串禁非 ASCII、Option move、整帧断言过宽、硬编码盘符触发既有跨平台护栏 G5），均自造向量问题、非源码 Bug，QA 自行修正；单进程复跑中途 4 例 cli_compat 失败系并发 cargo 重建竞争，非源码问题 |
+| 边界与红线 | 10 页 PNG SHA256 逐页零变化（前后 diff 空、render_regression 1/1）；`Cargo.lock` diff 0、`source =` 157；`// SAFETY:` 计数 win32 25 / schannel 14（宽松词频 29/19 不增）；核心 crate `forbid(unsafe_code)`；冻结公开签名 diff 仅新增 `render_with_overlays`；Key 旧 18 变体零 diff；P2 项（缩放/多窗口/源码/Tab/滚动条）零夹带；`unreachable!` 新代码 0 |
+| P2 遗留（本组新增） | 缩放（全链路无 scale 因子，resize ≠ zoom）、多窗口/任务切换（`WindowSet` 未被 GUI 消费，需重写事件循环）、跨片段查找、查找态 Ctrl+F 真选区（AddressEditor 无选区字段）、收藏点击面板、滚动条绘制；均单独立项，不并入本组 |
+
 ## 下一步建议
 
 1. **第三组：字体与文本质量**（已完成，见上表）：回退链 + GPOS PairPos/MarkToBase 最小子集，QA Round 2 `ROUTE: NoOne`；真机 CFF 中文字体验证单独排期（R31/N21）。
-2. **第四组：浏览器实用小功能**（下一步）：页面内查找（Ctrl+F）、缩放、多窗口/任务切换增强等；注意与已做的地址栏输入、外链 CSS、滚轮分派协同。
+2. **第四组：浏览器实用小功能**（已完成，见上表）：Ctrl+F 查找 / Ctrl+D 收藏 / Ctrl+H 历史浮层，QA 自造 40 例 `ROUTE: NoOne`；缩放与多窗口重写按 C2/C3 移 P2，需用户单独立项。
 3. **内核 1px 接缝（上表 P2）**：若决定处理，单独立项验证 `Page::set_scroll` 的 M4 区域重绘与 `border-bottom` 边界。
 4. **CLI 脚本 DOM 回灌（QA P2 观察）**：页面脚本的 DOM 修改目前由内核集成夹具验证，CLI 渲染仍用独立加载的 DOM，用户可能误以为「脚本没跑」（R-8）；合并需一次编排/ABI 裁定，单独排期。
 5. **M6B 遗留按需排期**：外部脚本 `src` 真实加载（M6-20-e，P1）、句柄/启动优化与启动耗时记录（M6-19-e，P1）、兼容矩阵扩展（M6-21-d，P1）；真实 `async` 并发与严格 `defer`（M6-20-f，P2）、QuickJS-NG 评估（M6-21-e，条件触发）、Test262 全量（M6-21-f，不承诺）。

@@ -70,7 +70,7 @@ target/release/zhulong kb migrate <命名空间>
 运行测试：`cargo test --workspace --offline`（含 6 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手等）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 2373 通过 / 0 失败 / 6 忽略（2026-12-11 第三组字体与文本质量结项实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 2439 通过 / 0 失败 / 6 忽略（2026-12-11 第四组浏览器实用小功能结项实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -80,7 +80,7 @@ target/release/zhulong kb migrate <命名空间>
 - 滚轮（向上为正）：指针停在 `overflow:auto|scroll` 的容器上就滚那个容器，否则滚整页；
   容器滚到头后余量交给页面（链式），不会卡死在容器里。
 - 快捷键：`Alt+←/→` 后退/前进、`F5` 刷新、`Alt+Home` 首页；`↑↓` 滚动、`PgUp/PgDn` 翻页、
-  `Home/End` 到顶/底、`Esc` 退出。
+  `Home/End` 到顶/底、`Esc` 退出（在查找态或历史浮层里只关闭浮层，不退出程序）。
 - 快捷键（第四组）：`Ctrl+F` 页面内查找（再按一次跳到下一命中）、`Ctrl+D` 收藏/取消收藏当前页（落在本机数据目录）、`Ctrl+H` 打开/关闭历史浮层（`↑↓` 选择、`Enter` 跳转、`Esc` 关闭，也可点击条目直达）。
 - 点击网页中的本地链接会压入历史栈（最多 100 条）。窗口都带网络会话：页面里的 `http(s)` 链接可以直接点开，地址栏也能直接输网址。
 - 地址栏按「浏览器」口径解析：`www.baidu.com`、`example.com/a?b=1` 这类没写协议的输入会补 `https://`；真实存在的文件路径、盘符路径、`demo.html` 这种文件名仍按本地文件打开。命令行 `zhulong open` 的口径不变（没协议就是文件）。
