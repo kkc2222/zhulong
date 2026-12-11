@@ -6,10 +6,10 @@
 | 项 | 值 |
 | --- | --- |
 | 快照日期 | 2026-12-11 |
-| 当前 HEAD | `22819f1`（第二组 GUI 增量渲染结项：工程师 `b3b069e` → P0 修复 `95cbb13` → QA 向量 `80aa9db` + 扩散向量 `b690303` → 文档入库）；见 `git log -1` |
-| 远程 | `origin/main` 原同步至 `591e0b6`（第一组与可用性第一批收尾）；本次收尾将第二组 4 个提交整体推送同步 |
-| 全量测试基线 | **2330 通过 / 0 失败 / 6 忽略**（2026-12-11 `CARGO_INCREMENTAL=0 cargo test --workspace --offline` 运行时实测，遍历全部 `test result:` 行求和；M6B 终态 2145 → 地址栏 QA 2223 → D-54 合流 2226 → 合并后 2230 → L1 工程师 2263 → L1 QA 独立向量 2290 → 可用性第一批 2299 → 第二组工程师 2310 → P0 修复 + QA 15 + 回归 1 = 2326 → QA 同类隐患扩散 4 = 2330，忽略项不增；主理人在最终 HEAD 独立实测一致） |
-| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
+| 当前 HEAD | 第三组字体与文本质量结项（工程师 `e5f538c` → P0 规范字段序修复 `a238fc4` → QA 独立向量 `83a713e` → PRD/设计 `c4643e9` → 文档快照收尾）；见 `git log -1` |
+| 远程 | `origin/main` 原同步至 `082160b`（第二组结项，基线 2330）；本次收尾将第三组 4 个提交 + 文档快照整体推送同步 |
+| 全量测试基线 | **2373 通过 / 0 失败 / 6 忽略**（2026-12-11 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测，遍历全部 242 条 `test result:` 行求和、零失败行、忽略项不增；第二组终态 2330 → 第三组工程师自测 + QA 独立 21 例 + 回归 = 2373；主理人在最终 HEAD 独立实测，与 QA Round 2 日志 `qa_full_round2.log` 一致） |
+| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强前完成三组**：第一组 CSS 布局补齐（表格 / flex reverse / align-self / 容器滚动）、第二组 GUI 外壳消费增量 API、第三组字体与文本质量（回退链 + GPOS 最小子集，QA Round 2 `ROUTE: NoOne`）；第四组浏览器实用小功能待启动；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
 | 依赖 | 30 个自有 crate + **用户批准的两枚第三方闭包**：`wasmi = "=0.32.3"`（仅 `zl-wasm`）与 **`boa_engine = "=0.22.0"`（仅 `zl-js-boa`，U-M6B-1）**；`Cargo.lock` 里 `source =` 157 行，逐包核验全部落在 wasmi ∪ boa 双闭包内（D-44/D-45 判定口径；QA 用自写解析器独立核对 + 假包负例拦截实证） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（25 处 `// SAFETY:`，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；M7/M8/M6B 新增 crate 全部 `forbid(unsafe_code)`（含 `zl-js-boa`，宿主回调走 D-46 零 unsafe 桥接） |
 
@@ -281,10 +281,25 @@
 | 边界与红线 | 10 页 PNG 独立 SHA256 逐页零变化；`main.rs`/平台层/`wheel()` 本体 diff 0；`Page` 既有公开签名零删改；`Cargo.lock` diff 0、`source =` 157；unsafe 仅 win32 25/schannel 14；冻结类型零 diff；五处 PNG 检查点 P-1~P-5 全过 |
 | 遗留（P2，非本轮引入） | 内核 `Page::set_scroll`（M4 既有代码，本组零改动）对 `border-bottom` 元素 + 非对齐滚动量存在 1px 接缝；QA 调整夹具避开，不阻断结项；是否另立内核 QA 项由主理人裁定 |
 
+## 第三组 字体与文本质量落地实测（2026-12-11，QA Round 2 `ROUTE: NoOne`）
+
+| 项 | 实测值 |
+| --- | --- |
+| 文档 | `docs/20-text-quality-prd.md`（12 条 P0 / 6 条 P1 / 5 条 P2）、`docs/21-text-quality-design.md`（D-91~D-108 裁定） |
+| 代码提交 | `e5f538c`（字体回退链 `FontFallbackChain` + GPOS PairPos/MarkToBase 最小子集 + 9+5+3 条自测） → `a238fc4`（P0 规范字段序修复 + 整表容错加固 + 夹具按规范重建） |
+| QA 提交 | `83a713e`（21 条独立对抗向量：规范 GPOS 夹具 / 三路径一致性 / 契约冻结 / 端到端） |
+| 全量基线 | 2330 → **2373 通过 / 0 失败 / 6 忽略**，忽略项不增；主理人在最终 HEAD 独立实测（242 条 `test result:` 行求和、零失败行），与 QA Round 2 日志一致 |
+| 能力落地 | 字体回退链按字符 / 家族逐字形选字体（`Arc` 身份去重、链长上限 8、空链 BitmapFont 兜底）；GPOS PairPos format 1 字距 + MarkToBase format 1 附着定位；D-92 唯一 `plan()` 收敛三路径回退决策；D-96 GPOS 与旧 `kern` 按字形对二选一、永不双算；D-103 run 分段委托、跨字体不做 kern/GPOS；D-104 有可用 PairPos 时 `advance` 必走 `shape()`；D-106 MarkToBase 坐标单一口径 |
+| QA Round 1 P0 | 假 GPOS 共谋假绿：工程师 `parse_pair_pos` 把 PairPosFormat1 头字段序读错（读成 +4 pairValueCount / +6 offsets / +8,+10 valueFormats），且自造夹具用同一错误布局生成，故自测全绿。QA 按 OpenType 官方规范自造夹具证明 `advance("Ad",1000)` 应为 2150 却退化为旧 kern 的 2300、mark `x_offset` 应为 -800 却为 0。三处权威交叉印证（微软 OpenType 规范 Example 4 / HarfBuzz `PairPosFormat1.hh` / Wine 结构体）后修复：规范字段序为 +4/+6 valueFormat、+8 pairSetCount、+10 pairSetOffsets；`GposTable::parse` 改逐 lookup 容错；夹具按规范重建。Round 2 7/7 全绿，三值 1800/1850/1650 精确 |
+| 主理人裁定（口径修订） | 工程师上报「完整逐 lookup 容错」与 QA 断言 `broken_gpos_bytes_degrade_byte_for_byte_to_no_gpos`（坏表整体降级）冲突。裁定保持现状：硬要求 #2 口径修订为「合法类型 1..=9 按类型跳过 + 坏表整体降级」，理由是真实字体最常见的是不支持的 lookupType（已跳过），子表结构损坏与非法 type 属数据明确损坏、整体降级是安全保守语义（P2 非 P0/P1），且不推翻已锁定的 QA Round 2 基线 |
+| P2 遗留 | 对等逐 lookup 容错（坏 PairPos 只跳 PairPos、坏 MarkToBase 只跳 MarkToBase）需 QA 先统一两条测试口径（`broken_gpos...` 断言整体相等 vs `corrupted_mark_anchors...` 注释称 PairPos 仍有效），单独立项，不并入本组 |
+| 明确不做 | 默认 `resolve_text_engine` 自动装配链（保持既有单字体行为）；GSUB / liga；PairPos format 2；ScriptList / FeatureList 选择；真机 CFF 中文字体覆盖（R31/N21 单独排期） |
+| 边界与红线 | `TextEngine` 五方法签名 / `ShapedGlyph` 字段 / `Cmap::glyph()` 公开行为 / `tiny.ttf` 与 `tiny_font.rs` 全部零 diff；10 页 PNG + tiny.ttf 汇总 SHA256 与基线逐字节一致；`Cargo.lock` diff 0、`source =` 157；unsafe 仅 win32 25 / schannel 14；三路径无漂移（显式链、单元素链、默认单字体） |
+
 ## 下一步建议
 
-1. **第三组：字体与文本质量**：字体回退链、GPOS 整形、字距调整；本机无真实 CFF 中文字体，可先做可测部分，真机验证单独排期（R31/N21）。
-2. **第四组：浏览器实用小功能**：页面内查找（Ctrl+F）、缩放、多窗口/任务切换增强等；注意与已做的地址栏输入、外链 CSS、滚轮分派协同。
+1. **第三组：字体与文本质量**（已完成，见上表）：回退链 + GPOS PairPos/MarkToBase 最小子集，QA Round 2 `ROUTE: NoOne`；真机 CFF 中文字体验证单独排期（R31/N21）。
+2. **第四组：浏览器实用小功能**（下一步）：页面内查找（Ctrl+F）、缩放、多窗口/任务切换增强等；注意与已做的地址栏输入、外链 CSS、滚轮分派协同。
 3. **内核 1px 接缝（上表 P2）**：若决定处理，单独立项验证 `Page::set_scroll` 的 M4 区域重绘与 `border-bottom` 边界。
 4. **CLI 脚本 DOM 回灌（QA P2 观察）**：页面脚本的 DOM 修改目前由内核集成夹具验证，CLI 渲染仍用独立加载的 DOM，用户可能误以为「脚本没跑」（R-8）；合并需一次编排/ABI 裁定，单独排期。
 5. **M6B 遗留按需排期**：外部脚本 `src` 真实加载（M6-20-e，P1）、句柄/启动优化与启动耗时记录（M6-19-e，P1）、兼容矩阵扩展（M6-21-d，P1）；真实 `async` 并发与严格 `defer`（M6-20-f，P2）、QuickJS-NG 评估（M6-21-e，条件触发）、Test262 全量（M6-21-f，不承诺）。

@@ -70,7 +70,7 @@ target/release/zhulong kb migrate <命名空间>
 运行测试：`cargo test --workspace --offline`（含 6 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手等）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 2330 通过 / 0 失败 / 6 忽略（2026-12-11 第二组 GUI 增量渲染结项实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 2373 通过 / 0 失败 / 6 忽略（2026-12-11 第三组字体与文本质量结项实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -220,6 +220,9 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
   嵌套上限 8 层）、cmap 格式 4/12、`hmtx` 步进、`kern` 格式 0 字距；扫描线非零环绕覆盖率光栅化
   （竖直 4 级采样、水平解析精确）、1/4 像素子像素定位、按字形 + 字号缓存的掩码、合成加粗；
   缺字回退 `.notdef`；解析全程带边界检查，坏字体只会得到错误而不会 panic
+- **字体回退链与 GPOS**：`FontFallbackChain` 可按字符/家族逐字形选字体（需显式装配，默认保持单字体行为）；
+  GPOS PairPos format 1 字距 + MarkToBase format 1 附着定位，与旧 `kern` 按字形对二选一不双算，
+  坏表整体降级为无 GPOS；GSUB/liga 与真机 CFF 中文字体覆盖未做
 - **CFF 轮廓**：自研 CFF1 与 CID-keyed CFF（Top DICT 的 `ROS` / `FDArray` / `FDSelect`，
   含真实字体常用的 `FDSelect` format 3）与 Type 2 CharString 解析，`zl-text` 公开 API 不变；
   本机没有真实 CFF 中文字体，只验证了按规范构造的字节可解析（R31）
