@@ -79,12 +79,14 @@ pub fn gpos_bytes() -> Vec<u8> {
     put_u16(&mut t, 24, 1); // subTableCount
     put_u16(&mut t, 26, 8); // PairPos fmt1 相对 lookup 的偏移
 
+    // PairPosFormat1 字段序按 OpenType 规范：format / coverageOffset /
+    // valueFormat1 / valueFormat2 / pairSetCount / pairSetOffsets[]。
     put_u16(&mut t, 28, 1); // posFormat = 1
     put_u16(&mut t, 30, 20); // coverageOffset → 48
-    put_u16(&mut t, 32, 1); // pairValueCount
-    put_u16(&mut t, 34, 12); // PairSet 偏移 → 40
-    put_u16(&mut t, 36, 0x0004); // valueFormat1：XAdvance
-    put_u16(&mut t, 38, 0x0004); // valueFormat2：XAdvance
+    put_u16(&mut t, 32, 0x0004); // valueFormat1：XAdvance
+    put_u16(&mut t, 34, 0x0004); // valueFormat2：XAdvance
+    put_u16(&mut t, 36, 1); // pairSetCount
+    put_u16(&mut t, 38, 12); // PairSet 偏移 → 40
     put_u16(&mut t, 40, 1); // PairSet pairValueCount
     put_u16(&mut t, 42, 2); // secondGlyph = V(gid2)
     put_i16(&mut t, 44, -200); // value1.xAdvance

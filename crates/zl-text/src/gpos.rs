@@ -51,6 +51,11 @@ impl GposTable {
             let Some(lookup_type) = read_u16(table, lookup_at) else {
                 return GposTable::default();
             };
+            // 1..=9 是合法但本轮不实现的类型（SinglePos、Cursive 等），按类型跳过；
+            // 0 或越界值属于坏表，整张 GPOS 当作不存在（PRD §6.3 负例）。
+            if !(1..=9).contains(&lookup_type) {
+                return GposTable::default();
+            }
             let Some(sub_count) = read_u16(table, lookup_at + 4).map(usize::from) else {
                 return GposTable::default();
             };
@@ -220,23 +225,26 @@ fn coverage_glyphs(table: &[u8], at: usize) -> Option<Vec<u16>> {
 }
 
 /// 解析 PairPos format 1；format 2 明确跳过（返回空表而非错误）。
+///
+/// 字段序严格按 OpenType 规范：format、coverageOffset、valueFormat1、
+/// valueFormat2、pairSetCount、pairSetOffsets[]（后者相对子表起点）。
 fn parse_pair_pos(table: &[u8], at: usize) -> Option<HashMap<u32, i16>> {
     let mut pairs = HashMap::new();
     if read_u16(table, at)? != 1 {
         return Some(pairs);
     }
     let coverage_offset = read_u16(table, at + 2)?;
-    let pair_count = read_u16(table, at + 4)?;
-    let format1 = read_u16(table, at + 8)?;
-    let format2 = read_u16(table, at + 10)?;
+    let format1 = read_u16(table, at + 4)?;
+    let format2 = read_u16(table, at + 6)?;
+    let pair_count = read_u16(table, at + 8)?;
     let size1 = value_record_size(format1)?;
     let size2 = value_record_size(format2)?;
-    bounded(table, at + 6, usize::from(pair_count).saturating_mul(2))?;
+    bounded(table, at + 10, usize::from(pair_count).saturating_mul(2))?;
     let glyphs = coverage_glyphs(table, add(at, coverage_offset)?)?;
     let stride = 2 + size1 + size2;
     for index in 0..usize::from(pair_count) {
         let first = *glyphs.get(index)?;
-        let set_offset = read_u16(table, at + 6 + index * 2)?;
+        let set_offset = read_u16(table, at + 10 + index * 2)?;
         let set_at = add(at, set_offset)?;
         let count = entries(read_u16(table, set_at)?, stride, table.len())?;
         bounded(table, set_at + 2, count.saturating_mul(stride))?;

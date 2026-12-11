@@ -125,6 +125,7 @@ fn broken_gpos_tables_degrade_without_panicking() {
         (32, 0xFFFF),
         (34, 0xFFFF),
         (36, 0xFFFF),
+        (38, 0xFFFF),
         (58, 0xFFFF),
         (64, 0xFFFF),
         (70, 0xFFFF),
