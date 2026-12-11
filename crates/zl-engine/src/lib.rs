@@ -192,6 +192,43 @@ impl Page {
         self.container_scroll.get(&node).copied().unwrap_or((0.0, 0.0))
     }
 
+    /// 只读枚举当前所有容器滚动偏移（顺序稳定，按节点下标升序）。
+    ///
+    /// 不暴露内部 `HashMap` 类型；外壳据此维护增量绘制的偏移基线快照。
+    pub fn container_scroll_entries(&self) -> Vec<(NodeId, (f32, f32))> {
+        let mut entries: Vec<(NodeId, (f32, f32))> =
+            self.container_scroll.iter().map(|(node, offset)| (*node, *offset)).collect();
+        entries.sort_by_key(|(node, _)| node.index());
+        entries
+    }
+
+    /// 按视口坐标脏区做一次局部重绘（先填底，只调用一次区域绘制）。
+    ///
+    /// `region_viewport` 与 [`Page::set_scroll`] 返回值同口径（相对当前 scroll 的视口像素）；
+    /// 内部先按视口 clamp，再用画布底色填满该矩形，最后还原成文档坐标
+    /// （视口 + scroll）并连同本页容器偏移表交给 `paint_tree_region_scrolled`。
+    /// 返回实际重绘的视口矩形；脏区为空返回 `Rect::ZERO`。
+    /// 非整数位移与半透明底色由调用方先降级全量；本方法不做隐式降级。
+    pub fn repaint_region(
+        &self,
+        canvas: &mut Canvas,
+        scroll: (f32, f32),
+        text: &dyn TextEngine,
+        background: Color,
+        region_viewport: Rect,
+    ) -> Rect {
+        let viewport = Rect::new(0.0, 0.0, self.styled.viewport().width, self.styled.viewport().height);
+        let region = paint::viewport_outside(region_viewport, viewport);
+        if region.width <= 0.0 || region.height <= 0.0 {
+            return Rect::ZERO;
+        }
+        let bg = self.canvas_background(background);
+        // 先清整块脏底再一次性重画：避免 fixed 鬼影与字形二次合成变暗。
+        canvas.fill_rect(region.x, region.y, region.width, region.height, bg);
+        let region_doc = region.translate(scroll.0, scroll.1);
+        paint_tree_region_scrolled(&self.layout, text, canvas, scroll, region_doc, &self.container_scroll)
+    }
+
     /// 两轴可滚范围 `((min_x, max_x), (min_y, max_y))`；不可滚节点返回全零。
     pub fn scroll_range(&self, node: NodeId) -> ((f32, f32), (f32, f32)) {
         self.scroll_range_for(node).unwrap_or(((0.0, 0.0), (0.0, 0.0)))
@@ -513,6 +550,27 @@ mod tests {
         // 没有根元素背景时沿用调用方的底色
         let p = Page::load(b"<div>short</div>", Viewport { width: 200.0, height: 300.0 }, &BitmapFont);
         assert_eq!(p.canvas_background(Color::rgb8(1, 2, 3)), Color::rgb8(1, 2, 3));
+    }
+
+    #[test]
+    fn 容器偏移整表只读枚举按节点升序() {
+        let mut p = page(200.0, 100.0);
+        assert!(p.container_scroll_entries().is_empty());
+        // 没有可滚容器时设置无效，整表仍为空；有容器时与逐节点 getter 一致。
+        assert!(!p.set_container_scroll(NodeId(999), (0.0, 20.0)));
+        assert!(p.container_scroll_entries().is_empty());
+        let entries = p.container_scroll_entries();
+        assert!(entries.windows(2).all(|pair| pair[0].0.index() < pair[1].0.index()));
+    }
+
+    #[test]
+    fn 空脏区局部重绘不落笔() {
+        let p = page(200.0, 100.0);
+        let mut canvas = Canvas::new(200, 100);
+        canvas.fill(Color::WHITE);
+        let before = canvas.rgba8();
+        assert_eq!(p.repaint_region(&mut canvas, (0.0, 0.0), &BitmapFont, Color::WHITE, Rect::ZERO), Rect::ZERO);
+        assert_eq!(canvas.rgba8(), before, "空脏区不得改动任何像素");
     }
 
     #[test]

@@ -33,6 +33,36 @@ pub const DEFAULT_WIDTH: u32 = 1024;
 /// 默认视口高度（CSS 像素）。
 pub const DEFAULT_HEIGHT: u32 = 720;
 
+/// 绘制统计：只在增量入口 [`BrowserShell::render_incremental`] 的真实绘制调用点更新。
+///
+/// 纯 [`BrowserShell::render`] / [`shell_canvas`] 路径与命令行一次性渲染不计数。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaintStats {
+    /// 全量 `page.paint` 次数（首帧 / resize / 导航 / 降级），每次 +1。
+    pub full_paints: u64,
+    /// 局部区域重绘次数：`set_scroll` / `repaint_region` 真正落笔（脏区非 ZERO）时 +1。
+    pub region_paints: u64,
+    /// 本帧无任何内容变化、跳过重绘的次数（仅在真正零变化时 +1）。
+    pub skipped: u64,
+    /// 最近一次实际重绘的视口坐标脏区；无绘制时维持上次值。
+    pub last_dirty: Rect,
+    /// 最近路径标签：`full_paint` / `full_fallback` / `region_scroll` /
+    /// `region_container` / `region_relayout` / `skipped` / `idle`。
+    pub last_path: &'static str,
+}
+
+impl Default for PaintStats {
+    fn default() -> Self {
+        PaintStats {
+            full_paints: 0,
+            region_paints: 0,
+            skipped: 0,
+            last_dirty: Rect::ZERO,
+            last_path: "idle",
+        }
+    }
+}
+
 /// 选定的文本引擎，以及它是怎么来的。
 #[derive(Clone)]
 pub struct TextEngineChoice {
@@ -517,6 +547,20 @@ pub struct BrowserShell {
     editor: Option<AddressEditor>,
     /// 指针位置（窗口坐标，含工具栏）；滚轮分派据此判断「滚容器还是滚整页」。
     pointer: (f32, f32),
+    /// 持久内容画布（只承载网页内容，工具栏另画）；`None` 表示下次必须全量重建。
+    content: Option<Canvas>,
+    /// 上一次实际用于绘制内容的滚动值；`set_scroll` 的基准只取这里。
+    painted_scroll: (f32, f32),
+    /// 上一次绘制的 `(width, content_height)`；尺寸变化即全量重置。
+    painted_size: (u32, u32),
+    /// 结构性变化计数：导航 / resize / 样式表重载等换页或换尺寸时 +1。
+    paint_generation: u64,
+    /// 上一次绘制时的结构性计数快照；不等即全量。
+    painted_generation: u64,
+    /// 容器滚动偏移基线快照，用于检测「仅容器偏移变化」。
+    painted_container_scroll: Vec<(zl_engine::NodeId, (f32, f32))>,
+    /// 绘制统计（只在增量入口计数）。
+    stats: PaintStats,
 }
 
 impl BrowserShell {
@@ -536,6 +580,13 @@ impl BrowserShell {
             session: None,
             editor: None,
             pointer: (0.0, 0.0),
+            content: None,
+            painted_scroll: (0.0, 0.0),
+            painted_size: (0, 0),
+            paint_generation: 0,
+            painted_generation: 0,
+            painted_container_scroll: Vec::new(),
+            stats: PaintStats::default(),
         })
     }
 
@@ -565,6 +616,13 @@ impl BrowserShell {
             session,
             editor: None,
             pointer: (0.0, 0.0),
+            content: None,
+            painted_scroll: (0.0, 0.0),
+            painted_size: (0, 0),
+            paint_generation: 0,
+            painted_generation: 0,
+            painted_container_scroll: Vec::new(),
+            stats: PaintStats::default(),
         })
     }
 
@@ -593,6 +651,13 @@ impl BrowserShell {
             session,
             editor: None,
             pointer: (0.0, 0.0),
+            content: None,
+            painted_scroll: (0.0, 0.0),
+            painted_size: (0, 0),
+            paint_generation: 0,
+            painted_generation: 0,
+            painted_container_scroll: Vec::new(),
+            stats: PaintStats::default(),
         }
     }
 
@@ -670,6 +735,7 @@ impl BrowserShell {
         self.height = height;
         self.page.set_viewport(viewport(width, content_height(height)), text);
         self.scroll = self.page.clamp_scroll(self.scroll);
+        self.bump_paint_generation();
     }
 
     /// 鼠标滚轮：只作用于内容区。
@@ -928,6 +994,7 @@ impl BrowserShell {
         self.page = page;
         self.scroll = (0.0, 0.0);
         self.status = None;
+        self.bump_paint_generation();
     }
 
     /// 后退。
@@ -976,6 +1043,354 @@ impl BrowserShell {
             self.editor.as_ref(),
         )
     }
+
+    /// 增量绘制：只更新内容画布的脏区，再按 [`shell_canvas`] 同序合成工具栏。
+    ///
+    /// 首帧、尺寸变化、导航与降级走全量 `page.paint` 并重置基准；`render()` 冻结不受影响。
+    pub fn render_incremental(&mut self, text: &dyn TextEngine) -> Canvas {
+        let content_h = content_height(self.height);
+        if content_h == 0 {
+            let mut frame = Canvas::new(self.width as usize, self.height as usize);
+            frame.fill(Color::WHITE);
+            Self::compose_toolbar(
+                &mut frame,
+                &self.page,
+                &self.path,
+                self.width,
+                text,
+                self.status.as_deref(),
+                self.history_flags(),
+                self.editor.as_ref(),
+            );
+            return frame;
+        }
+        let viewport = Rect::new(0.0, 0.0, self.width as f32, content_h as f32);
+        let structural = self.content.is_none()
+            || self.painted_size != (self.width, content_h)
+            || self.painted_generation != self.paint_generation;
+        let mut content = if structural {
+            Canvas::new(self.width as usize, content_h as usize)
+        } else {
+            self.content.take().expect("非首帧必须已有持久内容画布")
+        };
+        let mut full_painted = false;
+        let mut painted_now = false;
+        if structural {
+            // 首帧 / resize / 导航：页面、尺寸、容器偏移全部重建基准。
+            self.page.paint(&mut content, self.scroll, text, BACKGROUND);
+            self.stats.full_paints += 1;
+            self.stats.last_dirty = viewport;
+            self.stats.last_path = "full_paint";
+            self.painted_scroll = self.scroll;
+            self.painted_size = (self.width, content_h);
+            self.painted_generation = self.paint_generation;
+            self.painted_container_scroll = self.page.container_scroll_entries();
+        } else {
+            // ① 页面级滚动：判脏键是滚动前的值（D-85），基准恒取上次实际绘制值。
+            if self.scroll != self.painted_scroll {
+                let bg = self.page.canvas_background(BACKGROUND);
+                let next = self.page.clamp_scroll(self.scroll);
+                let prev = self.page.clamp_scroll(self.painted_scroll);
+                let (dx, dy) = (prev.0 - next.0, prev.1 - next.1);
+                // 降级判据：非有限坐标 / 半透明底色 / 非整数位移 / 片段无法对齐。
+                let unsafe_scroll = !self.scroll.0.is_finite()
+                    || !self.scroll.1.is_finite()
+                    || bg.a < 1.0
+                    || (dx - dx.round()).abs() > 0.001
+                    || (dy - dy.round()).abs() > 0.001;
+                let mut scroll_fallback = unsafe_scroll;
+                let mut dirty = Rect::ZERO;
+                if !scroll_fallback {
+                    dirty = self.page.set_scroll(&mut content, self.scroll, self.painted_scroll, text, BACKGROUND);
+                    if Self::dirty_too_large(dirty, viewport) {
+                        // set_scroll 内部因半透明 / 非整数走了全量，按降级记账。
+                        scroll_fallback = true;
+                    }
+                }
+                if scroll_fallback {
+                    self.full_repaint(&mut content, text, viewport, content_h);
+                    full_painted = true;
+                    painted_now = true;
+                } else if dirty == Rect::ZERO {
+                    if !painted_now {
+                        self.stats.skipped += 1;
+                        self.stats.last_path = "skipped";
+                    }
+                } else {
+                    self.stats.region_paints += 1;
+                    self.stats.last_dirty = dirty;
+                    self.stats.last_path = "region_scroll";
+                    painted_now = true;
+                }
+                self.painted_scroll = self.scroll;
+            }
+            // ② 容器偏移变化：relayout_dirty()==ZERO 也不得跳过（D-81）。
+            if !full_painted {
+                let current = self.page.container_scroll_entries();
+                let changed = Self::changed_container_nodes(&self.painted_container_scroll, &current);
+                if !changed.is_empty() {
+                    let clip = Self::container_dirty(&self.page, &changed);
+                    let region = clip.map(|r| r.translate(-self.scroll.0, -self.scroll.1));
+                    let can_incremental = !unsafe_scroll_now(self.scroll)
+                        && self.page.canvas_background(BACKGROUND).a >= 1.0
+                        && region.is_some_and(|r| !Self::dirty_too_large(r, viewport));
+                    if !can_incremental {
+                        // 容器 clip 缺失 / 面积达标 / 坐标异常：宁可全量，不可算错。
+                        self.full_repaint(&mut content, text, viewport, content_h);
+                        full_painted = true;
+                        painted_now = true;
+                    } else {
+                        let region = region.unwrap_or(Rect::ZERO);
+                        let region = Self::clamp_viewport(region, viewport);
+                        let dirty = self.page.repaint_region(&mut content, self.scroll, text, BACKGROUND, region);
+                        if dirty == Rect::ZERO {
+                            if !painted_now {
+                                self.stats.skipped += 1;
+                                self.stats.last_path = "skipped";
+                            }
+                        } else {
+                            self.stats.region_paints += 1;
+                            self.stats.last_dirty = dirty;
+                            self.stats.last_path = "region_container";
+                            painted_now = true;
+                        }
+                        self.painted_container_scroll = current;
+                    }
+                }
+            }
+            // ③ 内容变化结算点：脏区相对 scroll 0，先 -scroll 回当前视口。
+            if !full_painted {
+                let dirty_0 = self.page.relayout_dirty(text);
+                if dirty_0 == Rect::ZERO {
+                    if !painted_now {
+                        self.stats.skipped += 1;
+                        self.stats.last_path = "skipped";
+                    }
+                } else {
+                    let region = Self::clamp_viewport(
+                        dirty_0.translate(-self.scroll.0, -self.scroll.1),
+                        viewport,
+                    );
+                    if !unsafe_scroll_now(self.scroll)
+                        && self.page.canvas_background(BACKGROUND).a >= 1.0
+                        && !Self::dirty_too_large(region, viewport)
+                    {
+                        let dirty = self.page.repaint_region(&mut content, self.scroll, text, BACKGROUND, region);
+                        if dirty == Rect::ZERO {
+                            if !painted_now {
+                                self.stats.skipped += 1;
+                                self.stats.last_path = "skipped";
+                            }
+                        } else {
+                            self.stats.region_paints += 1;
+                            self.stats.last_dirty = dirty;
+                            self.stats.last_path = "region_relayout";
+                        }
+                    } else {
+                        self.full_repaint(&mut content, text, viewport, content_h);
+                    }
+                }
+            }
+        }
+        let frame = Self::compose_frame(
+            &content,
+            &self.page,
+            &self.path,
+            self.width,
+            self.height,
+            text,
+            self.status.as_deref(),
+            self.history_flags(),
+            self.editor.as_ref(),
+        );
+        self.content = Some(content);
+        frame
+    }
+
+    /// 只读绘制统计快照；integration tests 可在不可变绑定上调用。
+    pub fn paint_stats(&self) -> PaintStats {
+        self.stats
+    }
+
+    /// 结构性变化计数 +1；下次增量绘制据此走全量并重置基准。
+    fn bump_paint_generation(&mut self) {
+        self.paint_generation = self.paint_generation.wrapping_add(1);
+    }
+
+    /// 把持久内容画布与工具栏按 [`shell_canvas`] 的固定顺序合成整帧画布。
+    #[allow(clippy::too_many_arguments)]
+    fn compose_frame(
+        content: &Canvas,
+        page: &Page,
+        path: &Path,
+        width: u32,
+        height: u32,
+        text: &dyn TextEngine,
+        status: Option<&str>,
+        history_flags: (bool, bool),
+        editor: Option<&AddressEditor>,
+    ) -> Canvas {
+        let mut canvas = Canvas::new(width as usize, height as usize);
+        canvas.fill(Color::WHITE);
+        canvas.blit_canvas(content, 0, TOOLBAR_HEIGHT as i32);
+        Self::compose_toolbar(&mut canvas, page, path, width, text, status, history_flags, editor);
+        canvas
+    }
+
+    /// 工具栏段逐字复制自 `shell_canvas`（冻结函数零 diff），供增量入口复用。
+    #[allow(clippy::too_many_arguments)]
+    fn compose_toolbar(
+        canvas: &mut Canvas,
+        page: &Page,
+        path: &Path,
+        width: u32,
+        text: &dyn TextEngine,
+        status: Option<&str>,
+        history_flags: (bool, bool),
+        editor: Option<&AddressEditor>,
+    ) {
+        // 工具栏底色与分隔线
+        canvas.fill_rect(0.0, 0.0, width as f32, TOOLBAR_HEIGHT as f32, Color::rgb8(242, 242, 242));
+        canvas.fill_rect(0.0, TOOLBAR_HEIGHT as f32 - 1.0, width as f32, 1.0, Color::rgb8(170, 170, 170));
+        for (i, label) in BUTTON_LABELS.iter().enumerate() {
+            let button = match i {
+                0 => ToolbarButton::Back,
+                1 => ToolbarButton::Forward,
+                2 => ToolbarButton::Reload,
+                _ => ToolbarButton::Home,
+            };
+            let r = button.rect();
+            let enabled = match button {
+                ToolbarButton::Back => history_flags.0,
+                ToolbarButton::Forward => history_flags.1,
+                _ => true,
+            };
+            let bg = if enabled { Color::rgb8(226, 226, 226) } else { Color::rgb8(206, 206, 206) };
+            canvas.fill_rect(r.x, r.y, r.width, r.height, bg);
+            draw_border(canvas, r, Edges::all(1.0), Edges::all(BorderStyle::Solid), Edges::all(Color::rgb8(140, 140, 140)));
+            let ink = if enabled { Color::rgb8(30, 30, 30) } else { Color::rgb8(140, 140, 140) };
+            text.draw(canvas, label, r.x + 6.0, r.y + 21.0, 12.0, ink);
+        }
+        // 地址栏：编辑态画「编辑文本 + 插入符」；非编辑态优先显示提示语，
+        // 否则显示「标题 — 路径」
+        let bar = address_bar_rect(width);
+        canvas.fill_rect(bar.x, bar.y, bar.width, bar.height, Color::WHITE);
+        draw_border(canvas, bar, Edges::all(1.0), Edges::all(BorderStyle::Solid), Edges::all(Color::rgb8(160, 160, 160)));
+        let ink = Color::rgb8(40, 40, 40);
+        if let Some(editor) = editor {
+            // 编辑态：文字左对齐；插入符超出内框时把整行左移、插入符顶在最右
+            let inner_w = (bar.width - 2.0 * EDIT_INSET).max(1.0);
+            let caret_rel = editor.caret_x(text, EDIT_FONT_SIZE);
+            let text_x = if caret_rel <= inner_w {
+                bar.x + EDIT_INSET
+            } else {
+                (bar.right() - EDIT_INSET - caret_rel).max(bar.x + 1.0)
+            };
+            text.draw(canvas, editor.text(), text_x, bar.y + 21.0, EDIT_FONT_SIZE, ink);
+            // 插入符：一条 2px 的静态竖线（不做闪烁，宁可简单正确）
+            let caret_x = (text_x + caret_rel).min(bar.right() - EDIT_INSET - 2.0).max(bar.x + 1.0);
+            canvas.fill_rect(caret_x, bar.y + 8.0, 2.0, bar.height - 16.0, ink);
+            // 失败提示语：编辑文本之后还有空间就挤进去，没有就放弃
+            if let Some(s) = status {
+                let text_w = text.advance(editor.text(), EDIT_FONT_SIZE);
+                let remaining = bar.right() - EDIT_INSET - (text_x + text_w) - 8.0;
+                if remaining > 60.0 {
+                    let msg = fit_text(&format!("提示：{s}"), text, EDIT_FONT_SIZE, remaining);
+                    text.draw(canvas, &msg, text_x + text_w + 8.0, bar.y + 21.0, EDIT_FONT_SIZE, Color::rgb8(180, 60, 40));
+                }
+            }
+        } else {
+            let label = match status {
+                Some(s) => format!("提示：{s}"),
+                None => format!("{} — {}", title_of(page, path), path.display()),
+            };
+            let ink = if status.is_some() { Color::rgb8(180, 60, 40) } else { Color::rgb8(40, 40, 40) };
+            let shown = fit_text(&label, text, EDIT_FONT_SIZE, bar.width - 12.0);
+            text.draw(canvas, &shown, bar.x + 6.0, bar.y + 21.0, EDIT_FONT_SIZE, ink);
+        }
+    }
+
+    /// 降级全量重绘：以当前页面状态重新画整幅内容画布，并重置全部增量基准。
+    fn full_repaint(&mut self, content: &mut Canvas, text: &dyn TextEngine, viewport: Rect, content_h: u32) {
+        self.page.paint(content, self.scroll, text, BACKGROUND);
+        self.stats.full_paints += 1;
+        self.stats.last_dirty = viewport;
+        self.stats.last_path = "full_fallback";
+        self.painted_scroll = self.scroll;
+        self.painted_size = (self.width, content_h);
+        self.painted_generation = self.paint_generation;
+        self.painted_container_scroll = self.page.container_scroll_entries();
+    }
+
+    /// 脏区面积是否达到视口的 50%（含整视口）。
+    fn dirty_too_large(dirty: Rect, viewport: Rect) -> bool {
+        if dirty.width <= 0.0 || dirty.height <= 0.0 {
+            return false;
+        }
+        dirty.width * dirty.height >= viewport.width * viewport.height * 0.5
+    }
+
+    /// 把脏区按视口 clamp，不 wrap（D-82）。
+    fn clamp_viewport(rect: Rect, viewport: Rect) -> Rect {
+        let x = rect.x.max(viewport.x);
+        let y = rect.y.max(viewport.y);
+        let right = rect.right().min(viewport.right());
+        let bottom = rect.bottom().min(viewport.bottom());
+        Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
+    }
+
+    /// 比对容器偏移基线，列出新增、变化与被移除的节点。
+    fn changed_container_nodes(
+        baseline: &[(zl_engine::NodeId, (f32, f32))],
+        current: &[(zl_engine::NodeId, (f32, f32))],
+    ) -> Vec<zl_engine::NodeId> {
+        let mut changed = Vec::new();
+        for (node, offset) in current {
+            let same = baseline.iter().find(|(n, _)| n == node).is_some_and(|(_, old)| *old == *offset);
+            if !same {
+                changed.push(*node);
+            }
+        }
+        for (node, _) in baseline {
+            if !current.iter().any(|(n, _)| n == node) {
+                changed.push(*node);
+            }
+        }
+        changed.sort_by_key(|node| node.index());
+        changed.dedup();
+        changed
+    }
+
+    /// 变化容器的文档坐标裁剪盒并集；含右缘 10px 滚动条占位。
+    /// 节点已被重排删除、clip 缺失或坐标非有限时返回 `None`（调用方降级全量）。
+    fn container_dirty(page: &Page, nodes: &[zl_engine::NodeId]) -> Option<Rect> {
+        let mut doc = Rect::ZERO;
+        for node in nodes {
+            let fragment = page
+                .layout()
+                .fragments()
+                .into_iter()
+                .find(|f| f.node == Some(*node) && f.clip.is_some())?;
+            let clip = fragment.clip?;
+            if !clip.x.is_finite() || !clip.y.is_finite() || !clip.width.is_finite() || !clip.height.is_finite() {
+                return None;
+            }
+            doc = doc.union(clip);
+        }
+        if doc.width <= 0.0 || doc.height <= 0.0 {
+            None
+        } else {
+            Some(doc)
+        }
+    }
+}
+
+/// 滚动是否含非整数 / 非有限坐标；命中即不允许区域重绘（D-84）。
+fn unsafe_scroll_now(scroll: (f32, f32)) -> bool {
+    if !scroll.0.is_finite() || !scroll.1.is_finite() {
+        return true;
+    }
+    (scroll.0 - scroll.0.round()).abs() > 0.001 || (scroll.1 - scroll.1.round()).abs() > 0.001
 }
 
 fn content_height(height: u32) -> u32 {
@@ -1345,10 +1760,10 @@ pub fn run_window_at(
     })
 }
 
-/// M2 原有的窗口事件循环，代码一字未改（P07 只是在它外面加了一层降级判断）。
+/// 窗口事件循环：事件分派沿用 M2，唯一变化是上屏画面改由增量入口产出。
 fn run_window_loop(mut shell: BrowserShell, mut window: Window, text: &dyn TextEngine) -> Result<(), String> {
     let mut cursor_state = Cursor::Arrow;
-    window.present(&shell.render(text));
+    window.present(&shell.render_incremental(text));
     while let Some(event) = window.poll_event() {
         let mut repaint = false;
         match event {
@@ -1378,7 +1793,7 @@ fn run_window_loop(mut shell: BrowserShell, mut window: Window, text: &dyn TextE
         }
         if repaint {
             window.set_title(&shell.title());
-            window.present(&shell.render(text));
+            window.present(&shell.render_incremental(text));
         }
     }
     Ok(())
