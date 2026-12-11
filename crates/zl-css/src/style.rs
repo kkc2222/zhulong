@@ -52,6 +52,27 @@ pub enum Display {
     None,
 }
 
+/// `table-layout`（裁定 C1：默认 `fixed`，保留既有均分几何）。
+/// 有意偏离 CSS 规范默认值 `auto`，理由见 D-133。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TableLayout {
+    /// 既有均分口径：列宽 = 表格内容宽 / 列数。
+    #[default]
+    Fixed,
+    /// 按内容测量列宽；只在作者显式声明时进入。
+    Auto,
+}
+
+/// `border-collapse`（默认 `separate`，等价 HEAD 现状）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderCollapse {
+    /// 相邻单元格各画各的边（现状）。
+    #[default]
+    Separate,
+    /// 相邻单元格共享边合并为一条；仅处理内边。
+    Collapse,
+}
+
 /// `text-align`。暂不支持 RTL，`start` 等同 `left`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextAlign {
@@ -151,6 +172,10 @@ pub struct Style {
     pub clear: Clear,
     /// 溢出裁剪。
     pub overflow: Overflow,
+    /// 表格列宽策略；不继承。
+    pub table_layout: TableLayout,
+    /// 表格内边框合并策略；不继承。
+    pub border_collapse: BorderCollapse,
     /// flex 主轴方向。
     pub flex_direction: FlexDirection,
     /// flex 是否换行。
@@ -201,6 +226,8 @@ impl Style {
         float: Float::None,
         clear: Clear::None,
         overflow: Overflow::Visible,
+        table_layout: TableLayout::Fixed,
+        border_collapse: BorderCollapse::Separate,
         flex_direction: FlexDirection::Row,
         flex_wrap: FlexWrap::Nowrap,
         flex_grow: 0.0,
@@ -387,6 +414,8 @@ impl Style {
         out.insert("float", Value::String(format!("{:?}", self.float)));
         out.insert("clear", Value::String(format!("{:?}", self.clear)));
         out.insert("overflow", Value::String(format!("{:?}", self.overflow)));
+        out.insert("table_layout", Value::String(format!("{:?}", self.table_layout)));
+        out.insert("border_collapse", Value::String(format!("{:?}", self.border_collapse)));
         out.insert("flex_direction", Value::String(format!("{:?}", self.flex_direction)));
         out.insert("flex_wrap", Value::String(format!("{:?}", self.flex_wrap)));
         out.insert("flex_grow", json_float(self.flex_grow));
@@ -600,6 +629,30 @@ fn p_display(v: &[Value], _ctx: &Ctx) -> Option<Display> {
     })
 }
 
+/// 解析 `table-layout`：`auto` → Auto；`fixed` 与非法值 → None（沿用 INITIAL 的 Fixed）。
+fn p_table_layout(v: &[Value], _ctx: &Ctx) -> Option<TableLayout> {
+    let x = single(v)?;
+    if is_keyword(x, "auto") {
+        Some(TableLayout::Auto)
+    } else if is_keyword(x, "fixed") {
+        Some(TableLayout::Fixed)
+    } else {
+        None
+    }
+}
+
+/// 解析 `border-collapse`：`collapse` → Collapse；`separate` 与非法值 → None（沿用 INITIAL 的 Separate）。
+fn p_border_collapse(v: &[Value], _ctx: &Ctx) -> Option<BorderCollapse> {
+    let x = single(v)?;
+    if is_keyword(x, "collapse") {
+        Some(BorderCollapse::Collapse)
+    } else if is_keyword(x, "separate") {
+        Some(BorderCollapse::Separate)
+    } else {
+        None
+    }
+}
+
 fn p_text_align(v: &[Value], _ctx: &Ctx) -> Option<TextAlign> {
     let x = single(v)?;
     Some(match x {
@@ -788,6 +841,8 @@ longhands! {
     ("float", false, float, p_float);
     ("clear", false, clear, p_clear);
     ("overflow", false, overflow, p_overflow);
+    ("table-layout", false, table_layout, p_table_layout);
+    ("border-collapse", false, border_collapse, p_border_collapse);
     ("flex-direction", false, flex_direction, p_flex_direction);
     ("flex-wrap", false, flex_wrap, p_flex_wrap);
     ("flex-grow", false, flex_grow, p_flex_factor);

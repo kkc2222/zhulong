@@ -259,6 +259,14 @@ impl Page {
         if dx == 0 && dy == 0 {
             return Rect::ZERO;
         }
+        // 快路径要求 prev/next 两轴绝对滚动量均为整数像素（C5 / D-143）。
+        // Δ 为整数但绝对相位为半像素时，脏区换算会与全量绘制的边框位置错开 1px；
+        // 此时退到与 Page::paint 同源的全量绘制，保证逐字节一致。
+        let aligned = [nx, ny, px, py].iter().all(|v| (v - v.round()).abs() <= 0.001);
+        if !aligned {
+            self.paint(canvas, (nx, ny), text, background);
+            return viewport;
+        }
         canvas.scroll_by(dx, dy);
 
         // 待重绘的视口矩形 = 新露出的边条 ∪ fixed 的视口位置 ∪ 被 scroll_by 搬走的 fixed 旧像素。
