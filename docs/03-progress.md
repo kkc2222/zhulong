@@ -6,10 +6,10 @@
 | 项 | 值 |
 | --- | --- |
 | 快照日期 | 2026-12-11 |
-| 当前 HEAD | 第四组浏览器实用小功能结项（工程师 `0cf1e65` → 自测 `6ef11cf` → QA 独立向量 `8d72820` → PRD/设计 `de92cbe` → 文档快照收尾）；见 `git log -1` |
-| 远程 | `origin/main` 原同步至 `b1978b7`（第三组结项，基线 2373）；本次收尾将第四组 4 个提交 + 文档快照整体推送同步 |
-| 全量测试基线 | **2439 通过 / 0 失败 / 6 忽略**（2026-12-11 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测，遍历全部 `test result:` 行求和、零失败行、忽略项不增；第三组终态 2373 → 第四组工程师自测 +26 = 2399 → QA 独立 40 例 = 2439；主理人在最终 HEAD 独立实测，与 QA 单进程全量日志 `qa_yan_full_baseline_final.log` 一致） |
-| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强全部完成**：第一组 CSS 布局补齐（表格 / flex reverse / align-self / 容器滚动）、第二组 GUI 外壳消费增量 API、第三组字体与文本质量（回退链 + GPOS 最小子集）、第四组浏览器实用小功能（Ctrl+F 查找 / Ctrl+D 收藏 / Ctrl+H 历史浮层，QA 自造 40 例 `ROUTE: NoOne`），四组均 QA 结项；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
+| 当前 HEAD | 内核渲染/解析缺口补齐结项（工程师 `8da838a` → 自测 `fd1d1f2` → QA 独立向量 `00779d4`+`64ff02d` → PRD/设计 `593a428` → 文档快照收尾）；见 `git log -1` |
+| 远程 | `origin/main` 原同步至 `f3efc58`（第四组结项，基线 2439）；本次收尾将内核渲染缺口 5 个提交 + 文档快照整体推送同步 |
+| 全量测试基线 | **2461 通过 / 0 失败 / 6 忽略**（2026-12-11 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测、退出码 0，遍历全部 `test result:` 行求和、零失败行、忽略项不增；第四组终态 2439 → 内核渲染缺口工程师自测 +5 = 2444 → QA 独立 17 例 = 2461；主理人在最终 HEAD 独立复跑，与 QA 全量日志 `qa_yan_g5_full_baseline.log` 一致） |
+| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强全部完成**（CSS 布局补齐 / GUI 消费增量 API / 字体文本质量 / 浏览器实用小功能，均 QA `ROUTE: NoOne`）；**内核渲染/解析缺口补齐完成**（表格 auto 列宽 + border-collapse + 1px 接缝小数滚动修复，QA 自造 17 例 `ROUTE: NoOne`）；grid 布局 / 滚动条滑块拖动 / 整数滚动 1px 接缝（P2 既存）等遗留按需单独立项；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
 | 依赖 | 30 个自有 crate + **用户批准的两枚第三方闭包**：`wasmi = "=0.32.3"`（仅 `zl-wasm`）与 **`boa_engine = "=0.22.0"`（仅 `zl-js-boa`，U-M6B-1）**；`Cargo.lock` 里 `source =` 157 行，逐包核验全部落在 wasmi ∪ boa 双闭包内（D-44/D-45 判定口径；QA 用自写解析器独立核对 + 假包负例拦截实证） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（25 处 `// SAFETY:`，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；M7/M8/M6B 新增 crate 全部 `forbid(unsafe_code)`（含 `zl-js-boa`，宿主回调走 D-46 零 unsafe 桥接） |
 
@@ -311,18 +311,35 @@
 | 边界与红线 | 10 页 PNG SHA256 逐页零变化（前后 diff 空、render_regression 1/1）；`Cargo.lock` diff 0、`source =` 157；`// SAFETY:` 计数 win32 25 / schannel 14（宽松词频 29/19 不增）；核心 crate `forbid(unsafe_code)`；冻结公开签名 diff 仅新增 `render_with_overlays`；Key 旧 18 变体零 diff；P2 项（缩放/多窗口/源码/Tab/滚动条）零夹带；`unreachable!` 新代码 0 |
 | P2 遗留（本组新增） | 缩放（全链路无 scale 因子，resize ≠ zoom）、多窗口/任务切换（`WindowSet` 未被 GUI 消费，需重写事件循环）、跨片段查找、查找态 Ctrl+F 真选区（AddressEditor 无选区字段）、收藏点击面板、滚动条绘制；均单独立项，不并入本组 |
 
+## 内核渲染/解析缺口补齐落地实测（2026-12-11，QA 2 轮 `ROUTE: NoOne`）
+
+| 项 | 实测值 |
+| --- | --- |
+| 文档 | `docs/24-render-gaps-prd.md`（范围裁决、U-G5-1~5、C1–C7）、`docs/25-render-gaps-design.md`（821 行，D-133~D-148、列宽三分支、冲突判据、Q1–Q15） |
+| 代码提交 | `8da838a`（实现：zl-css/style.rs + lib.rs、zl-layout/table.rs、zl-engine/lib.rs） → `fd1d1f2`（工程师自测 5 例 `eng_g5_selfcheck.rs`） |
+| QA 提交 | `00779d4`（12 例：两属性全链路/auto 列宽三分支/collapse 冲突三规则）+ `64ff02d`（5 例：小数滚动逐字节/整数快路径/外壳兜底幂等），共 17 例自造向量 |
+| 全量基线 | 2439 → 2444（工程师 +5）→ **2461 通过 / 0 失败 / 6 忽略**（QA +17），忽略项不增；主理人在最终 HEAD 独立复跑退出码 0，与 QA 全量日志一致 |
+| 能力落地 | `TableLayout{Fixed(默认),Auto}` 显式声明后按内容定列宽（min/max 两次测量 + A/B/C 三分支 + colspan 均摊 + 末列吸收残差）；`BorderCollapse{Separate(默认),Collapse}` 相邻单元格共享边合并（宽者胜→平局右/下胜→败者整条 clear、表外框不参与、只合并完全对齐邻接）；`Page::set_scroll` 追加 `[nx,ny,px,py]` 两轴整数对齐守卫，小数绝对滚动量退全量、整数快路径保留 |
+| 主理人裁定 | C1 默认 Fixed 偏离 CSS 规范（保 11 张 PNG 零变化）；C2 to_json 加法式新键 + 失败即回退不导出的闸门（实未回退）；C3 冲突规则冻结；C4 列宽三分支口径冻结；C5 接缝 P0 判据与修法解耦（QA 只认增量/全量逐字节相等）；C6 grid 不做；C7 QA 向量独立文件不新增 PNG。追加：C4 分支 C 在 Σmin>可用宽时采用比例收缩保总和守恒（原「不收缩到 min 以下」与守恒数学上不可兼得）；外壳 unsafe_scroll 不同步改（D-148）但 QA 须实测兜底 |
+| QA 对抗要点 | auto 三分支独立 oracle（text.advance 算 max、长可断行文本验 B 补工程师未覆盖项、nowrap 超长验 C 非负/守恒）；collapse 宽者胜/平局方向/不混色/错位 colspan 不合并/2×2 正交矩阵；小数滚动 (0,0.5)→(20.5)→(40.5)→(60.5) 每步与全新 Page::load 逐字节相等；to_json 38 键既有 36 键零改、`qa_m5_a10_to_json` 5/5 全绿 |
+| **重点：整数 1px 差异定性** | 工程师自报在整数滚动夹具发现视口末行 1px 差异却以「不在判据内」移除自测。主理人不接受搁置，要求 QA 定性。QA 以完全不同自造夹具（320×100/8 段/23px 交替色）复现差异（首差 (0,89) 黑 vs 白），三重证据定性 **(A) 既存 M4 行为、本轮不引入不加重**：① 新增守卫仅 8 行插在 ZERO 返回后、`scroll_by` 前，整数路径 aligned=true 不触发、逐字未动；② `git worktree` 检出改动前 `f3efc58` 跑同一探针，两版本输出逐字节一致；③ 绘制层对基线零 diff。判 **P2 遗留**，不阻断 |
+| 外壳兜底实测 | 主理人不接受「假设幂等放行」，要求实测：自造 fractional 内容(140.5px) + Key::End + wheel 制造 Δ 整数/绝对量小数，不透明底色（内核退全量→外壳 full_repaint 两次幂等）与半透明底色（外壳自身降级新画布无二次合成变暗）两路径 `render_incremental()` 与冻结 `render()` **逐字节相等**，D-148 假设成立 |
+| 边界与红线 | 11 张 PNG（10 页 + m2-table）逐个 `git hash-object` 与 `f3efc58` blob 比对全 SAME；`Cargo.lock` diff 0 / `source =` 157；`// SAFETY:` win32 25 / schannel 14；Display 仍 6 变体；draw_border/paint_tree_region/Page::paint/增量安全门零 diff；核心 crate forbid(unsafe_code)；grid/滚动条滑块/M9/代理/缩放/多窗口零夹带 |
+| P2 遗留（本组新增/确认） | 整数绝对滚动量下增量与全量在视口末行的 1px 接缝（M4 既存，跨版本实测一致，根治需改冻结的 `paint_fragment`/`border_rects` 脏区换算，单独立项）；grid 布局；滚动条滑块与拖动（改 `m2-overflow.png` + 5 处冻结断言）；表格 `border-spacing`/caption/colgroup/跨格重排 |
+
 ## 下一步建议
 
 1. **第三组：字体与文本质量**（已完成，见上表）：回退链 + GPOS PairPos/MarkToBase 最小子集，QA Round 2 `ROUTE: NoOne`；真机 CFF 中文字体验证单独排期（R31/N21）。
 2. **第四组：浏览器实用小功能**（已完成，见上表）：Ctrl+F 查找 / Ctrl+D 收藏 / Ctrl+H 历史浮层，QA 自造 40 例 `ROUTE: NoOne`；缩放与多窗口重写按 C2/C3 移 P2，需用户单独立项。
-3. **内核 1px 接缝（上表 P2）**：若决定处理，单独立项验证 `Page::set_scroll` 的 M4 区域重绘与 `border-bottom` 边界。
-4. **CLI 脚本 DOM 回灌（QA P2 观察）**：页面脚本的 DOM 修改目前由内核集成夹具验证，CLI 渲染仍用独立加载的 DOM，用户可能误以为「脚本没跑」（R-8）；合并需一次编排/ABI 裁定，单独排期。
-5. **M6B 遗留按需排期**：外部脚本 `src` 真实加载（M6-20-e，P1）、句柄/启动优化与启动耗时记录（M6-19-e，P1）、兼容矩阵扩展（M6-21-d，P1）；真实 `async` 并发与严格 `defer`（M6-20-f，P2）、QuickJS-NG 评估（M6-21-e，条件触发）、Test262 全量（M6-21-f，不承诺）。
-6. **R31 / N21 真机验证**：需要 ≥1 台国产 OS 桌面机验证真实 CFF 中文字体，单独排期，不混进代码验收。
-7. **存量缺口独立排期**：X11 窗口后端（P11）、`grid` 布局、表格的内容自适应列宽与 `border-collapse`、滚动条命中拖动（v1 只画占位灰条）。
-8. **M7 遗留按需排期**：快照编号持久化与历史步回链、绕过执行器调用模型闸门的预算约定文档化、U-05 注释订正（需同意动冻结文件）。
-9. **M8 遗留按需排期**：H07-b 迁移执行框架（P1）、H05-b 宿主白名单扩展（P1）、`zhulong api`/`zhulong-mcp` 真机冒烟、KB schema 注册表强校验（现为推断规格）、`run_step` 自动审批路径非法迁移（工程师上报的存量缺陷，dispatch 绕行不触发）。
-10. **M9 云端**：节点注册 / Task 迁移 / 分布式调度；H06 的网络上下文导出产物已为其 I02 铺路（用户已裁定本轮不动）。
+3. **内核渲染缺口**（已完成，见上表）：表格 auto 列宽 + border-collapse + 小数滚动 1px 接缝修复，QA 17 例 `ROUTE: NoOne`；grid 与滚动条滑块移 P2。
+4. **整数滚动 1px 接缝（上表 P2）**：小数绝对量已修；整数绝对量下视口末行 1px 接缝是 M4 既存、跨版本实测一致，根治需改冻结的 `paint_fragment`/`border_rects` 脏区换算，单独立项。
+5. **CLI 脚本 DOM 回灌（QA P2 观察）**：页面脚本的 DOM 修改目前由内核集成夹具验证，CLI 渲染仍用独立加载的 DOM，用户可能误以为「脚本没跑」（R-8）；合并需一次编排/ABI 裁定，单独排期。
+6. **M6B 遗留按需排期**：外部脚本 `src` 真实加载（M6-20-e，P1）、句柄/启动优化与启动耗时记录（M6-19-e，P1）、兼容矩阵扩展（M6-21-d，P1）；真实 `async` 并发与严格 `defer`（M6-20-f，P2）、QuickJS-NG 评估（M6-21-e，条件触发）、Test262 全量（M6-21-f，不承诺）。
+7. **R31 / N21 真机验证**：需要 ≥1 台国产 OS 桌面机验证真实 CFF 中文字体，单独排期，不混进代码验收。
+8. **存量缺口独立排期**：X11 窗口后端（P11）、`grid` 布局（本轮裁定 P1，需另立裁定并改公开 Display 枚举）、滚动条命中拖动（v1 只画占位灰条，改 `m2-overflow.png` + 5 处冻结断言）、表格 `border-spacing`/caption/colgroup/跨格重排。
+9. **M7 遗留按需排期**：快照编号持久化与历史步回链、绕过执行器调用模型闸门的预算约定文档化、U-05 注释订正（需同意动冻结文件）。
+10. **M8 遗留按需排期**：H07-b 迁移执行框架（P1）、H05-b 宿主白名单扩展（P1）、`zhulong api`/`zhulong-mcp` 真机冒烟、KB schema 注册表强校验（现为推断规格）、`run_step` 自动审批路径非法迁移（工程师上报的存量缺陷，dispatch 绕行不触发）。
+11. **M9 云端**：节点注册 / Task 迁移 / 分布式调度；H06 的网络上下文导出产物已为其 I02 铺路（用户已裁定本轮不动）。
 
 ## 维护约定
 
