@@ -85,6 +85,12 @@ pub enum Key {
     Reload,
     /// Alt+Home：回到首页。
     HomePage,
+    /// Ctrl+F：页面内查找。
+    Find,
+    /// Ctrl+D：收藏当前页。
+    Bookmark,
+    /// Ctrl+H：历史记录下拉。
+    History,
 }
 
 /// 窗口事件。

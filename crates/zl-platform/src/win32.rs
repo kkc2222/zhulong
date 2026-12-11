@@ -63,6 +63,9 @@ const VK_HOME: usize = 0x24;
 const VK_UP: usize = 0x26;
 const VK_DOWN: usize = 0x28;
 const VK_DELETE: usize = 0x2E;
+const VK_F: usize = 0x46;
+const VK_D: usize = 0x44;
+const VK_H: usize = 0x48;
 const VK_L: usize = 0x4C;
 
 const WM_SIZE_MINIMIZED: usize = 1;
@@ -693,6 +696,10 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
                     (true, _, VK_LEFT) => Some(Key::Back),
                     (true, _, VK_RIGHT) => Some(Key::Forward),
                     (true, _, VK_HOME) => Some(Key::HomePage),
+                    // Ctrl+F / Ctrl+D / Ctrl+H：查找、收藏、历史（纯逻辑翻译）
+                    (false, true, VK_F) => Some(Key::Find),
+                    (false, true, VK_D) => Some(Key::Bookmark),
+                    (false, true, VK_H) => Some(Key::History),
                     // Ctrl+L：聚焦地址栏（外壳负责清空文本与预选）
                     (false, true, VK_L) => Some(Key::FocusAddress),
                     (false, false, VK_F5) => Some(Key::Reload),

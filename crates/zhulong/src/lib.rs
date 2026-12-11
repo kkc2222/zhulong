@@ -4,6 +4,8 @@
 #![warn(missing_docs)]
 
 pub mod address_bar;
+pub mod bookmarks;
+pub mod find;
 pub mod script_runner;
 
 use std::path::{Path, PathBuf};
@@ -17,6 +19,9 @@ use zl_paint::{draw_border, Canvas};
 use zl_platform::font::{FontLocator, SystemFontLocator, FONT_FAMILY_NAMES};
 use zl_platform::{Cursor, Event, Key, Window};
 use zl_text::{BitmapFont, PixelSink, SharedTextEngine, TextEngine};
+
+use crate::bookmarks::{bookmark_path, load_bookmarks, save_bookmarks, toggle_bookmark, Bookmark};
+use crate::find::{FindSnapshot, FindState};
 
 // 字体的**发现**在平台层（`zl-platform::font`），字体的**加载与错误分类**在
 // 文本层（`zl-text::font`）。这里原样再导出，旧调用点
@@ -220,6 +225,14 @@ const HISTORY_LIMIT: usize = 100;
 const EDIT_FONT_SIZE: f32 = 13.0;
 /// 地址栏文字距输入框左边缘的内边距。
 const EDIT_INSET: f32 = 6.0;
+/// 历史浮层最多列出的条数。
+const HISTORY_OVERLAY_LIMIT: usize = 20;
+/// 历史浮层每行高度与内边距。
+const HISTORY_ROW_HEIGHT: f32 = 22.0;
+const OVERLAY_INSET: f32 = 8.0;
+/// 查找框高度与历史浮层最大宽度。
+const FIND_BOX_HEIGHT: f32 = 30.0;
+const OVERLAY_MAX_WIDTH: f32 = 360.0;
 
 /// 工具栏按钮。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -260,6 +273,28 @@ pub enum ShellCommand {
     Repaint,
     /// 退出程序。
     Quit,
+}
+
+/// 历史浮层的内部状态（外壳内部类型，不导出）。
+struct HistoryOverlay {
+    /// 最近若干条历史，按访问顺序排列。
+    entries: Vec<Location>,
+    /// 当前选中的下标（在 `entries` 中的位置）。
+    selected: usize,
+}
+
+impl HistoryOverlay {
+    /// 取历史栈尾部至多 [`HISTORY_OVERLAY_LIMIT`] 条；当前项落在窗口内时选中它。
+    fn new(history: &[Location], index: usize) -> Self {
+        let start = history.len().saturating_sub(HISTORY_OVERLAY_LIMIT);
+        let entries = history[start..].to_vec();
+        let selected = if index >= start && index < history.len() {
+            index - start
+        } else {
+            entries.len().saturating_sub(1)
+        };
+        HistoryOverlay { entries, selected }
+    }
 }
 
 /// `zhulong open` 不带文件名时打开的页面。
@@ -561,13 +596,23 @@ pub struct BrowserShell {
     painted_container_scroll: Vec<(zl_engine::NodeId, (f32, f32))>,
     /// 绘制统计（只在增量入口计数）。
     stats: PaintStats,
+    /// 查找态；`None` 表示非查找态。
+    find: Option<FindState>,
+    /// 历史浮层；`None` 表示关闭。
+    history_overlay: Option<HistoryOverlay>,
+    /// 收藏列表（内存真相源，保持加入顺序）。
+    bookmarks: Vec<Bookmark>,
+    /// 上次查询串：关闭查找后保留，供下次 Ctrl+F 预填。
+    last_query: String,
+    /// 上次重算查找命中时对应的结构性计数；导航后据此刷新命中矩形。
+    find_generation: u64,
 }
 
 impl BrowserShell {
     /// 打开一个页面并建立只有一条记录的历史栈。
     pub fn open(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<BrowserShell, String> {
         let page = load_file(path, width, content_height(height), text)?;
-        Ok(BrowserShell {
+        let mut shell = BrowserShell {
             page,
             path: path.to_path_buf(),
             location: Location::File(path.to_path_buf()),
@@ -587,7 +632,14 @@ impl BrowserShell {
             painted_generation: 0,
             painted_container_scroll: Vec::new(),
             stats: PaintStats::default(),
-        })
+            find: None,
+            history_overlay: None,
+            bookmarks: Vec::new(),
+            last_query: String::new(),
+            find_generation: 0,
+        };
+        shell.load_startup_bookmarks();
+        Ok(shell)
     }
 
     /// 打开一个位置（本地文件或 URL）。
@@ -603,7 +655,7 @@ impl BrowserShell {
     ) -> Result<BrowserShell, String> {
         let page = load_location(location, width, content_height(height), text, session.as_ref())
             .map_err(|failure| failure.message())?;
-        Ok(BrowserShell {
+        let mut shell = BrowserShell {
             page,
             path: location_display_path(location),
             location: location.clone(),
@@ -623,7 +675,14 @@ impl BrowserShell {
             painted_generation: 0,
             painted_container_scroll: Vec::new(),
             stats: PaintStats::default(),
-        })
+            find: None,
+            history_overlay: None,
+            bookmarks: Vec::new(),
+            last_query: String::new(),
+            find_generation: 0,
+        };
+        shell.load_startup_bookmarks();
+        Ok(shell)
     }
 
     /// 用已经建好的页面建立外壳（页面脚本改写 DOM 后的入口）。
@@ -638,7 +697,7 @@ impl BrowserShell {
         height: u32,
         session: Option<Session>,
     ) -> BrowserShell {
-        BrowserShell {
+        let mut shell = BrowserShell {
             page,
             path: location_display_path(location),
             location: location.clone(),
@@ -658,7 +717,14 @@ impl BrowserShell {
             painted_generation: 0,
             painted_container_scroll: Vec::new(),
             stats: PaintStats::default(),
-        }
+            find: None,
+            history_overlay: None,
+            bookmarks: Vec::new(),
+            last_query: String::new(),
+            find_generation: 0,
+        };
+        shell.load_startup_bookmarks();
+        shell
     }
 
     /// 当前页面。
@@ -772,6 +838,10 @@ impl BrowserShell {
     /// Enter 确认导航、Esc 失焦；↑↓/PgUp/PgDn 等页面滚动键被吞掉，
     /// 后退 / 前进 / 刷新 / 首页仍然可用。非编辑态行为与 M2 完全一致。
     pub fn key(&mut self, key: Key, text: &dyn TextEngine) -> ShellCommand {
+        // ① 全局三键最高优先：任何上下文编辑之前处理（Ctrl+D 绝不进 editor.insert）。
+        if matches!(key, Key::Find | Key::Bookmark | Key::History) {
+            return self.global_key(key, text);
+        }
         if let Some(editor) = self.editor.as_mut() {
             match key {
                 Key::Escape => {
@@ -816,7 +886,16 @@ impl BrowserShell {
                 Key::Up | Key::Down | Key::PageUp | Key::PageDown => return ShellCommand::None,
                 // 后退 / 前进 / 刷新 / 首页仍可用，落到下面的原有分支
                 Key::Back | Key::Forward | Key::Reload | Key::HomePage => {}
+                // ① 已拦截三键；此处仅满足穷尽匹配，不可达但绝不 panic。
+                Key::Find | Key::Bookmark | Key::History => return ShellCommand::None,
             }
+        }
+        // ② 查找态与历史浮层态：互斥，查找优先。
+        if self.find.is_some() {
+            return self.find_key(key, text);
+        }
+        if self.history_overlay.is_some() {
+            return self.overlay_key(key, text);
         }
         match key {
             Key::Escape => ShellCommand::Quit,
@@ -859,6 +938,255 @@ impl BrowserShell {
             Key::Left | Key::Right | Key::Enter | Key::Backspace | Key::Delete | Key::Char(_) => {
                 ShellCommand::None
             }
+            // ① 已拦截三键；此处仅满足穷尽匹配，不可达但绝不 panic。
+            Key::Find | Key::Bookmark | Key::History => ShellCommand::None,
+        }
+    }
+
+    /// 全局快捷键：查找、收藏、历史在一切上下文编辑之前统一处理。
+    fn global_key(&mut self, key: Key, _text: &dyn TextEngine) -> ShellCommand {
+        match key {
+            Key::Find => {
+                // R1：开查找先关历史浮层；编辑态焦点让给查找框。
+                self.history_overlay = None;
+                self.editor = None;
+                if self.find.is_some() {
+                    return self.advance_find();
+                }
+                let state = FindState::new(&self.last_query);
+                self.find = Some(state);
+                self.refresh_find_status();
+                self.find_generation = self.paint_generation;
+                ShellCommand::Repaint
+            }
+            Key::Bookmark => self.toggle_current_bookmark(),
+            Key::History => {
+                // R2：开浮层先清查找态与高亮；再按 Ctrl+H 关闭浮层。
+                self.close_find();
+                self.editor = None;
+                if self.history_overlay.is_some() {
+                    self.history_overlay = None;
+                    return ShellCommand::Repaint;
+                }
+                let overlay = HistoryOverlay::new(&self.history, self.index);
+                if overlay.entries.len() < 2 {
+                    self.status = Some("没有更早的访问记录".to_string());
+                }
+                self.history_overlay = Some(overlay);
+                ShellCommand::Repaint
+            }
+            _ => ShellCommand::None,
+        }
+    }
+
+    /// 查找态键位：查询编辑优先于页面滚动；Escape 只关查找不退出。
+    fn find_key(&mut self, key: Key, text: &dyn TextEngine) -> ShellCommand {
+        match key {
+            Key::Escape => {
+                self.close_find();
+                ShellCommand::Repaint
+            }
+            Key::Char(ch) => {
+                if let Some(state) = self.find.as_mut() {
+                    state.editor_mut().insert(ch);
+                }
+                self.refresh_find_status();
+                self.find_generation = self.paint_generation;
+                ShellCommand::Repaint
+            }
+            Key::Backspace => {
+                if let Some(state) = self.find.as_mut() {
+                    state.editor_mut().backspace();
+                }
+                self.refresh_find_status();
+                self.find_generation = self.paint_generation;
+                ShellCommand::Repaint
+            }
+            Key::Delete => {
+                if let Some(state) = self.find.as_mut() {
+                    state.editor_mut().delete();
+                }
+                self.refresh_find_status();
+                self.find_generation = self.paint_generation;
+                ShellCommand::Repaint
+            }
+            Key::Left => {
+                if let Some(state) = self.find.as_mut() {
+                    state.editor_mut().left();
+                }
+                ShellCommand::Repaint
+            }
+            Key::Right => {
+                if let Some(state) = self.find.as_mut() {
+                    state.editor_mut().right();
+                }
+                ShellCommand::Repaint
+            }
+            Key::Home => {
+                if let Some(state) = self.find.as_mut() {
+                    state.editor_mut().move_home();
+                }
+                ShellCommand::Repaint
+            }
+            Key::End => {
+                if let Some(state) = self.find.as_mut() {
+                    state.editor_mut().move_end();
+                }
+                ShellCommand::Repaint
+            }
+            Key::Enter => self.advance_find(),
+            // 查找态吞掉页面滚动键，避免在查询串里输入时页面跟着动。
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown => ShellCommand::None,
+            // R3：Ctrl+L 切换到地址栏编辑态，关查找与浮层。
+            Key::FocusAddress => {
+                self.close_find();
+                self.editor = Some(AddressEditor::new(String::new()));
+                ShellCommand::Repaint
+            }
+            // 导航类键在查找态可用：先关查找，再按既有页面态语义执行。
+            Key::Back | Key::Forward | Key::Reload | Key::HomePage => {
+                self.close_find();
+                self.key(key, text)
+            }
+            // ① 已拦截三键；此处仅满足穷尽匹配。
+            Key::Find | Key::Bookmark | Key::History => ShellCommand::None,
+        }
+    }
+
+    /// 历史浮层键位：↑↓/PgUp/PgDn 移动选中项，Enter 跳转，Escape 只关浮层。
+    fn overlay_key(&mut self, key: Key, text: &dyn TextEngine) -> ShellCommand {
+        match key {
+            Key::Escape => {
+                self.history_overlay = None;
+                ShellCommand::Repaint
+            }
+            Key::Up | Key::Down | Key::PageUp | Key::PageDown => {
+                if let Some(overlay) = self.history_overlay.as_mut() {
+                    let last = overlay.entries.len().saturating_sub(1);
+                    let step = match key {
+                        Key::PageUp => 5,
+                        Key::PageDown => 5,
+                        _ => 1,
+                    };
+                    overlay.selected = if matches!(key, Key::Up | Key::PageUp) {
+                        overlay.selected.saturating_sub(step)
+                    } else {
+                        overlay.selected.saturating_add(step).min(last)
+                    };
+                }
+                ShellCommand::Repaint
+            }
+            Key::Enter => {
+                let target = self.history_overlay.as_ref().and_then(|overlay| {
+                    if overlay.entries.len() < 2 {
+                        None
+                    } else {
+                        overlay.entries.get(overlay.selected).cloned()
+                    }
+                });
+                self.history_overlay = None;
+                match target {
+                    Some(target) => {
+                        // D-132：直达不改历史栈，沿用既有加载与中文提示。
+                        self.navigate_to(&target, text, false);
+                    }
+                    None => self.status = Some("没有更早的访问记录".to_string()),
+                }
+                ShellCommand::Repaint
+            }
+            // 浮层吞掉文本编辑键。
+            Key::Char(_) | Key::Backspace | Key::Delete | Key::Left | Key::Right | Key::Home | Key::End => {
+                ShellCommand::None
+            }
+            // R3：Ctrl+L 切换到地址栏编辑态，关浮层。
+            Key::FocusAddress => {
+                self.history_overlay = None;
+                self.editor = Some(AddressEditor::new(String::new()));
+                ShellCommand::Repaint
+            }
+            Key::Back | Key::Forward | Key::Reload | Key::HomePage => {
+                self.history_overlay = None;
+                self.key(key, text)
+            }
+            // ① 已拦截三键；此处仅满足穷尽匹配。
+            Key::Find | Key::Bookmark | Key::History => ShellCommand::None,
+        }
+    }
+
+    /// 查找态再按 Ctrl+F 或 Enter：跳到下一命中并保留查询串。
+    ///
+    /// `AddressEditor` 没有选区字段，这里按其既有约定移动插入符到行尾，
+    /// 查询串保持不变；QA 可检查命中下标循环与中文内容未被改动。
+    fn advance_find(&mut self) -> ShellCommand {
+        let status = self.find.as_mut().and_then(|state| {
+            let message = state.next();
+            state.editor_mut().move_home();
+            state.editor_mut().move_end();
+            message
+        });
+        if let Some(message) = status {
+            self.status = Some(message);
+        }
+        ShellCommand::Repaint
+    }
+
+    /// 关闭查找态并保留查询串，供下次 Ctrl+F 预填。
+    fn close_find(&mut self) {
+        if let Some(state) = self.find.take() {
+            self.last_query = state.query().to_string();
+        }
+    }
+
+    /// 以当前页的片段重算命中集，并把中文提示写进状态栏。
+    fn refresh_find_status(&mut self) {
+        let fragments = self.page.layout().fragments();
+        if let Some(state) = self.find.as_mut() {
+            let message = state.recompute(&fragments);
+            self.status = Some(message);
+        }
+    }
+
+    /// Ctrl+D：切换当前位置的收藏；先改内存再落盘，失败整体回滚。
+    fn toggle_current_bookmark(&mut self) -> ShellCommand {
+        let path = match bookmark_path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = Some(error);
+                return ShellCommand::Repaint;
+            }
+        };
+        let display = self.location.display();
+        let previous = self.bookmarks.iter().position(|item| item.display == display);
+        let added = toggle_bookmark(&mut self.bookmarks, &display);
+        if let Err(error) = save_bookmarks(&path, &self.bookmarks) {
+            // 提示即状态：回滚到按 Ctrl+D 之前的列表（含原有顺序）。
+            if added {
+                if self.bookmarks.last().is_some_and(|item| item.display == display) {
+                    self.bookmarks.pop();
+                }
+            } else if let Some(index) = previous {
+                self.bookmarks.insert(index, Bookmark { display: display.clone() });
+            }
+            self.status = Some(error);
+            return ShellCommand::Repaint;
+        }
+        self.status = Some(if added { format!("已收藏：{display}") } else { "已取消收藏".to_string() });
+        ShellCommand::Repaint
+    }
+
+    /// 启动时读回收藏；坏 JSON 按空列表处理并把中文原因写进状态栏。
+    fn load_startup_bookmarks(&mut self) {
+        let path = match bookmark_path() {
+            Ok(path) => path,
+            Err(error) => {
+                self.status = Some(error);
+                return;
+            }
+        };
+        let (items, error) = load_bookmarks(&path);
+        self.bookmarks = items;
+        if let Some(error) = error {
+            self.status = Some(format!("收藏文件已损坏，已按空列表处理：{error}"));
         }
     }
 
@@ -918,6 +1246,9 @@ impl BrowserShell {
             self.editor = None;
             blurred = true;
         } else if in_bar {
+            // R3：点地址栏也算进入编辑态，查找与浮层必须先让出焦点。
+            self.close_find();
+            self.history_overlay = None;
             // 聚焦：预填当前位置显示文本，插入符在行尾
             self.editor = Some(AddressEditor::new(self.location.display()));
             return true;
@@ -933,6 +1264,21 @@ impl BrowserShell {
         }
         if y < TOOLBAR_HEIGHT as f32 {
             return blurred;
+        }
+        // 历史浮层打开时，点击条目直达该项并关浮层；点击别处只关浮层。
+        if self.history_overlay.is_some() {
+            let (_, rows) = self.history_overlay_geometry();
+            let hit = rows.iter().position(|r| {
+                x >= r.x && x < r.right() && y >= r.y && y < r.bottom()
+            });
+            let target = hit.and_then(|index| {
+                self.history_overlay.as_ref().and_then(|overlay| overlay.entries.get(index).cloned())
+            });
+            self.history_overlay = None;
+            if let Some(target) = target {
+                self.navigate_to(&target, text, false);
+            }
+            return true;
         }
         let href = self.page.link_at(x, y - TOOLBAR_HEIGHT as f32, self.scroll);
         let Some(href) = href else {
@@ -1212,6 +1558,152 @@ impl BrowserShell {
         self.stats
     }
 
+    /// 查找态只读快照；非查找态返回 `None`。
+    pub fn find_state(&self) -> Option<FindSnapshot> {
+        self.find.as_ref().map(|state| FindSnapshot {
+            query: state.query().to_string(),
+            total: state.matches().len(),
+            current: state.current(),
+            current_rect: state.current_rect(),
+        })
+    }
+
+    /// 收藏只读快照（加入顺序）。
+    pub fn bookmarks(&self) -> &[Bookmark] {
+        &self.bookmarks
+    }
+
+    /// 历史只读快照（全栈顺序，与 [`BrowserShell::location`] 一致）。
+    pub fn history_entries(&self) -> Vec<Location> {
+        self.history.clone()
+    }
+
+    /// 当前历史下标。
+    pub fn history_index(&self) -> usize {
+        self.index
+    }
+
+    /// 【新绘制入口】在冻结的增量帧上叠加命中高亮、查找框与历史浮层。
+    ///
+    /// 无查找且无浮层时直接返回 [`BrowserShell::render_incremental`] 的帧，
+    /// 与冻结入口逐字节相等；叠加层只在返回的新帧上落笔，不写持久内容画布，
+    /// 也不触碰 `PaintStats`。层序固定为「高亮 → 查找框 → 历史浮层」。
+    pub fn render_with_overlays(&mut self, text: &dyn TextEngine) -> Canvas {
+        // U7：导航 / relayout 改了 paint_generation 时先重算，防止高亮落在旧页矩形上。
+        if self.find.is_some() && self.find_generation != self.paint_generation {
+            self.refresh_find_status();
+            self.find_generation = self.paint_generation;
+        }
+        let mut frame = self.render_incremental(text);
+        if self.find.is_none() && self.history_overlay.is_none() {
+            return frame;
+        }
+        let viewport = Rect::new(
+            0.0,
+            TOOLBAR_HEIGHT as f32,
+            self.width as f32,
+            content_height(self.height) as f32,
+        );
+        // ① 命中高亮：文档坐标减 scroll 再加工具条高度，裁剪到内容区。
+        if let Some(state) = self.find.as_ref() {
+            let current = state.current();
+            for (index, hit) in state.matches().iter().enumerate() {
+                let window_rect = hit.rect.translate(-self.scroll.0, TOOLBAR_HEIGHT as f32 - self.scroll.1);
+                let visible = clip_to(window_rect, viewport);
+                if visible.width <= 0.0 || visible.height <= 0.0 {
+                    continue;
+                }
+                let is_current = index == current;
+                let fill = if is_current {
+                    Color::rgba8(255, 170, 40, 110)
+                } else {
+                    Color::rgba8(255, 235, 130, 80)
+                };
+                let border = if is_current { Color::rgb8(220, 110, 20) } else { Color::rgb8(220, 190, 70) };
+                let width = if is_current { 2.0 } else { 1.0 };
+                frame.fill_rect(visible.x, visible.y, visible.width, visible.height, fill);
+                draw_border(
+                    &mut frame,
+                    visible,
+                    Edges::all(width),
+                    Edges::all(BorderStyle::Solid),
+                    Edges::all(border),
+                );
+            }
+        }
+        // ② 查找框：内容区顶部，绝不覆盖 48px 工具条。
+        if let Some(state) = self.find.as_ref() {
+            let box_width = (self.width as f32 - 2.0 * OVERLAY_INSET)
+                .min(OVERLAY_MAX_WIDTH)
+                .max(1.0);
+            let box_rect = Rect::new(
+                OVERLAY_INSET,
+                TOOLBAR_HEIGHT as f32 + OVERLAY_INSET,
+                box_width,
+                FIND_BOX_HEIGHT,
+            );
+            frame.fill_rect(box_rect.x, box_rect.y, box_rect.width, box_rect.height, Color::rgb8(255, 252, 230));
+            draw_border(
+                &mut frame,
+                box_rect,
+                Edges::all(1.0),
+                Edges::all(BorderStyle::Solid),
+                Edges::all(Color::rgb8(180, 140, 40)),
+            );
+            let label = format!("查找：{}", state.query());
+            let shown = fit_text(&label, text, EDIT_FONT_SIZE, box_rect.width - 12.0);
+            text.draw(&mut frame, &shown, box_rect.x + 6.0, box_rect.y + 20.0, EDIT_FONT_SIZE, Color::rgb8(40, 40, 40));
+        }
+        // ③ 历史浮层：与查找框互斥，不会同屏出现。
+        if let Some(overlay) = self.history_overlay.as_ref() {
+            let (panel, rows) = self.history_overlay_geometry();
+            frame.fill_rect(panel.x, panel.y, panel.width, panel.height, Color::rgb8(252, 252, 248));
+            draw_border(
+                &mut frame,
+                panel,
+                Edges::all(1.0),
+                Edges::all(BorderStyle::Solid),
+                Edges::all(Color::rgb8(120, 120, 120)),
+            );
+            for (index, row) in rows.iter().enumerate() {
+                let selected = index == overlay.selected;
+                let background = if selected { Color::rgb8(255, 224, 160) } else { Color::rgb8(246, 246, 240) };
+                frame.fill_rect(row.x, row.y, row.width, row.height, background);
+                let label = format!("{}. {}", index + 1, overlay.entries[index].display());
+                let shown = fit_text(&label, text, 12.0, row.width - 10.0);
+                let ink = if selected { Color::rgb8(90, 45, 10) } else { Color::rgb8(40, 40, 40) };
+                text.draw(&mut frame, &shown, row.x + 5.0, row.y + 16.0, 12.0, ink);
+            }
+        }
+        frame
+    }
+
+    /// 历史浮层面板与可见行的窗口坐标矩形（绘制与鼠标命中共用）。
+    fn history_overlay_geometry(&self) -> (Rect, Vec<Rect>) {
+        let count = self.history_overlay.as_ref().map_or(0, |overlay| overlay.entries.len());
+        let content_h = content_height(self.height) as f32;
+        let width = (self.width as f32 - 2.0 * OVERLAY_INSET)
+            .min(OVERLAY_MAX_WIDTH)
+            .max(1.0);
+        let x = OVERLAY_INSET;
+        let y = TOOLBAR_HEIGHT as f32 + OVERLAY_INSET;
+        let max_height = (content_h - 2.0 * OVERLAY_INSET).max(0.0);
+        let wanted = 2.0 * OVERLAY_INSET + count as f32 * HISTORY_ROW_HEIGHT;
+        let height = wanted.min(max_height).max(HISTORY_ROW_HEIGHT + 2.0 * OVERLAY_INSET);
+        let panel = Rect::new(x, y, width, height);
+        let visible = ((height - 2.0 * OVERLAY_INSET) / HISTORY_ROW_HEIGHT).floor().max(0.0) as usize;
+        let mut rows = Vec::with_capacity(visible.min(count));
+        for index in 0..visible.min(count) {
+            rows.push(Rect::new(
+                x + OVERLAY_INSET,
+                y + OVERLAY_INSET + index as f32 * HISTORY_ROW_HEIGHT,
+                width - 2.0 * OVERLAY_INSET,
+                HISTORY_ROW_HEIGHT - 2.0,
+            ));
+        }
+        (panel, rows)
+    }
+
     /// 结构性变化计数 +1；下次增量绘制据此走全量并重置基准。
     fn bump_paint_generation(&mut self) {
         self.paint_generation = self.paint_generation.wrapping_add(1);
@@ -1398,6 +1890,15 @@ fn unsafe_scroll_now(scroll: (f32, f32)) -> bool {
 
 fn content_height(height: u32) -> u32 {
     height.saturating_sub(TOOLBAR_HEIGHT)
+}
+
+/// 矩形求交：叠加层只在新帧的内容区落笔，交集为空时返回零宽高矩形。
+fn clip_to(rect: Rect, bounds: Rect) -> Rect {
+    let x = rect.x.max(bounds.x);
+    let y = rect.y.max(bounds.y);
+    let right = rect.right().min(bounds.right());
+    let bottom = rect.bottom().min(bounds.bottom());
+    Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
 /// 地址栏矩形（窗口坐标）：四个工具栏按钮右侧的长条输入区。
@@ -1763,10 +2264,10 @@ pub fn run_window_at(
     })
 }
 
-/// 窗口事件循环：事件分派沿用 M2，唯一变化是上屏画面改由增量入口产出。
+/// 窗口事件循环：事件分派沿用 M2，上屏画面统一走带叠加层的新绘制入口。
 fn run_window_loop(mut shell: BrowserShell, mut window: Window, text: &dyn TextEngine) -> Result<(), String> {
     let mut cursor_state = Cursor::Arrow;
-    window.present(&shell.render_incremental(text));
+    window.present(&shell.render_with_overlays(text));
     while let Some(event) = window.poll_event() {
         let mut repaint = false;
         match event {
@@ -1796,7 +2297,7 @@ fn run_window_loop(mut shell: BrowserShell, mut window: Window, text: &dyn TextE
         }
         if repaint {
             window.set_title(&shell.title());
-            window.present(&shell.render_incremental(text));
+            window.present(&shell.render_with_overlays(text));
         }
     }
     Ok(())
