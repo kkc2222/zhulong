@@ -1,7 +1,9 @@
 //! 整形：把文本拆成带位置的字形序列，以及 `kern` 表格式 0 的字距调整。
 //!
-//! M1 没有 OpenType 整形器（GPOS/GSUB），所以整形只做两件事：每个字符查一个字形，
-//! 再按 `kern` 表调整相邻字形的间距。[`default_shape`] 是所有引擎的兜底实现。
+//! 本模块只负责两件老本行：每个字符查一个字形，再按旧式 `kern` 格式 0
+//! 调整相邻字形的间距（实现冻结）。GPOS 的 PairPos / MarkToBase 最小子集
+//! 已独立落在 `crate::gpos`，GSUB 连字仍不支持。[`default_shape`] 是所有
+//! 引擎的兜底实现。
 
 use std::sync::Arc;
 

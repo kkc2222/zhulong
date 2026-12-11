@@ -11,9 +11,12 @@
 //! - [`TrueTypeFont`]：手写的 TrueType 解析器与覆盖率光栅化器（零第三方依赖），
 //!   支持 TTC 集合、简单/复合字形、cmap 格式 4/12、`kern` 字距调整与合成加粗；
 //!   `OTTO` 字体自动改走 [`cff`] 的 CFF1/CID-keyed 轮廓解析，两者共用同一套光栅化。
+//!   [`FontFallbackChain`] 把多枚引擎串成按字符回退的链；字体可自带 GPOS
+//!   PairPos / MarkToBase 最小子集的定位信息（GSUB 连字仍不支持）。
 //!
 //! 模块划分：[`sfnt`]（容器与表目录）→ [`glyf`] / [`cff`]（字形轮廓）→ [`raster`]（覆盖率掩码），
-//! [`cmap`] 与 [`shape`] 负责字符到字形的映射与整形，[`truetype`] 把它们拼成 `TextEngine`。
+//! [`cmap`] 与 [`shape`] 负责字符到字形的映射与 `kern` 整形，[`fallback`] 负责多字体分派，
+//! [`truetype`] 把它们拼成 `TextEngine`。
 //!
 //! [`font`] 是「一个字体文件」这一层：加载、错误分类（[`FontLoadError`]）与
 //! 家族名读取（[`family_names`]）。它不关心字体从哪来——从系统目录里发现
@@ -22,8 +25,10 @@
 mod bitmap;
 mod cff;
 mod cmap;
+mod fallback;
 pub mod font;
 mod glyf;
+mod gpos;
 mod raster;
 mod sfnt;
 mod shape;
@@ -34,6 +39,7 @@ use zl_geom::Color;
 
 pub use bitmap::BitmapFont;
 pub use cmap::{Cmap, hmtx_advance};
+pub use fallback::{FontFallbackChain, FontRunInfo};
 pub use font::{FontLoadError, family_names, load_font_bytes, load_font_detailed};
 pub use glyf::{CurvePoint, Outline, Path};
 pub use raster::{Mask, dilate_h, fill_path};

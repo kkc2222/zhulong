@@ -13,6 +13,7 @@ use zl_geom::Color;
 use crate::cff::CffFont;
 use crate::cmap::{Cmap, hmtx_advance};
 use crate::glyf::{self, Outline};
+use crate::gpos::GposTable;
 use crate::raster::{self, Mask};
 use crate::shape::{KernTable, ShapedGlyph, shaped_width};
 use crate::sfnt::{Sfnt, read_u16};
@@ -49,6 +50,8 @@ pub struct TrueTypeFont {
     sfnt: Sfnt,
     cmap: Cmap,
     kern: Option<KernTable>,
+    /// GPOS PairPos / MarkToBase 最小子集；`None` 表示无表、坏表或无可用数据。
+    gpos: Option<GposTable>,
     /// 每个字形的步进（字体单位），从 `hmtx` 一次性抽出。
     advances: Vec<u16>,
     /// CFF 轮廓（`OTTO`）；`None` 表示字体走 `glyf`/`loca`。
@@ -74,6 +77,8 @@ impl TrueTypeFont {
         let cmap = Cmap::parse(cmap_table)?;
         // kern 是可选的；损坏的 kern 只当没有字距信息，不让字体加载失败
         let kern = sfnt.table(b"kern").and_then(|t| KernTable::parse(t).ok());
+        // GPOS 与 kern 是独立数据；坏表在 GposTable::parse 内部降级为空表。
+        let gpos = sfnt.table(b"GPOS").map(GposTable::parse).filter(|table| !table.is_empty());
         let hmtx = sfnt.table(b"hmtx").ok_or_else(|| FontError::Invalid("缺少 hmtx 表".to_string()))?;
         let advances = (0..sfnt.num_glyphs).map(|g| hmtx_advance(hmtx, sfnt.num_h_metrics, g)).collect();
         // 按 sfnt 版本选择轮廓来源：`OTTO` 走 CFF，其余走 glyf/loca。
@@ -83,7 +88,7 @@ impl TrueTypeFont {
         } else {
             None
         };
-        Ok(TrueTypeFont { sfnt, cmap, kern, advances, cff, masks: Mutex::new(HashMap::new()) })
+        Ok(TrueTypeFont { sfnt, cmap, kern, gpos, advances, cff, masks: Mutex::new(HashMap::new()) })
     }
 
     /// 读取文件并加载第一个 face。读取失败会带上路径说明。
@@ -112,9 +117,18 @@ impl TrueTypeFont {
         self.cmap.format()
     }
 
-    /// 字符对应的字形编号；没有映射时为 0（`.notdef`）。
+    /// 字符对应的字形编号；没有映射时为 0（`.notdef`）。公开行为保持冻结。
     pub fn glyph_index(&self, ch: char) -> u16 {
         self.cmap.glyph(ch)
+    }
+
+    /// 精确覆盖判别：码点被 cmap 覆盖且映射到非零字形。
+    ///
+    /// 与 [`TrueTypeFont::glyph_index`] 的公开语义不同：本方法只供链与诊断使用，
+    /// 不把「未映射」和「真实映射到 `.notdef`」混为一谈。
+    #[allow(dead_code)] // 保留给链与诊断；黑盒链无法向下转型时仍由 plan() 统一判别
+    pub(crate) fn has_glyph(&self, ch: char) -> bool {
+        self.cmap.contains(u32::from(ch))
     }
 
     /// 字形的步进（字体单位）。
@@ -291,8 +305,11 @@ impl TextEngine for TrueTypeFont {
 
     fn advance(&self, text: &str, font_size: f32) -> f32 {
         let scale = font_size / f32::from(self.sfnt.units_per_em);
-        // 没有 kern 表或只有一个字符：不必整形，直接累加步进
-        if self.kern.as_ref().is_none_or(|k| k.is_empty()) || text.chars().take(2).count() < 2 {
+        // 快路径只在「没有 PairPos、也没有 kern」或单字符时成立；否则
+        // 量宽必须走 shape()，否则 GPOS 字距不会生效（设计 D-104）。
+        let no_pair = self.gpos.as_ref().is_none_or(|g| !g.has_pair());
+        let no_kern = self.kern.as_ref().is_none_or(|k| k.is_empty());
+        if (no_pair && no_kern) || text.chars().take(2).count() < 2 {
             return text.chars().map(|ch| f32::from(self.advance_units(self.cmap.glyph(ch))) * scale).sum();
         }
         shaped_width(&self.shape(text, font_size))
@@ -312,14 +329,42 @@ impl TextEngine for TrueTypeFont {
         for (cluster, ch) in text.char_indices() {
             let glyph = self.cmap.glyph(ch);
             let advance = f32::from(self.advance_units(glyph)) * scale;
-            // kern 格式 0：调整量记在前一个字形的步进上
-            if let (Some(kern), Some(previous)) = (&self.kern, out.last_mut()) {
-                if let Some(previous_glyph) = previous.glyph {
-                    let adjust = kern.adjust(previous_glyph, glyph) as f32 * scale;
-                    previous.advance += adjust;
+            let previous_glyph = out.last().and_then(|g| g.glyph).filter(|&gid| gid != 0);
+
+            // 同一字形对二选一：GPOS PairPos 命中就用它，旧 kern 让位；
+            // 未命中时旧 kern 仍可用。两者永不双算（设计 D-96）。
+            let pair_adjust = if glyph == 0 {
+                None
+            } else {
+                previous_glyph.and_then(|prev| self.gpos.as_ref()?.pair(prev, glyph))
+            };
+            if let Some(previous) = out.last_mut() {
+                if let Some(prev_gid) = previous.glyph {
+                    if let Some(value) = pair_adjust {
+                        previous.advance += f32::from(value) * scale;
+                    } else if let Some(kern) = &self.kern {
+                        // kern 格式 0：调整量记在前一个字形的步进上（冻结实现）
+                        previous.advance += kern.adjust(prev_gid, glyph) as f32 * scale;
+                    }
                 }
             }
-            out.push(ShapedGlyph { cluster, ch, glyph: Some(glyph), advance, x_offset: 0.0, y_offset: 0.0 });
+
+            // MarkToBase：用既有 x_offset / y_offset 承载锚点差，
+            // 只处理紧邻的 base-mark 对；.notdef 不参与定位。
+            let mut x_offset = 0.0;
+            let mut y_offset = 0.0;
+            if glyph != 0 {
+                if let (Some(gpos), Some(prev_gid)) = (self.gpos.as_ref(), previous_glyph) {
+                    if let (Some((base_x, base_y)), Some((mark_x, mark_y))) =
+                        (gpos.base_anchor(prev_gid), gpos.mark_anchor(glyph))
+                    {
+                        let base_advance = f32::from(self.advance_units(prev_gid)) * scale;
+                        x_offset = (f32::from(base_x) - f32::from(mark_x)) * scale - base_advance;
+                        y_offset = (f32::from(base_y) - f32::from(mark_y)) * scale;
+                    }
+                }
+            }
+            out.push(ShapedGlyph { cluster, ch, glyph: Some(glyph), advance, x_offset, y_offset });
         }
         out
     }
@@ -353,6 +398,8 @@ mod tests {
         assert_eq!(font.family_name().as_deref(), Some("Tiny"));
         assert_eq!(font.glyph_index('Ä'), 3);
         assert_eq!(font.glyph_index('中'), 0, "缺字回退 .notdef");
+        assert!(font.has_glyph('A'));
+        assert!(!font.has_glyph('中'), "内部精确判别：公开 glyph_index 行为不变");
         assert_eq!(font.advance_units(5), 250);
         let m = font.metrics(1000.0);
         assert_eq!((m.ascent, m.descent, m.line_gap), (1200.0, 300.0, 50.0));

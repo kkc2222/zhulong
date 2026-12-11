@@ -82,8 +82,21 @@ impl Cmap {
         self.lookup(u32::from(ch))
     }
 
-    /// 码点对应的字形编号；没有映射时为 0。
+    /// 码点对应的字形编号；没有映射时为 0。公开行为保持冻结。
     pub fn lookup(&self, code: u32) -> u16 {
+        self.mapped_glyph(code).unwrap_or(0)
+    }
+
+    /// 内部精确判别：码点被段/组覆盖且映射到的字形编号不为 0。
+    ///
+    /// 供回退链区分「未映射」与「真实映射到 `.notdef`」；公开查询
+    /// [`Cmap::glyph`] / [`Cmap::lookup`] 的语义不变。
+    pub(crate) fn contains(&self, code: u32) -> bool {
+        self.mapped_glyph(code).is_some_and(|glyph| glyph != 0)
+    }
+
+    /// 查表内部结果：`None` 表示没有覆盖，`Some(0)` 表示映射到 `.notdef`。
+    fn mapped_glyph(&self, code: u32) -> Option<u16> {
         let t = &self.data;
         let s = self.subtable;
         if self.format == 4 {
@@ -99,20 +112,20 @@ impl Cmap {
                 }
                 let start = u32::from(read_u16(t, start_codes + i * 2).unwrap_or(0));
                 if code < start {
-                    return 0;
+                    return None;
                 }
                 let delta = read_u16(t, id_deltas + i * 2).unwrap_or(0);
                 let range_offset_pos = id_range_offsets + i * 2;
                 let range_offset = read_u16(t, range_offset_pos).unwrap_or(0);
                 if range_offset == 0 {
-                    return (code as u16).wrapping_add(delta);
+                    return Some((code as u16).wrapping_add(delta));
                 }
                 // glyphIndex = *(idRangeOffset[i] + &idRangeOffset[i] + 2*(c - start))
                 let address = range_offset_pos + range_offset as usize + 2 * (code - start) as usize;
                 let glyph = read_u16(t, address).unwrap_or(0);
-                return if glyph == 0 { 0 } else { glyph.wrapping_add(delta) };
+                return Some(if glyph == 0 { 0 } else { glyph.wrapping_add(delta) });
             }
-            0
+            None
         } else {
             let groups = read_u32(t, s + 12).unwrap_or(0) as usize;
             let (mut lo, mut hi) = (0usize, groups);
@@ -127,10 +140,10 @@ impl Cmap {
                     lo = mid + 1;
                 } else {
                     let glyph = read_u32(t, pos + 8).unwrap_or(0) + (code - start);
-                    return u16::try_from(glyph).unwrap_or(0);
+                    return Some(u16::try_from(glyph).unwrap_or(0));
                 }
             }
-            0
+            None
         }
     }
 
@@ -251,6 +264,31 @@ mod tests {
         assert!(Cmap::parse(&bad).is_err());
         assert!(Cmap::parse(&[0, 0, 0, 1, 0, 3, 0, 1, 0, 0, 0, 4, 99]).is_err(), "子表格式不支持");
         assert!(Cmap::parse(&[0]).is_err(), "截断");
+    }
+
+    #[test]
+    fn contains_distinguishes_notdef_from_missing_without_changing_glyph() {
+        // 格式 4：'A'→1，'a'→0（真实映射到 .notdef），'中' 不在任何段里。
+        let sub = format4(&[(0x41, 0x41, 1u16.wrapping_sub(0x41)), (0x61, 0x61, 0u16.wrapping_sub(0x61))]);
+        let cmap = Cmap::parse(&cmap_table(&[(3, 1, sub)])).unwrap();
+        assert_eq!(cmap.glyph('A'), 1);
+        assert!(cmap.contains(u32::from('A')));
+        assert_eq!(cmap.glyph('a'), 0);
+        assert!(!cmap.contains(u32::from('a')), "显式映射到 gid0 不算有字形");
+        assert_eq!(cmap.glyph('中'), 0);
+        assert!(!cmap.contains(u32::from('中')), "段间隙也没有字形");
+        assert!(!cmap.contains(0xFFFF), "必需的终止段映射到 gid0");
+
+        // 格式 12：组内起始字形为 0 的码点同样是「显式 .notdef」。
+        let sub = format12(&[(0x41, 0x5A, 1), (0x61, 0x62, 0)]);
+        let cmap = Cmap::parse(&cmap_table(&[(3, 10, sub)])).unwrap();
+        assert_eq!(cmap.lookup(u32::from('A')), 1);
+        assert!(cmap.contains(u32::from('A')));
+        assert_eq!(cmap.lookup(u32::from('a')), 0);
+        assert!(!cmap.contains(u32::from('a')));
+        assert_eq!(cmap.lookup(u32::from('b')), 1);
+        assert!(cmap.contains(u32::from('b')));
+        assert!(!cmap.contains(u32::from('中')));
     }
 
     #[test]
