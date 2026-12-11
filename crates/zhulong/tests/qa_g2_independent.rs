@@ -125,6 +125,36 @@ fn assert_pixels_eq(actual: &[u8], expected: &[u8], width: usize, label: &str) {
     }
 }
 
+/// 全新 `Page::load` 全量 oracle（Round 2 扩散验证专用）：独立开一个全新外壳，
+/// 其页面与持久画布都与被测外壳无任何共享，杜绝「共用被改坏画布」的自证。
+fn fresh_full(path: &Path, scroll: (f32, f32), width: u32, height: u32) -> Vec<u8> {
+    fresh_full_with_flags(path, scroll, width, height, (false, false))
+}
+
+/// 同上，但显式指定工具栏历史按钮状态：导航后被测外壳 back 按钮已启用，
+/// 全新外壳默认 (false,false)，须对齐否则工具栏像素差异会被误判为内容 bug。
+fn fresh_full_with_flags(path: &Path, scroll: (f32, f32), width: u32, height: u32, history: (bool, bool)) -> Vec<u8> {
+    let fresh = BrowserShell::open(path, width, height, &BitmapFont).expect("全新 Page::load");
+    shell_canvas(
+        fresh.page(), fresh.path(), scroll, width, height, &BitmapFont,
+        None, history, None,
+    )
+    .rgba8()
+}
+
+/// alpha<1 底色 + 中文字形的长报文夹具，用于穷举「持久画布 + 半透明底色」路径。
+fn alpha_html() -> String {
+    let mut html = String::from(
+        "<html style='background:rgba(20,60,120,0.45)'><head><style>body{margin:0;font-size:13px;color:#123456}\
+         section{margin:0;height:26px}</style></head><body>",
+    );
+    for i in 0..26 {
+        html.push_str(&format!("<section>透明底报文第{i:02}行 独立向量 alpha</section>"));
+    }
+    html.push_str("</body></html>");
+    html
+}
+
 /// 冻结全量 oracle：shell_canvas 对同一外壳状态做一次完整重绘。
 fn oracle(shell: &BrowserShell, width: u32, height: u32) -> Vec<u8> {
     shell_canvas(
@@ -679,4 +709,130 @@ fn 首帧导航缩放各恰一次全量且与全量一致() {
     let f2 = shell.render_incremental(&BitmapFont).rgba8();
     assert_eq!(shell.paint_stats().full_paints, 3, "reload 必全量 +1");
     assert_eq!(f2, shell.render(&BitmapFont).rgba8());
+}
+
+// ================================================================
+// 七、Round 2 同类隐患扩散：穷举「持久画布 + alpha<1 底色」路径
+// 单修复点后自造向量确认没有第二处二次合成；每条都和全新 Page::load
+// 全量逐字节比对（fresh oracle 与被测外壳零共享）。
+// ================================================================
+
+/// 路径①首帧 + ②resize + ③导航：结构性全量分支本就新建画布，须与 fresh 全量相等。
+#[test]
+fn alpha底色首帧缩放导航均与全新全量相等() {
+    let (w, h) = (496u32, 300u32);
+    let path = write_v("alpha-struct", &alpha_html());
+    let other = write_v("alpha-struct-2", &alpha_html());
+    let mut shell = BrowserShell::open(&path, w, h, &BitmapFont).expect("打开 alpha 页");
+    assert!(shell.page().canvas_background(zhulong::BACKGROUND).a < 1.0);
+
+    // ① 首帧
+    let f0 = shell.render_incremental(&BitmapFont).rgba8();
+    assert_pixels_eq(&f0, &fresh_full(&path, shell.scroll(), w, h), w as usize, "alpha首帧");
+
+    // ③ 导航（换 Page）
+    shell.navigate(&other, &BitmapFont, true);
+    let f1 = shell.render_incremental(&BitmapFont).rgba8();
+    assert_pixels_eq(&f1, &fresh_full_with_flags(&other, shell.scroll(), w, h, shell.history_flags()),
+        w as usize, "alpha导航");
+
+    // ② resize（尺寸变化）
+    let (nw, nh) = (448u32, 264u32);
+    shell.resize(nw, nh, &BitmapFont);
+    let f2 = shell.render_incremental(&BitmapFont).rgba8();
+    assert_pixels_eq(&f2, &fresh_full_with_flags(&other, shell.scroll(), nw, nh, shell.history_flags()),
+        nw as usize, "alpha缩放");
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(other);
+}
+
+/// 路径④降级后连续两次滚动：每次降级都要重置画布，第二次不得叠加到第一次产物上。
+#[test]
+fn alpha底色降级后连续两次滚动逐次与全新全量相等() {
+    let (w, h) = (512u32, 312u32);
+    let path = write_v("alpha-twice", &alpha_html());
+    let mut shell = BrowserShell::open(&path, w, h, &BitmapFont).expect("打开 alpha 页");
+    shell.render_incremental(&BitmapFont);
+
+    for (i, delta) in [-30i32, -45].iter().enumerate() {
+        assert!(shell.wheel(*delta), "第 {} 次滚动应生效", i + 1);
+        let frame = shell.render_incremental(&BitmapFont).rgba8();
+        let s = shell.paint_stats();
+        assert_eq!(s.last_path, "full_fallback", "第 {} 次仍应走降级", i + 1);
+        // 关键：不得把上次降级的产物当底再次叠加
+        assert_pixels_eq(&frame, &fresh_full(&path, shell.scroll(), w, h), w as usize,
+            &format!("alpha第{}次降级滚动", i + 1));
+    }
+    assert_eq!(shell.paint_stats().region_paints, 0, "alpha 底色下不得走区域路径");
+    let _ = std::fs::remove_file(path);
+}
+
+/// 路径⑤region 路径填底被封死 + ⑥compose_frame 合成：alpha 下 region_paints 恒 0，
+/// 空转/地址栏编辑只重合成工具栏，内容区仍与 fresh 全量逐字节相等。
+#[test]
+fn alpha底色下区域路径被封死且合成不二次变暗() {
+    let (w, h) = (480u32, 288u32);
+    let path = write_v("alpha-compose", &alpha_html());
+    let mut shell = BrowserShell::open(&path, w, h, &BitmapFont).expect("打开 alpha 页");
+    shell.render_incremental(&BitmapFont);
+    let content_off = TOOLBAR_HEIGHT as usize * w as usize * 4;
+
+    // 空转：内容与 fresh 全量相等，且没有区域落笔
+    let idle = shell.render_incremental(&BitmapFont).rgba8();
+    let fresh = fresh_full(&path, shell.scroll(), w, h);
+    assert_pixels_eq(&idle, &fresh, w as usize, "alpha空转整帧");
+    assert_eq!(shell.paint_stats().region_paints, 0);
+
+    // 地址栏编辑：工具栏出现插入符，内容区字节不得变化、不得二次合成
+    shell.key(Key::FocusAddress, &BitmapFont);
+    let edited = shell.render_incremental(&BitmapFont).rgba8();
+    assert_pixels_eq(&edited, &shell.render(&BitmapFont).rgba8(), w as usize, "alpha编辑态整帧");
+    assert_pixels_eq(&edited[content_off..], &fresh[content_off..], w as usize, "alpha编辑态内容区");
+    assert_eq!(shell.paint_stats().region_paints, 0, "工具栏编辑不得触发区域重绘");
+
+    // 容器偏移变化 + alpha：走 full_fallback 而非 region_container，产物与 fresh 无关但须与冻结全量相等
+    let cpath = write_v("alpha-compose-box", &{
+        let mut s = String::from("<html style='background:rgba(20,60,120,0.45)'><head><style>body{margin:0}\
+            #box{width:200px;height:70px;overflow:scroll;border:1px solid #333}\
+            #inner{height:260px;background:#ffd}#tail{height:600px;background:#eef}</style></head><body>\
+            <div id=\"box\"><div id=\"inner\"></div></div><div id=\"tail\"></div></body></html>");
+        s.push_str("");
+        s
+    });
+    let mut cs = BrowserShell::open(&cpath, w, h, &BitmapFont).expect("打开 alpha 容器页");
+    cs.render_incremental(&BitmapFont);
+    cs.set_pointer(50.0, TOOLBAR_HEIGHT as f32 + 30.0);
+    assert!(cs.wheel(-40));
+    let cf = cs.render_incremental(&BitmapFont).rgba8();
+    assert_eq!(cs.paint_stats().last_path, "full_fallback", "alpha 下容器变化必须降级");
+    assert_pixels_eq(&cf, &oracle(&cs, w, h), w as usize, "alpha容器降级");
+    assert_eq!(cs.paint_stats().region_paints, 0);
+    let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(cpath);
+}
+
+/// P0 定点复验（加强版）：首差异 byte#73737/像素(2,48) 类差异必须彻底消失，
+/// 且与全新 `Page::load` 全量的差异字节数精确为 0。
+#[test]
+fn P0定点复验半透明降级差异字节数为零() {
+    let (w, h) = (384u32, 260u32);
+    let html = "<html style='background:rgba(255,0,0,0.5)'><head><style>body{margin:0}\
+                div{height:28px;color:#111}</style></head><body>\
+                <div>半透明底色行一</div><div>半透明底色行二</div><div>半透明底色行三</div>\
+                <div>半透明底色行四</div><div>半透明底色行五</div><div>半透明底色行六</div>\
+                <div>半透明底色行七</div><div>半透明底色行八</div><div>半透明底色行九</div>\
+                <div>半透明底色行十</div></body></html>";
+    let path = write_v("alpha-p0-recheck", html);
+    let mut shell = BrowserShell::open(&path, w, h, &BitmapFont).expect("打开 alpha 页");
+    shell.render_incremental(&BitmapFont);
+    assert!(shell.wheel(-40));
+    let frame = shell.render_incremental(&BitmapFont).rgba8();
+    assert_eq!(shell.paint_stats().last_path, "full_fallback");
+    let fresh = fresh_full(&path, shell.scroll(), w, h);
+    let diff = frame.iter().zip(fresh.iter()).filter(|(a, b)| a != b).count();
+    assert_eq!(diff, 0, "降级产物与全新全量差异字节数必须为 0，实得 {diff}");
+    // 原 P0 首差异点显式复核
+    let at = (48usize * w as usize + 2) * 4;
+    assert_eq!(&frame[at..at + 4], &fresh[at..at + 4], "像素(2,48) 必须逐字节相等");
+    let _ = std::fs::remove_file(path);
 }
