@@ -314,6 +314,23 @@ fn 亚像素滚动降级全量且逐像素一致() {
 }
 
 #[test]
+fn 半透明底色降级全量不得二次合成变暗() {
+    let html = scrolling_html().replacen("<html>", "<html style='background:rgba(255,0,0,0.5)'>", 1);
+    let path = write_page("alpha", &html);
+    let (width, height) = (384u32, 260u32);
+    let mut shell = BrowserShell::open(&path, width, height, &BitmapFont).expect("打开页面");
+    let first = shell.render_incremental(&BitmapFont).rgba8();
+    assert_eq!(first, shell.render(&BitmapFont).rgba8(), "首帧半透明底色只应合成一次");
+
+    shell.wheel(-40);
+    let frame = shell.render_incremental(&BitmapFont).rgba8();
+    let stats = shell.paint_stats();
+    assert_eq!(stats.last_path, "full_fallback");
+    assert_eq!(frame, oracle_no_editor(&shell, width, height), "降级复用旧像素导致二次合成变暗");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
 fn 空转与地址栏编辑不重画内容() {
     let path = write_page("idle", &scrolling_html());
     let (width, height) = (500u32, 300u32);

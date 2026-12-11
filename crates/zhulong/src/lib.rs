@@ -1312,6 +1312,9 @@ impl BrowserShell {
 
     /// 降级全量重绘：以当前页面状态重新画整幅内容画布，并重置全部增量基准。
     fn full_repaint(&mut self, content: &mut Canvas, text: &dyn TextEngine, viewport: Rect, content_h: u32) {
+        // 必须丢弃旧像素：半透明底色下 `page.paint` 用 `color.over(旧像素)` 填底，
+        // 复用持久画布会二次合成变暗；冻结的 `render()` 每帧新建画布正是这个口径。
+        *content = Canvas::new(self.width as usize, content_h as usize);
         self.page.paint(content, self.scroll, text, BACKGROUND);
         self.stats.full_paints += 1;
         self.stats.last_dirty = viewport;
