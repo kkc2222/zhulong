@@ -70,7 +70,7 @@ target/release/zhulong kb migrate <命名空间>
 运行测试：`cargo test --workspace --offline`（含 6 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手等）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 2461 通过 / 0 失败 / 6 忽略（2026-12-11 内核渲染/解析缺口补齐结项实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 2516 通过 / 0 失败 / 6 忽略（2026-12-12 批次 1 grid 布局结项实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -210,6 +210,8 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
   `row-reverse`/`column-reverse`/`wrap-reverse`）、
   **表格**（按标签识别 `table`/`thead`/`tbody`/`tfoot`/`tr`/`td`/`th`，默认列宽均分，`colspan`/`rowspan` 占槽位，
   嵌套表格、`th` 默认加粗居中；显式声明 `table-layout:auto` 时按内容自适应列宽、`border-collapse:collapse` 时合并相邻单元格共享边）、
+  **grid 布局**（`display:grid`/`inline-grid`，显式 `grid-template-columns/rows` 的 px/%/fr/auto 轨道与 `gap`，
+  row-major 自动放置 + `grid-column/row` 的 `起始`/`span n`；不做 `repeat()`/`minmax()`/命名区域/隐式轨道）、
   **溢出裁剪与滚动条占位**、
   **容器滚动 API**（`Page::set_container_scroll` / `container_scroll` / `scroll_range`、
   `scrollable_container_at`，绘制与命中共享同一视图变换）、
@@ -344,7 +346,7 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
   Noto Sans CJK / 思源黑体仍需实机确认；过渡期改用 TrueType 轮廓的中文字体
   （例如文泉驿），或用 `--font` 显式指定一个 `.ttf` 文件。
 - 默认解析器是片段模式：不会自动补全 `<html>/<head>/<body>`；语义模式走 `parse_document()` 并列入口补全结构（不改变默认行为）。
-- 布局不支持：`grid`；表格仍是**占位语义**（`rowspan` 单元格高度取所跨各行行高之和，跨行内容不重排/分配，内容超高会溢出格子）。
+- 布局不支持：`grid` 的 `repeat()`/`minmax()`/命名区域/隐式轨道/subgrid（显式轨道与自动放置已支持）；表格仍是**占位语义**（`rowspan` 单元格高度取所跨各行行高之和，跨行内容不重排/分配，内容超高会溢出格子）。
   列宽默认均分，显式 `table-layout:auto` 时按内容自适应；`border-collapse:collapse` 合并相邻单元格共享边，
   但只合并完全对齐的邻接，不支持 `border-spacing`/caption/colgroup/跨格内容重排。
 - `overflow: auto/scroll` 的**容器滚动已接进外壳**：滚轮按指针位置分派（容器优先、到头链式滚整页），
@@ -367,7 +369,10 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
     十页 PNG 逐字节零变化，表格 PNG 独立基线；全量 2290 / 0 / 6
   - **内核渲染缺口补齐**（2026-12-11）：表格 `table-layout:auto` 内容自适应列宽、
     `border-collapse:collapse` 共享边合并、小数滚动 1px 接缝修复（退全量）；
-    grid 与滚动条滑块拖动移 P2；11 张 PNG 逐字节零变化，全量 2461 / 0 / 6
+    11 张 PNG 逐字节零变化，全量 2461 / 0 / 6
+  - **grid 布局**（批次 1，2026-12-12）：`display:grid`/`inline-grid` 新车、显式 px/%/fr/auto
+    轨道 + `gap` + 自动/显式放置 + 增量安全门；QA 2 轮 `ROUTE: NoOne`（Round1 抓 1 真 P0 已修）；
+    11 张 PNG 逐字节零变化，全量 2516 / 0 / 6
 - **M3 网络**（已完成，2026-11-28）：HTTP/1.1 客户端、URL 解析与编码、GB18030/GBK 解码、
   网络上下文与内核接入、CFF 字体、SChannel TLS 后端、headless 降级、跨平台护栏；
   批次 A/B/C 全部交付，基线 1071 / 0 / 3，HTTPS 生产接线与握手残帧修复同日完成。

@@ -6,10 +6,10 @@
 | 项 | 值 |
 | --- | --- |
 | 快照日期 | 2026-12-12 |
-| 当前 HEAD | 分发版重建与真机验证收尾（文案订正 2 处 + README 订正 + `docs/26-release-verification.md`）；见 `git log -1` |
-| 远程 | `origin/main` 原同步至 `dd8cfbf`（内核渲染缺口结项，基线 2461）；本次收尾将文案订正与验证记录推送同步 |
-| 全量测试基线 | **2461 通过 / 0 失败 / 6 忽略**（2026-12-11 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测、退出码 0，遍历全部 `test result:` 行求和、零失败行、忽略项不增；第四组终态 2439 → 内核渲染缺口工程师自测 +5 = 2444 → QA 独立 17 例 = 2461；主理人在最终 HEAD 独立复跑，与 QA 全量日志 `qa_yan_g5_full_baseline.log` 一致） |
-| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强全部完成**（CSS 布局补齐 / GUI 消费增量 API / 字体文本质量 / 浏览器实用小功能，均 QA `ROUTE: NoOne`）；**内核渲染/解析缺口补齐完成**（表格 auto 列宽 + border-collapse + 1px 接缝小数滚动修复，QA 自造 17 例 `ROUTE: NoOne`）；grid 布局 / 滚动条滑块拖动 / 整数滚动 1px 接缝（P2 既存）等遗留按需单独立项；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
+| 当前 HEAD | 批次 1 grid 布局结项（工程师 `78dd505` → 自测/X-1 更正 `0ebfb09` → QA Round1 `c2aae1e` → P0 修复 `2833cfe` → QA Round2 扩散 `22acd60` → PRD/设计 `36c13a1` → 文档快照收尾）；见 `git log -1` |
+| 远程 | `origin/main` 原同步至 `ba42ac8`（分发版验证收尾，基线 2461）；本次收尾将 grid 布局 6 个提交 + 文档快照整体推送同步 |
+| 全量测试基线 | **2516 通过 / 0 失败 / 6 忽略**（2026-12-12 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测、退出码 0，遍历全部 `test result:` 行求和、零失败行、忽略项不增；内核渲染缺口终态 2461 → grid 工程师自测 +16 = 2477 → QA Round1 29 例 = 2506 → QA Round2 扩散 10 例 = 2516；主理人在最终 HEAD 独立复跑 EXIT=0，与 QA 全量日志 `qa_yan_g6_r2_baseline.log` 一致） |
+| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强全部完成**（CSS 布局补齐 / GUI 消费增量 API / 字体文本质量 / 浏览器实用小功能，均 QA `ROUTE: NoOne`）；**内核渲染/解析缺口补齐完成**（表格 auto 列宽 + border-collapse + 1px 接缝小数滚动修复，QA 自造 17 例 `ROUTE: NoOne`）；**批次 1 grid 布局完成**（Display 末尾追加 Grid/InlineGrid + 显式 px/%/fr/auto 轨道 + gap + 自动/显式放置 + 增量安全门；QA Round1 抓 1 个真 P0「fr/auto 混合收缩固定轨」→ 修复 → Round2 10 例扩散全绿，`ROUTE: NoOne`）；剩余批次（缩放/滚动条拖动/多窗口/X11、CLI 脚本 DOM 回灌、M7/M8 遗留、R31/N21 真机）按用户裁定继续；滚动条滑块拖动 / 整数滚动 1px 接缝（P2 既存）仍待单独立项；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
 | 依赖 | 30 个自有 crate + **用户批准的两枚第三方闭包**：`wasmi = "=0.32.3"`（仅 `zl-wasm`）与 **`boa_engine = "=0.22.0"`（仅 `zl-js-boa`，U-M6B-1）**；`Cargo.lock` 里 `source =` 157 行，逐包核验全部落在 wasmi ∪ boa 双闭包内（D-44/D-45 判定口径；QA 用自写解析器独立核对 + 假包负例拦截实证） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（25 处 `// SAFETY:`，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；M7/M8/M6B 新增 crate 全部 `forbid(unsafe_code)`（含 `zl-js-boa`，宿主回调走 D-46 零 unsafe 桥接） |
 
@@ -339,19 +339,31 @@
 | 环境不具备（如实登记） | 中文 CFF 真机显示（R31/N21）：本机 `C:\Windows\Fonts` 152 个字体、**0 个 OTF**，10 个 TTC 均 TrueType 轮廓，无 Linux/国产 OS 桌面环境。只能验证「按规范构造的 CFF 字节可解析」（18/18 夹具），**无法验证** Noto CJK / 思源黑体真实显示，不以夹具通过冒充真机验证 |
 | 基线 | 2461/0/6 不变（本轮仅文案 + 文档，零行为变更） |
 
+## 批次 1 grid 布局落地实测（2026-12-12，QA 2 轮 `ROUTE: NoOne`）
+
+| 项 | 实测值 |
+| --- | --- |
+| 文档 | `docs/27-grid-prd.md`（U-G6-1~14、C1–C9、PNG 零变化论证）、`docs/28-grid-design.md`（868 行，D-149~D-167、穷尽点表、auto 口径、求解/放置伪代码） |
+| 范围 | `Display` 末尾追加 `Grid`/`InlineGrid`（既有 6 变体判别值零改）；`grid-template-columns/rows` 显式 px/%/fr/auto 轨道（上限 8）、单值 `gap` 两轴共用、row-major+sparse 自动放置、`grid-column/row` 的 `起始`/`span n`；增量安全门追加两变体。**不做** `repeat()`/`minmax()`/命名区域/隐式轨道/subgrid（P1/P2） |
+| 提交链 | 实现 `78dd505` → 自测 + X-1 断言更正 `0ebfb09` → QA Round1 `c2aae1e`（29 例）→ **P0 修复 `2833cfe`** → QA Round2 扩散 `22acd60`（10 例）→ PRD/设计 `36c13a1` |
+| **P0 与修复** | QA Round1 抓真 P0：fr/auto 混合时错误收缩固定轨（夹具 `100px 20% 1fr auto`@800 + auto max-content 200，oracle `[100,160,340,200]`，实测 `[80,128,432,160]`）。根因：fr 先吃满 free、auto 后叠加致 Σ>avail，末段全局等比归一化（scale 0.8）把冻结的 px/% 一起缩了。修复为「auto 先预留 max-content、fr 分剩余」，正剩余不触发归一化、负剩余仍走 C4「先压 auto/fr→0 再比例压 %/px」；Round2 针对性 + 10 例扩散（多 auto 超配 / 负剩余 / 四者组合 / 末轨残差）全绿 |
+| 主理人裁定 | X-1：`qa_yan_g5_attrs.rs:110-116` 原「grid→Block」是上一组锁死「grid 不做」的历史断言，其前提已被用户新裁定覆盖 → 批准更正为 Grid/InlineGrid，**但**须补一条「既有 6 变体解析与 HEAD 逐项一致」且测试函数计数不变、注释注明「依 D-149/O-1 更正，非迁就实现」；QA 验证强度不降。X-2：`to_json` 38 键的精确断言是历史护栏 → 走 C5 退路**不导出 grid 新键**，`Style::to_json` 逐字零改 |
+| 工程师偏离独立验证 | 三处「设计伪代码有误、按正确语义实现」经 QA oracle 独立复算：②Percent 口径正确（`avail×n/100`）、⑤stretch 后处理正确（跨行 rect/flow_rect/clip 同步、不泄漏非 grid）、③fr/auto 原实现**错误**（P0，已修）；其余 ①④⑥⑦ 属加法式、行为正确 |
+| 基线守门 | **2516/0/6**（2461 → +16 自测 → +29 QA Round1 → +10 QA Round2）；11 张 PNG 逐字节零变化（前后 sha256 清单 diff 空、`render_regression` + `qa_l1_table_snapshot` 各 1/1、未设 UPDATE_SNAPSHOTS）；Cargo.lock diff 0 / `source =` 157；SAFETY 25/14；`Display` 既有 6 变体、`FragmentKind` 7 变体、`to_json` 38 键、UA/DOM/block/flex/table/float/positioned/overflow/paint 全仓 diff=0；其它六批次零夹带 |
+| 经验 | 工程师自判「设计伪代码有误、我按正确语义实现」必须由 QA 用独立 oracle 复算证伪——本次 3 处偏离 2 对 1 错，错的正是最复杂的 fr/auto，且工程师自测因 auto 列为空（measured=0）恰好掩盖了 bug。**自测全绿不等于语义正确，oracle 必须覆盖非零内容边界** |
+
 ## 下一步建议
 
-1. **第三组：字体与文本质量**（已完成，见上表）：回退链 + GPOS PairPos/MarkToBase 最小子集，QA Round 2 `ROUTE: NoOne`；真机 CFF 中文字体验证单独排期（R31/N21）。
-2. **第四组：浏览器实用小功能**（已完成，见上表）：Ctrl+F 查找 / Ctrl+D 收藏 / Ctrl+H 历史浮层，QA 自造 40 例 `ROUTE: NoOne`；缩放与多窗口重写按 C2/C3 移 P2，需用户单独立项。
-3. **内核渲染缺口**（已完成，见上表）：表格 auto 列宽 + border-collapse + 小数滚动 1px 接缝修复，QA 17 例 `ROUTE: NoOne`；grid 与滚动条滑块移 P2。
-4. **整数滚动 1px 接缝（上表 P2）**：小数绝对量已修；整数绝对量下视口末行 1px 接缝是 M4 既存、跨版本实测一致，根治需改冻结的 `paint_fragment`/`border_rects` 脏区换算，单独立项。
-5. **CLI 脚本 DOM 回灌（QA P2 观察）**：页面脚本的 DOM 修改目前由内核集成夹具验证，CLI 渲染仍用独立加载的 DOM，用户可能误以为「脚本没跑」（R-8）；合并需一次编排/ABI 裁定，单独排期。
-6. **M6B 遗留按需排期**：外部脚本 `src` 真实加载（M6-20-e，P1）、句柄/启动优化与启动耗时记录（M6-19-e，P1）、兼容矩阵扩展（M6-21-d，P1）；真实 `async` 并发与严格 `defer`（M6-20-f，P2）、QuickJS-NG 评估（M6-21-e，条件触发）、Test262 全量（M6-21-f，不承诺）。
-7. **R31 / N21 真机验证**：需要 ≥1 台国产 OS 桌面机验证真实 CFF 中文字体，单独排期，不混进代码验收。
-8. **存量缺口独立排期**：X11 窗口后端（P11）、`grid` 布局（本轮裁定 P1，需另立裁定并改公开 Display 枚举）、滚动条命中拖动（v1 只画占位灰条，改 `m2-overflow.png` + 5 处冻结断言）、表格 `border-spacing`/caption/colgroup/跨格重排。
-9. **M7 遗留按需排期**：快照编号持久化与历史步回链、绕过执行器调用模型闸门的预算约定文档化、U-05 注释订正（需同意动冻结文件）。
-10. **M8 遗留按需排期**：H07-b 迁移执行框架（P1）、H05-b 宿主白名单扩展（P1）、`zhulong api`/`zhulong-mcp` 真机冒烟、KB schema 注册表强校验（现为推断规格）、`run_step` 自动审批路径非法迁移（工程师上报的存量缺陷，dispatch 绕行不触发）。
-11. **M9 云端**：节点注册 / Task 迁移 / 分布式调度；H06 的网络上下文导出产物已为其 I02 铺路（用户已裁定本轮不动）。
+> 用户 2026-12-12 裁定：剩余缺口**全部做**。按七批次串行推进，每批走完整 SOP（PM → 架构 → 工程师 → QA 独立对抗 → 文档推送），既有 10 页 PNG 逐字节零变化的原则保持（新能力只在显式声明/触发时生效）。
+
+1. **批次 1 grid 布局**（已完成，见上表）：Display 末尾追加 Grid/InlineGrid + 显式轨道 + 自动/显式放置 + 增量安全门；QA 2 轮 `ROUTE: NoOne`（Round1 抓 1 真 P0 已修）。
+2. **批次 2 缩放 + 滚动条拖动 + 整数滚动接缝根治**（进行中）：Ctrl+±/0 缩放（默认 1.0 不影响既有渲染）、滚动条滑块与拖动、整数绝对滚动量 1px 接缝根治（改 `paint_fragment`/`border_rects` 脏区换算）。滚动条静态绘制若必然改 `m2-overflow.png` 需单独裁定，不偷偷改基线。
+3. **批次 3 多窗口与任务切换**：重写 GUI 事件循环消费 `WindowSet`，Ctrl+T 新窗口/任务切换。
+4. **批次 4 X11 窗口后端**：条件编译新增平台后端；本机 Windows 无 X11 开发库，只能静态/单元验证，真机验证登记环境缺口。
+5. **批次 5 脚本链路**：CLI 脚本 DOM 回灌（消除 R-8 观察）、M6B 外部脚本 `src` 真实加载（M6-20-e）。
+6. **批次 6 M7/M8 遗留**：M7 快照编号持久化与历史步回链；M8 H07-b 迁移执行框架、H05-b 宿主白名单扩展。
+7. **批次 7 R31/N21 验证准备**：CFF 加载链路完整测试 + 可移植验证脚本/清单；真机执行需用户提供国产 OS 桌面机，不以规范夹具冒充。
+8. **M9 云端**：节点注册 / Task 迁移 / 分布式调度；用户已裁定本轮不动。
 
 ## 维护约定
 
