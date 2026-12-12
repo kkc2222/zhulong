@@ -107,12 +107,30 @@ fn qa_yan_g5_两属性不继承且未声明等于基线值() {
     assert_eq!(styles.get(tnode).unwrap().table_layout, TableLayout::Fixed);
     assert_eq!(styles.get(tnode).unwrap().border_collapse, BorderCollapse::Separate);
 
-    // Display 仍 6 变体零新增：grid/inline-grid 映射保持既有，不出现新枚举名。
-    for (decl, expected) in [("grid", Display::Block), ("inline-grid", Display::InlineBlock)] {
+    // 依 O-1/D-149 更正历史断言（非迁就实现）：grid/inline-grid 重映射到新变体。
+    // O-1 已覆盖旧 C6「grid 不做」，Display 末尾追加 Grid/InlineGrid 两个变体；
+    // 本断言的旧期望（Block/InlineBlock）前提已失效，按用户裁定更正，测试强度不下降。
+    for (decl, expected) in [("grid", Display::Grid), ("inline-grid", Display::InlineGrid)] {
         let d = parse(format!("<body><div id='g' style='display:{decl}'></div></body>").as_bytes());
         let s = compute_styles(&d, &[], VW, VH);
         let g = d.descendants(d.document()).find(|&n| d.id(n) == Some("g")).unwrap();
-        assert_eq!(s.get(g).unwrap().display, expected, "display:{decl} 映射不得改变");
+        assert_eq!(s.get(g).unwrap().display, expected, "display:{decl} 映射须为 O-1 新变体");
+    }
+
+    // 既有 6 变体解析结果与 HEAD 逐项一致：加变体不得改变六关键字的既有映射。
+    // 逐项冻结：inline/block/inline-block/flex/inline-flex/none，值域与顺序均未改。
+    for (decl, expected) in [
+        ("inline", Display::Inline),
+        ("block", Display::Block),
+        ("inline-block", Display::InlineBlock),
+        ("flex", Display::Flex),
+        ("inline-flex", Display::InlineFlex),
+        ("none", Display::None),
+    ] {
+        let d = parse(format!("<body><div id='g' style='display:{decl}'></div></body>").as_bytes());
+        let s = compute_styles(&d, &[], VW, VH);
+        let g = d.descendants(d.document()).find(|&n| d.id(n) == Some("g")).unwrap();
+        assert_eq!(s.get(g).unwrap().display, expected, "display:{decl} 既有六变体映射须与 HEAD 逐项一致");
     }
 }
 
