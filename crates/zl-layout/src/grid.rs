@@ -107,11 +107,16 @@ impl<'a> Layouter<'a> {
         matches!(style.display, Display::Grid | Display::InlineGrid)
     }
 
-    /// 求解一条轴的轨道尺寸（px/% 先定、fr 分配、auto 近似、末轨吸收残差）。
+    /// 求解一条轴的轨道尺寸（C4/D-156 冻结顺序）。
+    ///
+    /// 顺序固定：① px/% 先定且为冻结值；② auto 预留 max-content；
+    /// ③ 用扣除 px/% 与 auto 后的剩余按权重给 fr（无 fr 时剩余均分给 auto）；
+    /// ④ 末轨吸收浮点残差；负剩余时先压 auto→0、fr→0，再等比压 %/px。
+    /// 正剩余充足时固定 px/% 与 auto 的 max-content 绝不参与等比收缩。
     ///
     /// `inner` 是**已扣除 gap 后的净可用空间**（gap 在 `grid_children` 中统一扣除，
     /// 因本函数签名不含 gap 且无样式入参）；`measured_auto[i]` 是第 i 条 auto 轨道
-    /// 的 max-content 近似。所有输出有限且 ≥0，末轨吸收残差使 Σ == inner（C4/D-156）。
+    /// 的 max-content 近似。所有输出有限且 ≥0，末轨吸收残差使 Σ == inner。
     fn solve_tracks(&self, tracks: &TrackList, inner: f32, measured_auto: &[f32]) -> Vec<f32> {
         let n = tracks.len.min(8);
         if n == 0 {
@@ -141,8 +146,47 @@ impl<'a> Layouter<'a> {
             free = 0.0;
         }
 
-        // 分支②：正剩余优先按权重给 fr；负剩余 fr 取 0。
-        let mut fr_took_free = false;
+        // 分支②：auto 先按 max-content 预留（C4「auto 取 max-content 近似」）。
+        // 这是修复 P0 的关键：auto 必须在 fr 分配之前从 free 中扣除，否则 fr 吃满
+        // free 后再叠加 auto，Σ 超 avail，末段归一化会错误收缩 px/% 冻结值。
+        let mut auto_sum: f32 = 0.0;
+        if !auto_idx.is_empty() {
+            if free > WIDTH_EPS {
+                // 正剩余：各 auto 取 max-content，但总预留封顶 free，
+                // 保证 Σ 不超 avail、px/% 冻结值不参与末段归一化收缩。
+                for &i in &auto_idx {
+                    let measured = measured_auto.get(i).copied().unwrap_or(0.0);
+                    let measured = if measured.is_finite() { measured.max(0.0) } else { 0.0 };
+                    sizes[i] = measured;
+                    auto_sum += measured;
+                }
+                if auto_sum > free && auto_sum > WIDTH_EPS {
+                    let scale = (free / auto_sum).max(0.0);
+                    if scale.is_finite() {
+                        auto_sum = 0.0;
+                        for &i in &auto_idx {
+                            sizes[i] = (sizes[i] * scale).max(0.0);
+                            auto_sum += sizes[i];
+                        }
+                    }
+                }
+            } else {
+                // 负剩余：先压 auto 到 0（C4）。
+                for &i in &auto_idx {
+                    sizes[i] = 0.0;
+                }
+            }
+            if !auto_sum.is_finite() {
+                auto_sum = 0.0;
+            }
+        }
+        // 预留 auto 后真正可给 fr 的剩余（正剩余时 ≥0；负剩余时仍 ≤0）。
+        free = free - auto_sum;
+        if !free.is_finite() {
+            free = 0.0;
+        }
+
+        // 分支③：正剩余按权重给 fr；负剩余 fr 取 0（C4）。
         if free > WIDTH_EPS && !fr_idx.is_empty() {
             let wsum: f32 = fr_idx
                 .iter()
@@ -159,41 +203,26 @@ impl<'a> Layouter<'a> {
                     };
                     sizes[i] = (free * w / wsum).max(0.0);
                 }
-                fr_took_free = true;
             } else {
                 // 权重和异常：均分，绝不产生 NaN。
                 let share = (free / fr_idx.len() as f32).max(0.0);
                 for &i in &fr_idx {
                     sizes[i] = share;
                 }
-                fr_took_free = true;
             }
         } else if !fr_idx.is_empty() {
+            // 负剩余：fr 取 0（auto 已在分支②按允许份额压到 ≤free）。
             for &i in &fr_idx {
                 sizes[i] = 0.0;
             }
-        }
-
-        // 分支③：auto 近似。
-        if !auto_idx.is_empty() {
-            if fr_took_free {
-                // 有 fr 已吸收剩余：auto 取 max-content 近似，受 avail 约束。
-                for &i in &auto_idx {
-                    let measured = measured_auto.get(i).copied().unwrap_or(0.0);
-                    let measured = if measured.is_finite() { measured.max(0.0).min(avail) } else { 0.0 };
-                    sizes[i] = measured;
-                }
-            } else if free > WIDTH_EPS {
-                // 无 fr：剩余均分给 auto（C4）。
-                let share = (free / auto_idx.len() as f32).max(0.0);
-                for &i in &auto_idx {
-                    sizes[i] = share;
-                }
-            } else {
-                // 负剩余：先压 auto 到 0。
-                for &i in &auto_idx {
-                    sizes[i] = 0.0;
-                }
+        } else if auto_sum <= WIDTH_EPS && !auto_idx.is_empty() && free <= WIDTH_EPS {
+            // 无 fr 且负剩余：auto 已为 0，保持（下方归一化按比例压 %/px）。
+        } else if !auto_idx.is_empty() && free > WIDTH_EPS {
+            // 无 fr 且 auto 未吃满剩余（C4「无 fr 时剩余均分给 auto」）：
+            // 把额外剩余均摊到各 auto 轨，保持 Σ==avail 且不新增轨道。
+            let extra = free / auto_idx.len() as f32;
+            for &i in &auto_idx {
+                sizes[i] = (sizes[i] + extra).max(0.0);
             }
         }
 
