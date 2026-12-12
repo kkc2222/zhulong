@@ -40,8 +40,8 @@ zhulong 0.1 — 烛龙浏览器内核
       Windows 上是 simhei.ttf、Deng.ttf、msyh.ttc、simsun.ttc；
       Linux 与国产 OS 上优先文泉驿（wqy-zenhei.ttc、wqy-microhei.ttc）。
       都找不到则回退到内置点阵字体（中文显示为方框）。
-      只支持 TrueType 轮廓的 .ttf 与 .ttc（取第一个能用的 face）；
-      CFF 轮廓的 .otf（例如 Noto CJK、思源黑体）当前不支持。
+      支持 TrueType 轮廓的 .ttf 与 .ttc（取第一个能用的 face），以及 CFF/CID-keyed CFF
+      轮廓的 .otf；中文 CFF 字体（Noto CJK、思源黑体）的真机显示仍待国产 OS 验证。
 
 离屏渲染：open 的 --out 沿用 render 的约定；不指定时用目标文件的 .png 同名文件。
 窗口操作：←→ 按钮后退/前进、R 刷新、H 首页；

@@ -5,9 +5,9 @@
 
 | 项 | 值 |
 | --- | --- |
-| 快照日期 | 2026-12-11 |
-| 当前 HEAD | 内核渲染/解析缺口补齐结项（工程师 `8da838a` → 自测 `fd1d1f2` → QA 独立向量 `00779d4`+`64ff02d` → PRD/设计 `593a428` → 文档快照收尾）；见 `git log -1` |
-| 远程 | `origin/main` 原同步至 `f3efc58`（第四组结项，基线 2439）；本次收尾将内核渲染缺口 5 个提交 + 文档快照整体推送同步 |
+| 快照日期 | 2026-12-12 |
+| 当前 HEAD | 分发版重建与真机验证收尾（文案订正 2 处 + README 订正 + `docs/26-release-verification.md`）；见 `git log -1` |
+| 远程 | `origin/main` 原同步至 `dd8cfbf`（内核渲染缺口结项，基线 2461）；本次收尾将文案订正与验证记录推送同步 |
 | 全量测试基线 | **2461 通过 / 0 失败 / 6 忽略**（2026-12-11 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测、退出码 0，遍历全部 `test result:` 行求和、零失败行、忽略项不增；第四组终态 2439 → 内核渲染缺口工程师自测 +5 = 2444 → QA 独立 17 例 = 2461；主理人在最终 HEAD 独立复跑，与 QA 全量日志 `qa_yan_g5_full_baseline.log` 一致） |
 | 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强全部完成**（CSS 布局补齐 / GUI 消费增量 API / 字体文本质量 / 浏览器实用小功能，均 QA `ROUTE: NoOne`）；**内核渲染/解析缺口补齐完成**（表格 auto 列宽 + border-collapse + 1px 接缝小数滚动修复，QA 自造 17 例 `ROUTE: NoOne`）；grid 布局 / 滚动条滑块拖动 / 整数滚动 1px 接缝（P2 既存）等遗留按需单独立项；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
 | 依赖 | 30 个自有 crate + **用户批准的两枚第三方闭包**：`wasmi = "=0.32.3"`（仅 `zl-wasm`）与 **`boa_engine = "=0.22.0"`（仅 `zl-js-boa`，U-M6B-1）**；`Cargo.lock` 里 `source =` 157 行，逐包核验全部落在 wasmi ∪ boa 双闭包内（D-44/D-45 判定口径；QA 用自写解析器独立核对 + 假包负例拦截实证） |
@@ -326,6 +326,18 @@
 | 外壳兜底实测 | 主理人不接受「假设幂等放行」，要求实测：自造 fractional 内容(140.5px) + Key::End + wheel 制造 Δ 整数/绝对量小数，不透明底色（内核退全量→外壳 full_repaint 两次幂等）与半透明底色（外壳自身降级新画布无二次合成变暗）两路径 `render_incremental()` 与冻结 `render()` **逐字节相等**，D-148 假设成立 |
 | 边界与红线 | 11 张 PNG（10 页 + m2-table）逐个 `git hash-object` 与 `f3efc58` blob 比对全 SAME；`Cargo.lock` diff 0 / `source =` 157；`// SAFETY:` win32 25 / schannel 14；Display 仍 6 变体；draw_border/paint_tree_region/Page::paint/增量安全门零 diff；核心 crate forbid(unsafe_code)；grid/滚动条滑块/M9/代理/缩放/多窗口零夹带 |
 | P2 遗留（本组新增/确认） | 整数绝对滚动量下增量与全量在视口末行的 1px 接缝（M4 既存，跨版本实测一致，根治需改冻结的 `paint_fragment`/`border_rects` 脏区换算，单独立项）；grid 布局；滚动条滑块与拖动（改 `m2-overflow.png` + 5 处冻结断言）；表格 `border-spacing`/caption/colgroup/跨格重排 |
+
+## 分发版重建与真机验证（2026-12-12）
+
+| 项 | 实测值 |
+| --- | --- |
+| 文档 | `docs/26-release-verification.md`（分发明细、2 处文案订正、本机真机验证、环境缺口登记） |
+| 分发版更新 | `dist/` 从 12-08/09 旧二进制同步到最新：`zhulong.exe` / `烛龙浏览器.exe` 4,539,734 B（sha256 `b98a957b…`）、`zhulong-script.exe` 9,622,415 B、`zhulong-mcp.exe` 3,326,760 B；examples 同步、`使用说明.txt` 全量重写；`target/release` 与 `dist` SHA256 逐字节一致。`dist` 由 `.gitignore` 排除不入库（打包产物约定） |
+| 文案订正（零行为变更） | `zhulong/src/main.rs:43-44` 的 `--help` 原写「CFF .otf 当前不支持」与 M3 已完成事实矛盾，改为支持 CFF/CID-keyed CFF 且真机待验证；`zhulong/src/lib.rs:121` 字体提示原写「CFF 需要 M3 P03 支持」（P03 早已完成）改为正确说明，保留测试断言前缀「字体格式暂不支持」。`font_render` 2/2、`qa_m1_cli` 7/7、全量测试退出码 0 |
+| README 订正 | 字体回退链（第三组已实现 `FontFallbackChain`，需显式装配）与 GUI 增量（第二组已接通 `render_incremental`）两处过时「未实现」描述订正；路线图补内核渲染缺口条目 |
+| 本机真机验证 | 窗口上屏自检 `window_smoke -- --ignored` **1/1 通过**（真实桌面会话绘制后读回像素比对）；新分发版二进制 headless 渲染首页 / 表格页（800×720、11.0ms）/ Boa JS（2 段脚本失败 0）/ HTTPS example.com 全部成功；四张冒烟 PNG SHA256 两两不同，确认真实渲染非空白；CFF 规范夹具 `cff_otto`+`qa_m3_p03_impl` 9/9+9/9 通过 |
+| 环境不具备（如实登记） | 中文 CFF 真机显示（R31/N21）：本机 `C:\Windows\Fonts` 152 个字体、**0 个 OTF**，10 个 TTC 均 TrueType 轮廓，无 Linux/国产 OS 桌面环境。只能验证「按规范构造的 CFF 字节可解析」（18/18 夹具），**无法验证** Noto CJK / 思源黑体真实显示，不以夹具通过冒充真机验证 |
+| 基线 | 2461/0/6 不变（本轮仅文案 + 文档，零行为变更） |
 
 ## 下一步建议
 

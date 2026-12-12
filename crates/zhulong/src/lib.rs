@@ -118,7 +118,7 @@ pub fn resolve_text_engine(path: Option<&Path>) -> Result<TextEngineChoice, Stri
             let note = if primary.is_unsupported() {
                 // 找到了，但每一个都是内核不支持的格式（典型是 Linux 上的 CFF 轮廓）。
                 format!(
-                    "找到候选字体但格式暂不支持（{primary}），回退到内置点阵字体：中文将显示为方框。内核当前只支持 TrueType（glyf）轮廓，Noto CJK、思源黑体这类 CFF 轮廓需要 M3 的 P03 支持；也可以用 --font 指定一个 .ttf 文件"
+                    "找到候选字体但格式暂不支持（{primary}），回退到内置点阵字体：中文将显示为方框。内核支持 TrueType（glyf）与 CFF/CID-keyed CFF 轮廓，但该候选的格式无法解析；也可以用 --font 指定一个 .ttf 或 .otf 文件"
                 )
             } else {
                 // 一个候选文件都没见到：机器上没装这些字体。
