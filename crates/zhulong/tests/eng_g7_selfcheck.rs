@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use zl_engine::{NodeId, Page, Viewport};
-use zl_geom::Color;
+use zl_geom::{Color, Rect};
 use zl_paint::Canvas;
 use zl_platform::Key;
 use zl_text::BitmapFont;
@@ -236,4 +236,107 @@ fn 缩放往返后默认态逐字节与统计一致() {
     let cycled_overlays = content_bytes(&cycled.render_with_overlays(&BitmapFont));
     assert_eq!(fresh_overlays, cycled_overlays);
     assert_eq!(fresh.paint_stats(), cycled.paint_stats());
+}
+
+fn default_shell() -> BrowserShell {
+    let page = Page::load(HTML.as_bytes(), Viewport { width: 800.0, height: 552.0 }, &BitmapFont);
+    BrowserShell::from_page(
+        page,
+        &Location::File(PathBuf::from("eng-g7-bar.html")),
+        800,
+        600,
+        None,
+    )
+}
+
+fn first_bar(shell: &BrowserShell) -> (NodeId, Rect) {
+    shell.page().scrollbar_rects(shell.scroll()).into_iter().next().expect("夹具应有竖向灰条")
+}
+
+#[test]
+fn 静态帧灰条纯灰且叠加入口逐字节相等() {
+    let mut frozen_shell = default_shell();
+    let mut overlay_shell = default_shell();
+    let (_, bar) = first_bar(&frozen_shell);
+    let frozen = frozen_shell.render_incremental(&BitmapFont);
+    let overlay = overlay_shell.render_with_overlays(&BitmapFont);
+    assert_eq!(frozen.rgba8(), overlay.rgba8(), "无悬停无拖动必须逐字节相等");
+    assert_eq!(frozen_shell.paint_stats(), overlay_shell.paint_stats());
+
+    let x = (bar.x + bar.width * 0.5) as usize;
+    let y = (bar.y + bar.height * 0.5 + TOOLBAR_HEIGHT as f32) as usize;
+    let i = (y * frozen.width() + x) * 4;
+    assert_eq!(&frozen.rgba8()[i..i + 3], &[222, 222, 222], "内核静态帧不得含滑块");
+}
+
+#[test]
+fn 悬停滑块只在灰条矩形内产生差异() {
+    let base = default_shell().render_with_overlays(&BitmapFont).rgba8();
+    let mut hovered = default_shell();
+    let (_, bar) = first_bar(&hovered);
+    hovered.set_pointer(bar.x + 5.0, bar.y + 5.0 + TOOLBAR_HEIGHT as f32);
+    let after = hovered.render_with_overlays(&BitmapFont).rgba8();
+    let mut changed = 0usize;
+    for y in 0..600usize {
+        for x in 0..800usize {
+            let i = (y * 800 + x) * 4;
+            if base[i..i + 4] == after[i..i + 4] {
+                continue;
+            }
+            changed += 1;
+            let logical_y = y as f32 - TOOLBAR_HEIGHT as f32;
+            let px = x as f32;
+            let bar_right = bar.right();
+            let bar_bottom = bar.bottom();
+            assert!(
+                px >= bar.x && px < bar_right && logical_y >= bar.y && logical_y < bar_bottom,
+                "差异 ({x},{y}) 越出灰条矩形"
+            );
+        }
+    }
+    assert!(changed > 0, "悬停灰条应出现可见滑块");
+}
+
+#[test]
+fn 轨道翻页夹取且灰条内点击不误触链接() {
+    let mut shell = default_shell();
+    let (node, bar) = first_bar(&shell);
+    let max_scroll = shell.page().scroll_range(node).1.1;
+    assert!(max_scroll > 0.0);
+
+    let click_x = bar.x + 5.0;
+    let click_y = bar.y + bar.height - 2.0 + TOOLBAR_HEIGHT as f32;
+    let before_path = shell.path().to_path_buf();
+    assert!(shell.mouse_down(click_x, click_y, &BitmapFont));
+    let moved = shell.page().container_scroll(node).1;
+    assert!(moved > 0.0 && moved <= max_scroll, "轨道翻页应改变滚动并夹取");
+    assert_eq!(shell.path(), before_path, "灰条内点击不得触发链接导航");
+    // 指针仍在灰条内，释放后悬停保留，因此返回值为假是正常口径。
+    assert!(!shell.mouse_up(click_x, click_y));
+
+    // 另一台未滚动的 shell 上，灰条外的同一链接仍能正常命中与点击。
+    let mut fresh = default_shell();
+    let (anchor_x, anchor_y) = anchor_point(&fresh);
+    assert_eq!(fresh.page().link_at(anchor_x, anchor_y, fresh.scroll()).as_deref(), Some("next.html"));
+    assert!(fresh.mouse_down(anchor_x, anchor_y + TOOLBAR_HEIGHT as f32, &BitmapFont));
+    assert!(fresh.status().is_some(), "灰条外点击应进入链接导航流程");
+}
+
+#[test]
+fn 缩放态灰条命中与叠加同样按实际比例换算() {
+    let base = scaled_shell().render_with_overlays(&BitmapFont).rgba8();
+    let mut hovered = scaled_shell();
+    let (node, bar) = first_bar(&hovered);
+    let (screen_x, screen_y) = logical_to_screen(bar.x + 5.0, bar.y + 5.0);
+    hovered.set_pointer(screen_x, screen_y);
+    let after = hovered.render_with_overlays(&BitmapFont).rgba8();
+    assert_ne!(base, after, "缩放态悬停灰条也应叠加滑块");
+
+    let (screen_bar_x, screen_bar_y) = logical_to_screen(bar.x, bar.y);
+    assert!(screen_x >= screen_bar_x && screen_x < screen_bar_x + bar.width / ratios().0);
+    assert!(screen_y >= screen_bar_y);
+
+    let (_, click_y) = logical_to_screen(bar.x + 5.0, bar.y + bar.height - 2.0);
+    assert!(hovered.mouse_down(screen_x, click_y, &BitmapFont));
+    assert!(hovered.page().container_scroll(node).1 > 0.0, "缩放态点击轨道应翻页");
 }

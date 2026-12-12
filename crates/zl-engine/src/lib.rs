@@ -202,6 +202,95 @@ impl Page {
         entries
     }
 
+    /// 只读枚举当前视口内所有滚动条占位矩形（逻辑像素、视口坐标、未加工具栏）。
+    ///
+    /// 递归口径与 `zl_paint::paint_fragment` 完全一致：`(dx, dy, view)` 逐层传递；
+    /// `fixed` 盒的偏移归零；仅 `overflow:scroll|auto` 且片段有 clip 的节点计入。
+    /// 内容并集按未滚动的子片段矩形求，与内核灰条绘制严格同位置同尺寸。
+    /// 本方法不绘制、不缓存、不改任何状态。
+    pub fn scrollbar_rects(&self, scroll: (f32, f32)) -> Vec<(NodeId, Rect)> {
+        let mut out = Vec::new();
+        Self::collect_scrollbar_rects(
+            &self.layout.root,
+            -scroll.0,
+            -scroll.1,
+            (0.0, 0.0),
+            None,
+            &self.container_scroll,
+            &mut out,
+        );
+        out
+    }
+
+    /// 与绘制层同源的递归枚举；`inherited_clip` 留在当前层的文档坐标系。
+    #[allow(clippy::too_many_arguments)]
+    fn collect_scrollbar_rects(
+        frag: &Fragment,
+        dx: f32,
+        dy: f32,
+        view: (f32, f32),
+        inherited_clip: Option<Rect>,
+        container_scroll: &ContainerScroll,
+        out: &mut Vec<(NodeId, Rect)>,
+    ) {
+        if frag.style.display == zl_css::Display::None || frag.style.visibility == zl_css::Visibility::Hidden {
+            return;
+        }
+        let fixed = frag.style.position == zl_css::Position::Fixed;
+        let (tdx, tdy) = if fixed { (0.0, 0.0) } else { (dx + view.0, dy + view.1) };
+        let clip_doc = match (inherited_clip, frag.clip) {
+            (Some(a), Some(b)) => Some(intersect_rect(a, b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let own_clip = inherited_clip.map(|c| c.translate(tdx, tdy));
+        let rect = frag.rect.translate(tdx, tdy);
+        if let Some(c) = own_clip {
+            if rect.x >= c.right() || rect.y >= c.bottom() || rect.right() <= c.x || rect.bottom() <= c.y {
+                return;
+            }
+        }
+        let scrolled = if !fixed && frag.clip.is_some() && matches!(frag.style.overflow, Overflow::Auto | Overflow::Scroll) {
+            frag.node.and_then(|node| container_scroll.get(&node)).copied()
+        } else {
+            None
+        };
+        let (child_view, child_clip) = match scrolled {
+            Some((cx, cy)) => ((view.0 - cx, view.1 - cy), clip_doc.map(|c| c.translate(cx, cy))),
+            None => (view, clip_doc),
+        };
+        let child_view = if fixed { (0.0, 0.0) } else { child_view };
+        let child_tx = if fixed { (0.0, 0.0) } else { (dx, dy) };
+        let mut indices: Vec<usize> = (0..frag.children.len()).collect();
+        indices.sort_by_key(|&index| (zl_paint::paint_z(&frag.children[index]), index as i64));
+        for index in indices {
+            Self::collect_scrollbar_rects(
+                &frag.children[index],
+                child_tx.0,
+                child_tx.1,
+                child_view,
+                child_clip,
+                container_scroll,
+                out,
+            );
+        }
+        // 绘制层把灰条画在子节点之上，这里也后入列，便于命中时取最后一项。
+        if let (Some(node), Some(clip)) = (frag.node, frag.clip) {
+            if matches!(frag.style.overflow, Overflow::Auto | Overflow::Scroll) {
+                let clip = clip.translate(tdx, tdy);
+                let mut content = Rect::ZERO;
+                for child in &frag.children {
+                    content = content.union(child.rect);
+                }
+                let content = content.translate(tdx, tdy);
+                if let Some(bar) = zl_layout::overflow::scrollbar(clip, content) {
+                    out.push((node, bar));
+                }
+            }
+        }
+    }
+
     /// 按视口坐标脏区做一次局部重绘（先填底，只调用一次区域绘制）。
     ///
     /// `region_viewport` 与 [`Page::set_scroll`] 返回值同口径（相对当前 scroll 的视口像素）；
@@ -446,6 +535,15 @@ impl Page {
             .and_then(|anchor| self.dom().attr(anchor, "href"))
             .map(str::to_string)
     }
+}
+
+/// 两个矩形的交集；不相交时返回零矩形（与绘制层口径一致）。
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let right = a.right().min(b.right());
+    let bottom = a.bottom().min(b.bottom());
+    Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
 /// 片段对齐键：同一 DOM 节点、同一片段类型、同一文本才允许比较几何。

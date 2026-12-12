@@ -912,10 +912,107 @@ impl BrowserShell {
         self.bump_paint_generation();
     }
 
-    /// 鼠标滚轮：只作用于内容区。
-    /// 更新指针位置（窗口坐标）；滚轮用这个位置判断指针下面是不是可滚容器。
+    /// 更新指针位置（窗口坐标）；同时刷新滚动条悬停态。
+    /// 滚轮仍用这个位置判断指针下面是不是可滚容器。
     pub fn set_pointer(&mut self, x: f32, y: f32) {
         self.pointer = (x, y);
+        self.update_scroll_hover();
+    }
+
+    /// 灰条/滑块命中：先取内核只读几何，再按实际比例反算，最后判滑块与前后轨道。
+    fn hit_scrollbar(&self, x: f32, y: f32) -> Option<scrollbar_overlay::ScrollbarHit> {
+        let (logical_x, logical_y) = self.screen_to_logical(x, y);
+        let mut hit = None;
+        for (node, bar) in self.page.scrollbar_rects(self.scroll) {
+            let max_scroll = self.page.scroll_range(node).1.1;
+            let (_, current) = self.page.container_scroll(node);
+            let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, current);
+            if let Some(part) = scrollbar_overlay::classify_hit(bar, thumb, logical_x, logical_y) {
+                hit = Some(scrollbar_overlay::ScrollbarHit { node, part, bar, thumb });
+            }
+        }
+        hit
+    }
+
+    /// 由指针位置刷新悬停容器；不改变 `Cursor`，也不影响内核命中。
+    fn update_scroll_hover(&mut self) {
+        self.scroll_hover = self.hit_scrollbar(self.pointer.0, self.pointer.1).map(|hit| hit.node);
+    }
+
+    /// 鼠标释放：清拖动状态、重算悬停；返回是否需要重绘叠加层。
+    pub fn mouse_up(&mut self, x: f32, y: f32) -> bool {
+        let previous_hover = self.scroll_hover;
+        let was_dragging = self.scroll_drag.is_some();
+        self.pointer = (x, y);
+        self.scroll_drag = None;
+        self.update_scroll_hover();
+        was_dragging || previous_hover != self.scroll_hover
+    }
+
+    /// 拖动中按指针位移换算容器滚动量；物理位移按实际比例折回逻辑像素。
+    fn drag_scroll(&mut self, x: f32, y: f32) -> bool {
+        let Some(drag) = self.scroll_drag else {
+            return false;
+        };
+        self.pointer = (x, y);
+        let Some(bar) = self.page.scrollbar_rects(self.scroll).into_iter()
+            .find(|(node, _)| *node == drag.node)
+            .map(|(_, rect)| rect)
+        else {
+            return false;
+        };
+        let max_scroll = self.page.scroll_range(drag.node).1.1;
+        let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, drag.start_scroll_y);
+        let travel = bar.height - thumb.height;
+        let (_, ratio_y) = self.content_scale();
+        if max_scroll <= 0.0 || travel <= 0.0 || ratio_y <= 0.0 || !ratio_y.is_finite() {
+            return false;
+        }
+        // 屏幕位移乘「源/目标」比例即逻辑位移，保证滑块始终跟着指针走。
+        let delta_logical = (y - drag.start_pointer_y) * ratio_y;
+        let next = scrollbar_overlay::clamp_scroll_y(
+            drag.start_scroll_y + delta_logical * max_scroll / travel,
+            max_scroll,
+        );
+        let (current_x, _) = self.page.container_scroll(drag.node);
+        self.page.set_container_scroll(drag.node, (current_x, next))
+    }
+
+    /// 只在交互态叠加滑块；无悬停且无拖动时一行不落笔。
+    fn draw_scrollbar_overlay(&self, frame: &mut Canvas) {
+        let node = match self.scroll_drag {
+            Some(drag) => drag.node,
+            None => match self.scroll_hover {
+                Some(node) => node,
+                None => return,
+            },
+        };
+        let viewport = Rect::new(
+            0.0,
+            TOOLBAR_HEIGHT as f32,
+            self.width as f32,
+            content_height(self.height) as f32,
+        );
+        for (owner, bar) in self.page.scrollbar_rects(self.scroll) {
+            if owner != node {
+                continue;
+            }
+            let max_scroll = self.page.scroll_range(owner).1.1;
+            let (_, current) = self.page.container_scroll(owner);
+            let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, current);
+            let screen_bar = self.logical_rect_to_screen(bar);
+            let screen_thumb = self.logical_rect_to_screen(thumb);
+            let visible = clip_to(clip_to(screen_thumb, screen_bar), viewport);
+            if visible.width > 0.0 && visible.height > 0.0 {
+                frame.fill_rect(
+                    visible.x,
+                    visible.y,
+                    visible.width,
+                    visible.height,
+                    Color::rgb8(105, 105, 105),
+                );
+            }
+        }
     }
 
     /// 滚轮：指针停在可竖向滚动的容器上就滚那个容器，否则滚整页。
@@ -1397,6 +1494,36 @@ impl BrowserShell {
             return true;
         }
         let (logical_x, logical_y) = self.screen_to_logical(x, y);
+        // 滑块/轨道优先于内容链接：命中灰条后绝不误触下面的链接。
+        if let Some(hit) = self.hit_scrollbar(x, y) {
+            self.scroll_hover = Some(hit.node);
+            let max_scroll = self.page.scroll_range(hit.node).1.1;
+            let (_, current) = self.page.container_scroll(hit.node);
+            let (current_x, _) = self.page.container_scroll(hit.node);
+            match hit.part {
+                scrollbar_overlay::ScrollbarPart::Thumb => {
+                    self.scroll_drag = Some(scrollbar_overlay::ScrollDrag {
+                        node: hit.node,
+                        grab_dy: logical_y - hit.thumb.y,
+                        start_scroll_y: current,
+                        start_pointer_y: y,
+                    });
+                    return true;
+                }
+                scrollbar_overlay::ScrollbarPart::TrackBefore | scrollbar_overlay::ScrollbarPart::TrackAfter => {
+                    let step = scrollbar_overlay::track_page_step(hit.bar);
+                    let target = if hit.part == scrollbar_overlay::ScrollbarPart::TrackBefore {
+                        current - step
+                    } else {
+                        current + step
+                    };
+                    let next = scrollbar_overlay::clamp_scroll_y(target, max_scroll);
+                    self.page.set_container_scroll(hit.node, (current_x, next));
+                    return true;
+                }
+            }
+        }
+        self.scroll_hover = None;
         let href = self.page.link_at(logical_x, logical_y, self.scroll);
         let Some(href) = href else {
             return blurred;
@@ -1749,7 +1876,11 @@ impl BrowserShell {
             self.find_generation = self.paint_generation;
         }
         let mut frame = self.base_frame(text);
-        if self.find.is_none() && self.history_overlay.is_none() {
+        if self.find.is_none()
+            && self.history_overlay.is_none()
+            && self.scroll_hover.is_none()
+            && self.scroll_drag.is_none()
+        {
             return frame;
         }
         let viewport = Rect::new(
@@ -1835,6 +1966,8 @@ impl BrowserShell {
                 text.draw(&mut frame, &shown, row.x + 5.0, row.y + 16.0, 12.0, ink);
             }
         }
+        // ④ 滚动条滑块：只在悬停或拖动时叠加，不写持久内容画布。
+        self.draw_scrollbar_overlay(&mut frame);
         frame
     }
 
@@ -2440,13 +2573,18 @@ fn run_window_loop(mut shell: BrowserShell, mut window: Window, text: &dyn TextE
             }
             Event::MouseWheel { delta } => repaint = shell.wheel(delta),
             Event::MouseMove { x, y } => {
+                let dragging = shell.scroll_drag.is_some();
                 shell.set_pointer(x, y);
                 let cursor = if shell.is_hand_cursor(x, y) { Cursor::Hand } else { Cursor::Arrow };
                 if cursor != cursor_state {
                     window.set_cursor(cursor);
                     cursor_state = cursor;
                 }
-                continue;
+                if dragging {
+                    repaint = shell.drag_scroll(x, y);
+                } else {
+                    continue;
+                }
             }
             Event::MouseDown { x, y } => repaint = shell.mouse_down(x, y, text),
             Event::Key(key) => match shell.key(key, text) {
@@ -2454,8 +2592,7 @@ fn run_window_loop(mut shell: BrowserShell, mut window: Window, text: &dyn TextE
                 ShellCommand::Repaint => repaint = true,
                 ShellCommand::None => {}
             },
-            // 拖动状态机在滚动条任务中接线；此处先保证新事件不会漏匹配。
-            Event::MouseUp { .. } => {}
+            Event::MouseUp { x, y } => repaint = shell.mouse_up(x, y),
         }
         if repaint {
             window.set_title(&shell.title());
@@ -2541,5 +2678,34 @@ mod tests {
         } else {
             assert!(choice.note.as_deref().is_some_and(|n| n.contains("点阵字体")));
         }
+    }
+
+    #[test]
+    fn 滑块拖动随指针移动并被滚动范围夹取() {
+        let html = "<style>body{margin:0}#box{width:80px;height:40px;overflow:auto}</style><div id='box'><div style='height:400px'></div></div>";
+        let page = zl_engine::Page::load(html.as_bytes(), zl_engine::Viewport { width: 200.0, height: 300.0 }, &BitmapFont);
+        let mut shell = BrowserShell::from_page(
+            page,
+            &Location::File(PathBuf::from("eng-g7-drag.html")),
+            200,
+            300,
+            None,
+        );
+        let (node, bar) = shell.page().scrollbar_rects(shell.scroll()).into_iter().next().expect("应有灰条");
+        let max_scroll = shell.page().scroll_range(node).1.1;
+        assert!(max_scroll > 0.0, "容器应有可滚范围");
+        let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, 0.0);
+        let start_x = bar.x + 5.0;
+        let start_y = TOOLBAR_HEIGHT as f32 + thumb.y + thumb.height * 0.5;
+        assert!(shell.mouse_down(start_x, start_y, &BitmapFont));
+        assert!(shell.scroll_drag.is_some(), "按下滑块应进入拖动状态");
+        assert!(shell.drag_scroll(start_x, start_y + 100.0));
+        let moved = shell.page().container_scroll(node).1;
+        assert!(moved > 0.0, "向下拖应增加容器滚动量");
+        assert!(shell.mouse_up(start_x, start_y + 100.0));
+        assert!(shell.scroll_drag.is_none(), "释放应结束拖动");
+        let released = shell.page().container_scroll(node).1;
+        shell.drag_scroll(start_x, start_y + 1000.0);
+        assert_eq!(shell.page().container_scroll(node).1, released, "释放后拖动不再生效");
     }
 }
