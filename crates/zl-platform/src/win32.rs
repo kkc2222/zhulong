@@ -39,6 +39,7 @@ const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
+const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSEWHEEL: u32 = 0x020A;
 const WM_NCDESTROY: u32 = 0x0082;
 const WM_QUIT: u32 = 0x0012;
@@ -67,6 +68,9 @@ const VK_F: usize = 0x46;
 const VK_D: usize = 0x44;
 const VK_H: usize = 0x48;
 const VK_L: usize = 0x4C;
+const VK_OEM_PLUS: usize = 0xBB;
+const VK_OEM_MINUS: usize = 0xBD;
+const VK_0: usize = 0x30;
 
 const WM_SIZE_MINIMIZED: usize = 1;
 const HTCLIENT: isize = 1;
@@ -684,6 +688,10 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
                 (*state).pending.push_back(Event::MouseDown { x: lo(l) as f32, y: hi(l) as f32 });
                 0
             }
+            WM_LBUTTONUP => {
+                (*state).pending.push_back(Event::MouseUp { x: lo(l) as f32, y: hi(l) as f32 });
+                0
+            }
             WM_MOUSEWHEEL => {
                 (*state).pending.push_back(Event::MouseWheel { delta: hi_unsigned(w) });
                 0
@@ -700,6 +708,10 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
                     (false, true, VK_F) => Some(Key::Find),
                     (false, true, VK_D) => Some(Key::Bookmark),
                     (false, true, VK_H) => Some(Key::History),
+                    // Ctrl+= / Ctrl+- / Ctrl+0：页面缩放（纯逻辑翻译）
+                    (false, true, VK_OEM_PLUS) => Some(Key::ZoomIn),
+                    (false, true, VK_OEM_MINUS) => Some(Key::ZoomOut),
+                    (false, true, VK_0) => Some(Key::ZoomReset),
                     // Ctrl+L：聚焦地址栏（外壳负责清空文本与预选）
                     (false, true, VK_L) => Some(Key::FocusAddress),
                     (false, false, VK_F5) => Some(Key::Reload),
@@ -729,6 +741,11 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
                 // WPARAM 是一个 UTF-16 码元：BMP 字符一次到位，增补平面字符
                 // 拆成高低代理各送一次，由解码器合并；控制字符被解码器丢弃
                 // （Enter / Backspace 已在 WM_KEYDOWN 翻译，不重复）。
+                // Ctrl 下的缩放字符由 WM_KEYDOWN 处理，这里吞掉以免插进地址栏或查找框。
+                let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+                if ctrl && char::from_u32(w as u16 as u32).is_some_and(|ch| matches!(ch, '=' | '+' | '-' | '0')) {
+                    return 0;
+                }
                 if let Some(ch) = (*state).decoder.push(w as u16) {
                     (*state).pending.push_back(Event::Key(Key::Char(ch)));
                 }

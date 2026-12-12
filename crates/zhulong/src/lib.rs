@@ -7,6 +7,8 @@ pub mod address_bar;
 pub mod bookmarks;
 pub mod find;
 pub mod script_runner;
+mod scrollbar_overlay;
+mod zoom;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -233,6 +235,11 @@ const OVERLAY_INSET: f32 = 8.0;
 /// 查找框高度与历史浮层最大宽度。
 const FIND_BOX_HEIGHT: f32 = 30.0;
 const OVERLAY_MAX_WIDTH: f32 = 360.0;
+
+/// 缩放百分比下限、上限与步进（0.5～2.0，每档 10%）。
+const ZOOM_MIN_PERCENT: u16 = 50;
+const ZOOM_MAX_PERCENT: u16 = 200;
+const ZOOM_STEP_PERCENT: u16 = 10;
 
 /// 工具栏按钮。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -606,6 +613,12 @@ pub struct BrowserShell {
     last_query: String,
     /// 上次重算查找命中时对应的结构性计数；导航后据此刷新命中矩形。
     find_generation: u64,
+    /// 缩放百分比（默认 100 = 1.0）；跨导航保持，仅 Ctrl+0 复位。
+    zoom_percent: u16,
+    /// 指针当前悬停的滚动条所属容器；只在叠加层使用，不影响内核命中。
+    scroll_hover: Option<zl_engine::NodeId>,
+    /// 滑块拖动状态；`None` 表示未拖动。
+    scroll_drag: Option<scrollbar_overlay::ScrollDrag>,
 }
 
 impl BrowserShell {
@@ -637,6 +650,9 @@ impl BrowserShell {
             bookmarks: Vec::new(),
             last_query: String::new(),
             find_generation: 0,
+            zoom_percent: 100,
+            scroll_hover: None,
+            scroll_drag: None,
         };
         shell.load_startup_bookmarks();
         Ok(shell)
@@ -680,6 +696,9 @@ impl BrowserShell {
             bookmarks: Vec::new(),
             last_query: String::new(),
             find_generation: 0,
+            zoom_percent: 100,
+            scroll_hover: None,
+            scroll_drag: None,
         };
         shell.load_startup_bookmarks();
         Ok(shell)
@@ -722,9 +741,92 @@ impl BrowserShell {
             bookmarks: Vec::new(),
             last_query: String::new(),
             find_generation: 0,
+            zoom_percent: 100,
+            scroll_hover: None,
+            scroll_drag: None,
         };
         shell.load_startup_bookmarks();
         shell
+    }
+
+    /// 只读缩放因子：100% 对应 1.0；缩放跨导航保持。
+    pub fn zoom(&self) -> f32 {
+        self.zoom_percent as f32 / 100.0
+    }
+
+    /// 是否处于默认 1.0；默认时所有新增分支必须走原有路径。
+    fn zoom_is_default(&self) -> bool {
+        self.zoom_percent == 100
+    }
+
+    /// 夹取到 50..=200、写中文状态栏、重排逻辑视口并强制下次全量重建。
+    fn apply_zoom(&mut self, percent: u16, text: &dyn TextEngine) -> ShellCommand {
+        let percent = percent.clamp(ZOOM_MIN_PERCENT, ZOOM_MAX_PERCENT);
+        self.status = Some(format!("缩放 {}%", percent));
+        // 缩放改变后旧的悬停矩形与拖动锚点全部失效。
+        self.scroll_hover = None;
+        self.scroll_drag = None;
+        if percent != self.zoom_percent {
+            self.zoom_percent = percent;
+            let (width, height) = self.logical_viewport();
+            self.page.set_viewport(viewport(width, height), text);
+            self.scroll = self.page.clamp_scroll(self.scroll);
+            self.content = None;
+            self.bump_paint_generation();
+        }
+        ShellCommand::Repaint
+    }
+
+    /// 当前逻辑视口尺寸：默认态直接取物理内容尺寸，缩放态按百分比折算。
+    fn logical_viewport(&self) -> (u32, u32) {
+        let height = content_height(self.height);
+        if self.zoom_is_default() {
+            (self.width, height)
+        } else {
+            zoom::logical_viewport_size(self.zoom_percent, self.width, height)
+        }
+    }
+
+    /// 实际重采样比例 `(src_w/dst_w, src_h/dst_h)`；默认态恒为 `(1.0, 1.0)`。
+    fn content_scale(&self) -> (f32, f32) {
+        if self.zoom_is_default() {
+            return (1.0, 1.0);
+        }
+        let (logical_w, logical_h) = self.logical_viewport();
+        let width = self.width.max(1);
+        let height = content_height(self.height).max(1);
+        (logical_w as f32 / width as f32, logical_h as f32 / height as f32)
+    }
+
+    /// 屏幕坐标 → 视口逻辑坐标；默认态逐字走旧式 `(x, y - 工具栏高度)`。
+    fn screen_to_logical(&self, x: f32, y: f32) -> (f32, f32) {
+        if self.zoom_is_default() {
+            return (x, y - TOOLBAR_HEIGHT as f32);
+        }
+        let (logical_w, logical_h) = self.logical_viewport();
+        zoom::screen_to_logical(
+            x,
+            y,
+            logical_w as usize,
+            self.width as usize,
+            logical_h as usize,
+            content_height(self.height) as usize,
+        )
+    }
+
+    /// 视口逻辑矩形 → 屏幕矩形；默认态只加工具栏高度。
+    fn logical_rect_to_screen(&self, rect: Rect) -> Rect {
+        if self.zoom_is_default() {
+            return rect.translate(0.0, TOOLBAR_HEIGHT as f32);
+        }
+        let (logical_w, logical_h) = self.logical_viewport();
+        zoom::logical_rect_to_screen(
+            rect,
+            logical_w as usize,
+            self.width as usize,
+            logical_h as usize,
+            content_height(self.height) as usize,
+        )
     }
 
     /// 当前页面。
@@ -799,7 +901,8 @@ impl BrowserShell {
         }
         self.width = width;
         self.height = height;
-        self.page.set_viewport(viewport(width, content_height(height)), text);
+        let (logical_w, logical_h) = self.logical_viewport();
+        self.page.set_viewport(viewport(logical_w, logical_h), text);
         self.scroll = self.page.clamp_scroll(self.scroll);
         self.bump_paint_generation();
     }
@@ -838,8 +941,11 @@ impl BrowserShell {
     /// Enter 确认导航、Esc 失焦；↑↓/PgUp/PgDn 等页面滚动键被吞掉，
     /// 后退 / 前进 / 刷新 / 首页仍然可用。非编辑态行为与 M2 完全一致。
     pub fn key(&mut self, key: Key, text: &dyn TextEngine) -> ShellCommand {
-        // ① 全局三键最高优先：任何上下文编辑之前处理（Ctrl+D 绝不进 editor.insert）。
-        if matches!(key, Key::Find | Key::Bookmark | Key::History) {
+        // ① 全局六键最高优先：任何上下文编辑之前处理（Ctrl+D 绝不进 editor.insert）。
+        if matches!(
+            key,
+            Key::Find | Key::Bookmark | Key::History | Key::ZoomIn | Key::ZoomOut | Key::ZoomReset
+        ) {
             return self.global_key(key, text);
         }
         if let Some(editor) = self.editor.as_mut() {
@@ -886,8 +992,8 @@ impl BrowserShell {
                 Key::Up | Key::Down | Key::PageUp | Key::PageDown => return ShellCommand::None,
                 // 后退 / 前进 / 刷新 / 首页仍可用，落到下面的原有分支
                 Key::Back | Key::Forward | Key::Reload | Key::HomePage => {}
-                // ① 已拦截三键；此处仅满足穷尽匹配，不可达但绝不 panic。
-                Key::Find | Key::Bookmark | Key::History => return ShellCommand::None,
+                // ① 已拦截六键；此处仅满足穷尽匹配，不可达但绝不 panic。
+                Key::Find | Key::Bookmark | Key::History | Key::ZoomIn | Key::ZoomOut | Key::ZoomReset => return ShellCommand::None,
             }
         }
         // ② 查找态与历史浮层态：互斥，查找优先。
@@ -938,13 +1044,13 @@ impl BrowserShell {
             Key::Left | Key::Right | Key::Enter | Key::Backspace | Key::Delete | Key::Char(_) => {
                 ShellCommand::None
             }
-            // ① 已拦截三键；此处仅满足穷尽匹配，不可达但绝不 panic。
-            Key::Find | Key::Bookmark | Key::History => ShellCommand::None,
+            // ① 已拦截六键；此处仅满足穷尽匹配，不可达但绝不 panic。
+            Key::Find | Key::Bookmark | Key::History | Key::ZoomIn | Key::ZoomOut | Key::ZoomReset => ShellCommand::None,
         }
     }
 
-    /// 全局快捷键：查找、收藏、历史在一切上下文编辑之前统一处理。
-    fn global_key(&mut self, key: Key, _text: &dyn TextEngine) -> ShellCommand {
+    /// 全局快捷键：查找、收藏、历史与三档缩放在一切上下文编辑之前统一处理。
+    fn global_key(&mut self, key: Key, text: &dyn TextEngine) -> ShellCommand {
         match key {
             Key::Find => {
                 // R1：开查找先关历史浮层；编辑态焦点让给查找框。
@@ -975,6 +1081,9 @@ impl BrowserShell {
                 self.history_overlay = Some(overlay);
                 ShellCommand::Repaint
             }
+            Key::ZoomIn => self.apply_zoom(self.zoom_percent.saturating_add(ZOOM_STEP_PERCENT), text),
+            Key::ZoomOut => self.apply_zoom(self.zoom_percent.saturating_sub(ZOOM_STEP_PERCENT), text),
+            Key::ZoomReset => self.apply_zoom(100, text),
             _ => ShellCommand::None,
         }
     }
@@ -1048,8 +1157,8 @@ impl BrowserShell {
                 self.close_find();
                 self.key(key, text)
             }
-            // ① 已拦截三键；此处仅满足穷尽匹配。
-            Key::Find | Key::Bookmark | Key::History => ShellCommand::None,
+            // ① 已拦截六键；此处仅满足穷尽匹配。
+            Key::Find | Key::Bookmark | Key::History | Key::ZoomIn | Key::ZoomOut | Key::ZoomReset => ShellCommand::None,
         }
     }
 
@@ -1108,8 +1217,8 @@ impl BrowserShell {
                 self.history_overlay = None;
                 self.key(key, text)
             }
-            // ① 已拦截三键；此处仅满足穷尽匹配。
-            Key::Find | Key::Bookmark | Key::History => ShellCommand::None,
+            // ① 已拦截六键；此处仅满足穷尽匹配。
+            Key::Find | Key::Bookmark | Key::History | Key::ZoomIn | Key::ZoomOut | Key::ZoomReset => ShellCommand::None,
         }
     }
 
@@ -1319,7 +1428,8 @@ impl BrowserShell {
 
     /// 打开一个新位置（本地文件或 URL）并压入历史栈（最多 100 条）。
     pub fn navigate_to(&mut self, target: &Location, text: &dyn TextEngine, push: bool) {
-        let loaded = load_location(target, self.width, content_height(self.height), text, self.session.as_ref());
+        let (logical_w, logical_h) = self.logical_viewport();
+        let loaded = load_location(target, logical_w, logical_h, text, self.session.as_ref());
         let page = match loaded {
             Ok(page) => page,
             Err(failure) => {
@@ -2294,6 +2404,8 @@ fn run_window_loop(mut shell: BrowserShell, mut window: Window, text: &dyn TextE
                 ShellCommand::Repaint => repaint = true,
                 ShellCommand::None => {}
             },
+            // 拖动状态机在滚动条任务中接线；此处先保证新事件不会漏匹配。
+            Event::MouseUp { .. } => {}
         }
         if repaint {
             window.set_title(&shell.title());

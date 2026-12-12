@@ -91,6 +91,12 @@ pub enum Key {
     Bookmark,
     /// Ctrl+H：历史记录下拉。
     History,
+    /// Ctrl+=（或 Ctrl++）：放大页面。
+    ZoomIn,
+    /// Ctrl+-：缩小页面。
+    ZoomOut,
+    /// Ctrl+0：把缩放复位到 100%。
+    ZoomReset,
 }
 
 /// 窗口事件。
@@ -124,6 +130,13 @@ pub enum Event {
     },
     /// 按键按下。
     Key(Key),
+    /// 鼠标左键释放（拖动滚动条滑块用）。
+    MouseUp {
+        /// x。
+        x: f32,
+        /// y。
+        y: f32,
+    },
 }
 
 /// 窗口：平台无关的门面。
