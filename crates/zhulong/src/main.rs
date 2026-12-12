@@ -204,7 +204,7 @@ fn run() -> Result<(), String> {
                             &resolve,
                         )
                     };
-                    zhulong::run_page_or_headless(
+                    zhulong::run_windows_page_or_headless(
                         page,
                         &location,
                         width,
@@ -215,7 +215,7 @@ fn run() -> Result<(), String> {
                         options.out.as_deref(),
                     )?
                 }
-                None => zhulong::run_window_or_headless_at(
+                None => zhulong::run_windows_or_headless_at(
                     &location,
                     width,
                     height,

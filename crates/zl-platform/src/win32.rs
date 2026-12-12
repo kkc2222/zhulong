@@ -30,6 +30,7 @@ type WindowProc = extern "system" fn(Handle, u32, usize, isize) -> isize;
 
 // 消息
 const WM_DESTROY: u32 = 0x0002;
+const WM_CLOSE: u32 = 0x0010;
 const WM_SIZE: u32 = 0x0005;
 const WM_PAINT: u32 = 0x000F;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -71,6 +72,18 @@ const VK_L: usize = 0x4C;
 const VK_OEM_PLUS: usize = 0xBB;
 const VK_OEM_MINUS: usize = 0xBD;
 const VK_0: usize = 0x30;
+const VK_TAB: usize = 0x09;
+const VK_T: usize = 0x54;
+const VK_W: usize = 0x57;
+const VK_1: usize = 0x31;
+const VK_2: usize = 0x32;
+const VK_3: usize = 0x33;
+const VK_4: usize = 0x34;
+const VK_5: usize = 0x35;
+const VK_6: usize = 0x36;
+const VK_7: usize = 0x37;
+const VK_8: usize = 0x38;
+const VK_9: usize = 0x39;
 
 const WM_SIZE_MINIMIZED: usize = 1;
 const HTCLIENT: isize = 1;
@@ -642,6 +655,47 @@ unsafe fn blit(dc: Handle, window: Handle, frame: Frame) {
     StretchDIBits(dc, 0, 0, w, h, 0, 0, frame.width, frame.height, frame.pixels as *const c_void, &info, DIB_RGB_COLORS, SRCCOPY);
 }
 
+/// 把按键消息里的修饰键状态与虚拟键码翻译为逻辑按键。
+///
+/// 旧 23 条映射逐字保留；另加 Ctrl+T/Ctrl+W/Ctrl+Tab 与 Alt+1..9 四条窗口命令键。
+/// 可打印字符由字符消息解码器产生，本函数不产出字符键。
+fn translate_key(alt: bool, ctrl: bool, vk: usize) -> Option<Key> {
+    match (alt, ctrl, vk) {
+        (true, _, VK_LEFT) => Some(Key::Back),
+        (true, _, VK_RIGHT) => Some(Key::Forward),
+        (true, _, VK_HOME) => Some(Key::HomePage),
+        // Ctrl+F / Ctrl+D / Ctrl+H：查找、收藏、历史（纯逻辑翻译）
+        (false, true, VK_F) => Some(Key::Find),
+        (false, true, VK_D) => Some(Key::Bookmark),
+        (false, true, VK_H) => Some(Key::History),
+        // Ctrl+= / Ctrl+- / Ctrl+0：页面缩放（纯逻辑翻译）
+        (false, true, VK_OEM_PLUS) => Some(Key::ZoomIn),
+        (false, true, VK_OEM_MINUS) => Some(Key::ZoomOut),
+        (false, true, VK_0) => Some(Key::ZoomReset),
+        // Ctrl+L：聚焦地址栏（外壳负责清空文本与预选）
+        (false, true, VK_L) => Some(Key::FocusAddress),
+        (false, false, VK_F5) => Some(Key::Reload),
+        (false, false, VK_UP) => Some(Key::Up),
+        (false, false, VK_DOWN) => Some(Key::Down),
+        (false, false, VK_PRIOR) => Some(Key::PageUp),
+        (false, false, VK_NEXT) => Some(Key::PageDown),
+        (false, false, VK_HOME) => Some(Key::Home),
+        (false, false, VK_END) => Some(Key::End),
+        (false, false, VK_ESCAPE) => Some(Key::Escape),
+        (false, false, VK_LEFT) => Some(Key::Left),
+        (false, false, VK_RIGHT) => Some(Key::Right),
+        (false, false, VK_RETURN) => Some(Key::Enter),
+        (false, false, VK_BACK) => Some(Key::Backspace),
+        (false, false, VK_DELETE) => Some(Key::Delete),
+        // 窗口命令键：新窗口、关窗、切换窗口直达（Alt+1..9 为一基序号）。
+        (false, true, VK_T) => Some(Key::NewWindow),
+        (false, true, VK_W) => Some(Key::CloseWindow),
+        (false, true, VK_TAB) => Some(Key::NextWindow),
+        (true, _, VK_1..=VK_9) => Some(Key::SwitchWindow((vk - VK_1 + 1) as u8)),
+        _ => None,
+    }
+}
+
 /// 窗口过程。
 extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) -> isize {
     // SAFETY: 只调用 Win32。状态指针要么为空（窗口刚创建、还没挂上），要么指向
@@ -700,35 +754,7 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
                 // Alt 与 Ctrl 状态从系统队列里读，比消息参数可靠（WM_KEYDOWN 不带修饰键位）
                 let alt = (GetKeyState(VK_MENU) as u16 & 0x8000) != 0;
                 let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
-                let key = match (alt, ctrl, w) {
-                    (true, _, VK_LEFT) => Some(Key::Back),
-                    (true, _, VK_RIGHT) => Some(Key::Forward),
-                    (true, _, VK_HOME) => Some(Key::HomePage),
-                    // Ctrl+F / Ctrl+D / Ctrl+H：查找、收藏、历史（纯逻辑翻译）
-                    (false, true, VK_F) => Some(Key::Find),
-                    (false, true, VK_D) => Some(Key::Bookmark),
-                    (false, true, VK_H) => Some(Key::History),
-                    // Ctrl+= / Ctrl+- / Ctrl+0：页面缩放（纯逻辑翻译）
-                    (false, true, VK_OEM_PLUS) => Some(Key::ZoomIn),
-                    (false, true, VK_OEM_MINUS) => Some(Key::ZoomOut),
-                    (false, true, VK_0) => Some(Key::ZoomReset),
-                    // Ctrl+L：聚焦地址栏（外壳负责清空文本与预选）
-                    (false, true, VK_L) => Some(Key::FocusAddress),
-                    (false, false, VK_F5) => Some(Key::Reload),
-                    (false, false, VK_UP) => Some(Key::Up),
-                    (false, false, VK_DOWN) => Some(Key::Down),
-                    (false, false, VK_PRIOR) => Some(Key::PageUp),
-                    (false, false, VK_NEXT) => Some(Key::PageDown),
-                    (false, false, VK_HOME) => Some(Key::Home),
-                    (false, false, VK_END) => Some(Key::End),
-                    (false, false, VK_ESCAPE) => Some(Key::Escape),
-                    (false, false, VK_LEFT) => Some(Key::Left),
-                    (false, false, VK_RIGHT) => Some(Key::Right),
-                    (false, false, VK_RETURN) => Some(Key::Enter),
-                    (false, false, VK_BACK) => Some(Key::Backspace),
-                    (false, false, VK_DELETE) => Some(Key::Delete),
-                    _ => None,
-                };
+                let key = translate_key(alt, ctrl, w);
                 match key {
                     Some(key) => {
                         (*state).pending.push_back(Event::Key(key));
@@ -759,8 +785,13 @@ extern "system" fn window_proc(window: Handle, code: u32, w: usize, l: isize) ->
                     DefWindowProcW(window, code, w, l)
                 }
             }
+            WM_CLOSE => {
+                // 关窗请求改为逻辑按键，交回事件循环显式关闭来源窗口；不交给系统默认处理。
+                (*state).pending.push_back(Event::Key(Key::CloseWindow));
+                0
+            }
             WM_DESTROY => {
-                PostQuitMessage(0);
+                // 窗口销毁不再广播线程级退出消息；由事件循环按剩余窗口数决定是否结束。
                 0
             }
             _ => DefWindowProcW(window, code, w, l),
@@ -1077,5 +1108,63 @@ mod quota_tests {
             std::thread::sleep(TestDuration::from_millis(10));
         }
         assert!(exited, "终止后 1 秒内子进程必须退出");
+    }
+}
+
+#[cfg(test)]
+mod key_tests {
+    use super::*;
+
+    #[test]
+    fn 旧二十三条按键映射逐字保持() {
+        let cases = [
+            (true, false, VK_LEFT, Key::Back),
+            (true, false, VK_RIGHT, Key::Forward),
+            (true, false, VK_HOME, Key::HomePage),
+            (false, true, VK_F, Key::Find),
+            (false, true, VK_D, Key::Bookmark),
+            (false, true, VK_H, Key::History),
+            (false, true, VK_OEM_PLUS, Key::ZoomIn),
+            (false, true, VK_OEM_MINUS, Key::ZoomOut),
+            (false, true, VK_0, Key::ZoomReset),
+            (false, true, VK_L, Key::FocusAddress),
+            (false, false, VK_F5, Key::Reload),
+            (false, false, VK_UP, Key::Up),
+            (false, false, VK_DOWN, Key::Down),
+            (false, false, VK_PRIOR, Key::PageUp),
+            (false, false, VK_NEXT, Key::PageDown),
+            (false, false, VK_HOME, Key::Home),
+            (false, false, VK_END, Key::End),
+            (false, false, VK_ESCAPE, Key::Escape),
+            (false, false, VK_LEFT, Key::Left),
+            (false, false, VK_RIGHT, Key::Right),
+            (false, false, VK_RETURN, Key::Enter),
+            (false, false, VK_BACK, Key::Backspace),
+            (false, false, VK_DELETE, Key::Delete),
+        ];
+        assert_eq!(cases.len(), 23, "旧映射应恰为二十三条");
+        for (alt, ctrl, vk, expected) in cases {
+            assert_eq!(translate_key(alt, ctrl, vk), Some(expected), "旧映射失配：{alt}/{ctrl}/{vk:#04x}");
+        }
+    }
+
+    #[test]
+    fn 四条新窗口命令键按规则翻译() {
+        assert_eq!(translate_key(false, true, VK_T), Some(Key::NewWindow));
+        assert_eq!(translate_key(false, true, VK_W), Some(Key::CloseWindow));
+        assert_eq!(translate_key(false, true, VK_TAB), Some(Key::NextWindow));
+        for index in 0..9u8 {
+            let vk = VK_1 + index as usize;
+            assert_eq!(translate_key(true, false, vk), Some(Key::SwitchWindow(index + 1)), "Alt+数字应直达对应序号");
+        }
+    }
+
+    #[test]
+    fn 未定义组合保持无按键() {
+        assert_eq!(translate_key(true, false, VK_F), None, "Alt+F 不映射");
+        assert_eq!(translate_key(true, true, VK_T), None, "Ctrl+Alt+T 不映射");
+        assert_eq!(translate_key(false, true, VK_1), None, "单独 Ctrl+数字不映射");
+        assert_eq!(translate_key(true, false, VK_0), None, "Alt+0 不映射");
+        assert_eq!(translate_key(false, false, VK_T), None, "裸字母由字符消息处理");
     }
 }

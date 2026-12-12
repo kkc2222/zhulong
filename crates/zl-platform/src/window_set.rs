@@ -91,6 +91,40 @@ impl WindowSet {
         None
     }
 
+    /// 把一个已经打开的窗口纳入集合，并返回新分配的标识。
+    ///
+    /// 与 [`WindowSet::open`] 共用同一套标识分配：调用方先建窗口再登记，
+    /// 开窗失败时自然不占标识、不留空位。
+    pub fn attach(&mut self, window: Window) -> WindowKey {
+        let key = WindowKey(self.next_key);
+        self.next_key = self.next_key.saturating_add(1);
+        self.windows.insert(key, window);
+        key
+    }
+
+    /// 非阻塞轮询全部窗口，返回首个拿到的事件及其来源窗口。
+    ///
+    /// 第一个窗口用传入的超时负责节流，其余窗口一律零超时；空集合直接返回 `None`。
+    /// 本方法只基于有界等待接口，不会卡在没有消息的背景窗口上。
+    pub fn poll_any_nonblocking(&mut self, timeout: Duration) -> Option<(WindowKey, Event)> {
+        if self.windows.is_empty() {
+            return None;
+        }
+        let mut first = true;
+        for (&key, window) in self.windows.iter_mut() {
+            let event = if first {
+                first = false;
+                window.wait_event(timeout)
+            } else {
+                window.wait_event(Duration::ZERO)
+            };
+            if let Some(event) = event {
+                return Some((key, event));
+            }
+        }
+        None
+    }
+
     /// 关闭一个窗口；返回是否确实关掉了一个条目。
     pub fn close(&mut self, key: WindowKey) -> bool {
         self.windows.remove(&key).is_some()
@@ -152,5 +186,31 @@ mod tests {
         let set = WindowSet::default();
         assert_eq!(set.next_key(), WindowKey(1));
         assert!(set.keys().is_empty());
+    }
+
+    #[test]
+    fn 空集合的非阻塞轮询直接返回无事件() {
+        let mut set = WindowSet::new();
+        assert_eq!(set.poll_any_nonblocking(Duration::ZERO), None);
+        assert_eq!(set.poll_any_nonblocking(Duration::from_millis(1)), None);
+        assert!(set.is_empty());
+    }
+
+    #[test]
+    fn 非阻塞轮询不改动集合计数与标识分配() {
+        let mut set = WindowSet::new();
+        let _ = set.poll_any_nonblocking(Duration::from_millis(1));
+        assert_eq!(set.len(), 0);
+        assert_eq!(set.next_key(), WindowKey(1));
+    }
+
+    #[test]
+    fn 新增轮询方法只使用有界等待接口() {
+        let source = include_str!("window_set.rs");
+        let start = source.find("pub fn poll_any_nonblocking").expect("应找到新增轮询方法");
+        let end = start + source[start..].find("/// 关闭一个窗口").expect("应找到方法末尾");
+        let body = &source[start..end];
+        assert!(body.contains("window.wait_event(timeout)"), "首窗应按传入超时等待");
+        assert!(body.contains("window.wait_event(Duration::ZERO)"), "其余窗口应零超时等待");
     }
 }

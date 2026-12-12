@@ -7,11 +7,13 @@ pub mod address_bar;
 pub mod bookmarks;
 pub mod find;
 pub mod script_runner;
+pub mod window_tasks;
 mod scrollbar_overlay;
 mod zoom;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use zl_css::BorderStyle;
 use zl_engine::Page;
@@ -19,11 +21,12 @@ use zl_geom::{Color, Edges, Rect};
 use zl_kernel::{resolve_url, Kernel, LoadError, LoadedDocument, NetworkContextId};
 use zl_paint::{draw_border, Canvas};
 use zl_platform::font::{FontLocator, SystemFontLocator, FONT_FAMILY_NAMES};
-use zl_platform::{Cursor, Event, Key, Window};
+use zl_platform::{Cursor, Event, Key, Window, WindowKey, WindowSet};
 use zl_text::{BitmapFont, PixelSink, SharedTextEngine, TextEngine};
 
 use crate::bookmarks::{bookmark_path, load_bookmarks, save_bookmarks, toggle_bookmark, Bookmark};
 use crate::find::{FindSnapshot, FindState};
+use crate::window_tasks::{TaskStrip, MAX_TASKS};
 
 // 字体的**发现**在平台层（`zl-platform::font`），字体的**加载与错误分类**在
 // 文本层（`zl-text::font`）。这里原样再导出，旧调用点
@@ -1098,6 +1101,9 @@ impl BrowserShell {
                 Key::Back | Key::Forward | Key::Reload | Key::HomePage => {}
                 // ① 已拦截六键；此处仅满足穷尽匹配，不可达但绝不 panic。
                 Key::Find | Key::Bookmark | Key::History | Key::ZoomIn | Key::ZoomOut | Key::ZoomReset => return ShellCommand::None,
+                // 窗口命令键：关窗在旧单窗口路径等价于退出；其余由多窗口循环前置处理。
+                Key::CloseWindow => return ShellCommand::Quit,
+                Key::NewWindow | Key::NextWindow | Key::SwitchWindow(_) => return ShellCommand::None,
             }
         }
         // ② 查找态与历史浮层态：互斥，查找优先。
@@ -1150,6 +1156,9 @@ impl BrowserShell {
             }
             // ① 已拦截六键；此处仅满足穷尽匹配，不可达但绝不 panic。
             Key::Find | Key::Bookmark | Key::History | Key::ZoomIn | Key::ZoomOut | Key::ZoomReset => ShellCommand::None,
+            // 窗口命令键：关窗在旧单窗口路径等价于退出；其余由多窗口循环前置处理。
+            Key::CloseWindow => ShellCommand::Quit,
+            Key::NewWindow | Key::NextWindow | Key::SwitchWindow(_) => ShellCommand::None,
         }
     }
 
@@ -1263,6 +1272,9 @@ impl BrowserShell {
             }
             // ① 已拦截六键；此处仅满足穷尽匹配。
             Key::Find | Key::Bookmark | Key::History | Key::ZoomIn | Key::ZoomOut | Key::ZoomReset => ShellCommand::None,
+            // 窗口命令键：关窗在旧单窗口路径等价于退出；其余由多窗口循环前置处理。
+            Key::CloseWindow => ShellCommand::Quit,
+            Key::NewWindow | Key::NextWindow | Key::SwitchWindow(_) => ShellCommand::None,
         }
     }
 
@@ -1323,6 +1335,9 @@ impl BrowserShell {
             }
             // ① 已拦截六键；此处仅满足穷尽匹配。
             Key::Find | Key::Bookmark | Key::History | Key::ZoomIn | Key::ZoomOut | Key::ZoomReset => ShellCommand::None,
+            // 窗口命令键：关窗在旧单窗口路径等价于退出；其余由多窗口循环前置处理。
+            Key::CloseWindow => ShellCommand::Quit,
+            Key::NewWindow | Key::NextWindow | Key::SwitchWindow(_) => ShellCommand::None,
         }
     }
 
@@ -2555,6 +2570,349 @@ pub fn run_window_at(
     run_window_at_with_opener(location, width, height, text, session, |title, w, h| {
         Window::open(title, w, h).map_err(|error| error.to_string())
     })
+}
+
+/// 单个窗口在循环里的专属状态：标识 + 完全自含的外壳 + 独立光标状态。
+struct WindowSlot {
+    /// 同时是窗口集合的键与任务条里的任务标识。
+    key: WindowKey,
+    /// 该窗口专属外壳：页面、历史、滚动、缩放、查找与指针全独立。
+    shell: BrowserShell,
+    /// 该窗口专属光标状态，不跨窗共享。
+    cursor: Cursor,
+}
+
+/// 多窗口轮询节流：8ms；只在有新事件或超时后返回，避免忙等。
+const MULTI_POLL_TIMEOUT: Duration = Duration::from_millis(8);
+
+/// 把指定槽的当前帧贴到它自己的窗口上（不改动标题）。
+fn present_slot(set: &mut WindowSet, slot: &mut WindowSlot, text: &dyn TextEngine) {
+    if let Some(window) = set.window_mut(slot.key) {
+        window.present(&slot.shell.render_with_overlays(text));
+    }
+}
+
+/// 重绘后更新标题并贴上最新一帧，口径与原单窗口循环一致。
+fn refresh_slot(set: &mut WindowSet, slot: &mut WindowSlot, text: &dyn TextEngine) {
+    if let Some(window) = set.window_mut(slot.key) {
+        let title = slot.shell.title();
+        window.set_title(&title);
+        window.present(&slot.shell.render_with_overlays(text));
+    }
+}
+
+/// 在来源外壳写中文状态栏，并把这一帧送到来源窗口。
+fn report_source(set: &mut WindowSet, slot: &mut WindowSlot, text: &dyn TextEngine, message: String) {
+    slot.shell.status = Some(message);
+    refresh_slot(set, slot, text);
+}
+
+/// 关闭一个窗口并同步集合、槽位与任务条三处状态；返回关闭后的当前任务。
+fn close_slot(
+    set: &mut WindowSet,
+    slots: &mut Vec<WindowSlot>,
+    tasks: &mut TaskStrip,
+    key: WindowKey,
+) -> Option<WindowKey> {
+    set.close(key);
+    tasks.close(key);
+    slots.retain(|slot| slot.key != key);
+    tasks.active()
+}
+
+/// 把首个外壳与窗口装配成循环需要的集合、槽位与任务条。
+fn first_window_state(window: Window, shell: BrowserShell) -> (WindowSet, Vec<WindowSlot>, TaskStrip) {
+    let mut set = WindowSet::new();
+    let key = set.attach(window);
+    let mut tasks = TaskStrip::new();
+    // 空任务条上的首个标识必然登记成功，并自动成为当前任务。
+    let _ = tasks.open(key);
+    let slots = vec![WindowSlot { key, shell, cursor: Cursor::Arrow }];
+    (set, slots, tasks)
+}
+
+/// 按来源位置与尺寸创建新窗口：先建外壳，再开窗与登记，最后贴首帧。
+///
+/// 任一环节失败都只写来源外壳的中文状态栏，不留下半个登记状态或窗口。
+fn open_new_window<F>(
+    set: &mut WindowSet,
+    slots: &mut Vec<WindowSlot>,
+    tasks: &mut TaskStrip,
+    source_index: usize,
+    text: &dyn TextEngine,
+    open_window: &F,
+) where
+    F: Fn(&str, u32, u32) -> Result<Window, String>,
+{
+    if tasks.len() >= MAX_TASKS {
+        report_source(set, &mut slots[source_index], text, format!("最多只能打开 {MAX_TASKS} 个窗口"));
+        return;
+    }
+    let source_key = slots[source_index].key;
+    let location = slots[source_index].shell.location().clone();
+    let (width, height) = set
+        .window(source_key)
+        .map(|window| window.client_size())
+        .unwrap_or((DEFAULT_WIDTH, content_height(DEFAULT_HEIGHT)));
+    let loaded = match &location {
+        Location::File(path) => BrowserShell::open(path, width, height, text),
+        // 每个窗口一份全新会话，页面与网络上下文不跨窗共享。
+        Location::Url(_) => BrowserShell::open_location(&location, width, height, text, Some(Session::new())),
+    };
+    let shell = match loaded {
+        Ok(shell) => shell,
+        Err(error) => {
+            report_source(set, &mut slots[source_index], text, format!("新窗口加载失败：{error}"));
+            return;
+        }
+    };
+    let window = match open_window(&shell.title(), width, height) {
+        Ok(window) => window,
+        Err(error) => {
+            report_source(set, &mut slots[source_index], text, format!("新窗口打开失败：{error}"));
+            return;
+        }
+    };
+    let key = set.attach(window);
+    if !tasks.open(key) {
+        set.close(key);
+        report_source(set, &mut slots[source_index], text, "新窗口登记失败".to_string());
+        return;
+    }
+    // 状态机只登记不夺焦点，成为当前窗口由这里显式完成。
+    tasks.focus(key);
+    slots.push(WindowSlot { key, shell, cursor: Cursor::Arrow });
+    if let Some(slot) = slots.last_mut() {
+        present_slot(set, slot, text);
+    }
+}
+
+/// 多窗口事件循环：按事件来源标识路由到对应槽，不按当前任务决定输入目标。
+///
+/// 一个窗口时事件-响应序列与原单窗口循环同构；多个窗口时由任务条承担切换。
+fn run_window_set_loop<F>(
+    mut set: WindowSet,
+    mut slots: Vec<WindowSlot>,
+    mut tasks: TaskStrip,
+    text: &dyn TextEngine,
+    open_window: F,
+) -> Result<(), String>
+where
+    F: Fn(&str, u32, u32) -> Result<Window, String>,
+{
+    for slot in slots.iter_mut() {
+        if let Some(window) = set.window_mut(slot.key) {
+            window.present(&slot.shell.render_with_overlays(text));
+        }
+    }
+    while !tasks.is_empty() {
+        let Some((key, event)) = set.poll_any_nonblocking(MULTI_POLL_TIMEOUT) else { continue; };
+        let Some(source_index) = slots.iter().position(|slot| slot.key == key) else { continue; };
+
+        // 四个命令键由循环前置拦截，不投递给外壳的普通键位处理。
+        if let Event::Key(command) = event {
+            match command {
+                Key::NewWindow => {
+                    open_new_window(&mut set, &mut slots, &mut tasks, source_index, text, &open_window);
+                    continue;
+                }
+                Key::CloseWindow => {
+                    let active = close_slot(&mut set, &mut slots, &mut tasks, key);
+                    if let Some(active_key) = active {
+                        if let Some(slot) = slots.iter_mut().find(|slot| slot.key == active_key) {
+                            present_slot(&mut set, slot, text);
+                        }
+                    }
+                    continue;
+                }
+                Key::NextWindow => {
+                    if let Some(target) = tasks.next() {
+                        if target != key {
+                            if let Some(slot) = slots.iter_mut().find(|slot| slot.key == target) {
+                                present_slot(&mut set, slot, text);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Key::SwitchWindow(number) => {
+                    if let Some(target) = tasks.nth(number as usize) {
+                        if target != key {
+                            if let Some(slot) = slots.iter_mut().find(|slot| slot.key == target) {
+                                present_slot(&mut set, slot, text);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        let mut repaint = false;
+        let mut should_close = false;
+        {
+            let slot = &mut slots[source_index];
+            match event {
+                Event::Resize { width, height } => {
+                    if width == 0 || height == 0 {
+                        continue;
+                    }
+                    slot.shell.resize(width, height, text);
+                    repaint = true;
+                }
+                Event::MouseWheel { delta } => repaint = slot.shell.wheel(delta),
+                Event::MouseMove { x, y } => {
+                    let dragging = slot.shell.scroll_drag.is_some();
+                    slot.shell.set_pointer(x, y);
+                    let cursor = if slot.shell.is_hand_cursor(x, y) { Cursor::Hand } else { Cursor::Arrow };
+                    if cursor != slot.cursor {
+                        if let Some(window) = set.window_mut(key) {
+                            window.set_cursor(cursor);
+                        }
+                        slot.cursor = cursor;
+                    }
+                    if dragging {
+                        repaint = slot.shell.drag_scroll(x, y);
+                    } else {
+                        continue;
+                    }
+                }
+                Event::MouseDown { x, y } => repaint = slot.shell.mouse_down(x, y, text),
+                Event::Key(normal) => match slot.shell.key(normal, text) {
+                    ShellCommand::Quit => should_close = true,
+                    ShellCommand::Repaint => repaint = true,
+                    ShellCommand::None => {}
+                },
+                Event::MouseUp { x, y } => repaint = slot.shell.mouse_up(x, y),
+            }
+        }
+        if repaint {
+            if let Some(slot) = slots.get_mut(source_index) {
+                refresh_slot(&mut set, slot, text);
+            }
+        }
+        if should_close {
+            let active = close_slot(&mut set, &mut slots, &mut tasks, key);
+            if let Some(active_key) = active {
+                if let Some(slot) = slots.iter_mut().find(|slot| slot.key == active_key) {
+                    present_slot(&mut set, slot, text);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 统一派发入口的可注入版本：构造首个外壳与窗口后交给多窗口循环。
+///
+/// 没有窗口能力时保持原有离屏降级语义；注入点供测试与自定义后端使用。
+#[allow(clippy::too_many_arguments)]
+pub fn run_windows_or_headless_with<F>(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    headless: bool,
+    out: Option<&Path>,
+    open_window: F,
+) -> Result<OpenOutcome, String>
+where
+    F: Fn(&str, u32, u32) -> Result<Window, String>,
+{
+    if headless {
+        let path = run_headless_at(location, width, height, text, session, out)?;
+        return Ok(OpenOutcome::Headless { path, reason: HeadlessReason::Explicit });
+    }
+    let (shell, window) =
+        shell_and_window_with(location, width, height, text, session, &open_window)?;
+    let window = match window {
+        Ok(window) => window,
+        // 打不开窗口不等于任务失败：同一张画布换个交付形态。
+        Err(_) => {
+            let path = save_shell_png(&shell, text, location, out)?;
+            return Ok(OpenOutcome::Headless { path, reason: HeadlessReason::NoDisplay });
+        }
+    };
+    let (set, slots, tasks) = first_window_state(window, shell);
+    run_window_set_loop(set, slots, tasks, text, open_window)?;
+    Ok(OpenOutcome::Window)
+}
+
+/// 生产入口：`Window::open` 失败时自动离屏渲染，成功时进入多窗口循环。
+pub fn run_windows_or_headless_at(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    headless: bool,
+    out: Option<&Path>,
+) -> Result<OpenOutcome, String> {
+    run_windows_or_headless_with(
+        location,
+        width,
+        height,
+        text,
+        session,
+        headless,
+        out,
+        |title, w, h| Window::open(title, w, h).map_err(|error| error.to_string()),
+    )
+}
+
+/// 脚本改写 DOM 后的多窗口派发入口；只换循环，页面与样式构造沿用既有函数。
+#[allow(clippy::too_many_arguments)]
+pub fn run_windows_page_or_headless(
+    page: Page,
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    headless: bool,
+    out: Option<&Path>,
+) -> Result<OpenOutcome, String> {
+    let shell = BrowserShell::from_page(page, location, width, height, session);
+    if headless {
+        let path = save_shell_png(&shell, text, location, out)?;
+        return Ok(OpenOutcome::Headless { path, reason: HeadlessReason::Explicit });
+    }
+    let window = match Window::open(&shell.title(), width, height) {
+        Ok(window) => window,
+        // 打不开窗口不等于任务失败：同一张画布换个交付形态。
+        Err(_) => {
+            let path = save_shell_png(&shell, text, location, out)?;
+            return Ok(OpenOutcome::Headless { path, reason: HeadlessReason::NoDisplay });
+        }
+    };
+    let (set, slots, tasks) = first_window_state(window, shell);
+    run_window_set_loop(set, slots, tasks, text, |title, w, h| {
+        Window::open(title, w, h).map_err(|error| error.to_string())
+    })?;
+    Ok(OpenOutcome::Window)
+}
+
+/// 显式多窗口入口：与旧的带 opener 窗口入口同构，但走多窗口循环。
+///
+/// 这里没有离屏降级：开窗失败原样透传错误。
+pub fn run_windows_at_with_opener<F>(
+    location: &Location,
+    width: u32,
+    height: u32,
+    text: &dyn TextEngine,
+    session: Option<Session>,
+    open_window: F,
+) -> Result<(), String>
+where
+    F: Fn(&str, u32, u32) -> Result<Window, String>,
+{
+    let (shell, window) =
+        shell_and_window_with(location, width, height, text, session, &open_window)?;
+    let window = window?;
+    let (set, slots, tasks) = first_window_state(window, shell);
+    run_window_set_loop(set, slots, tasks, text, open_window)
 }
 
 /// 窗口事件循环：事件分派沿用 M2，上屏画面统一走带叠加层的新绘制入口。

@@ -97,6 +97,14 @@ pub enum Key {
     ZoomOut,
     /// Ctrl+0：把缩放复位到 100%。
     ZoomReset,
+    /// Ctrl+T：新开一个独立窗口（由多窗口循环前置拦截）。
+    NewWindow,
+    /// Ctrl+W / 系统关闭按钮：关闭来源窗口；单窗口下等价于退出。
+    CloseWindow,
+    /// Ctrl+Tab：按创建顺序循环到下一个窗口。
+    NextWindow,
+    /// Alt+1..9：直达第 N 个窗口（1-based，N∈1..=9）。
+    SwitchWindow(u8),
 }
 
 /// 窗口事件。
