@@ -10,7 +10,7 @@ use zl_engine::{NodeId, Page, Viewport};
 use zl_geom::{Color, Rect};
 use zl_paint::Canvas;
 use zl_platform::Key;
-use zl_text::BitmapFont;
+use zl_text::{BitmapFont, PixelSink};
 use zhulong::{BrowserShell, Location, ShellCommand, TOOLBAR_HEIGHT};
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
@@ -339,4 +339,90 @@ fn 缩放态灰条命中与叠加同样按实际比例换算() {
     let (_, click_y) = logical_to_screen(bar.x + 5.0, bar.y + bar.height - 2.0);
     assert!(hovered.mouse_down(screen_x, click_y, &BitmapFont));
     assert!(hovered.page().container_scroll(node).1 > 0.0, "缩放态点击轨道应翻页");
+}
+
+/// 工程师接缝夹具：240×100、6 段 31px、交替下边框与不同上边框宽度。
+fn seam_html() -> String {
+    let mut rows = String::new();
+    for index in 0..6 {
+        let bottom = if index % 2 == 0 { "red" } else { "blue" };
+        let top = if index % 3 == 0 { 2 } else { 1 };
+        rows.push_str(&format!(
+            "<div style='height:31px;border-top:{top}px solid green;border-bottom:1px solid {bottom}'>段{index}</div>"
+        ));
+    }
+    format!("<body style='margin:0'>{rows}</body>")
+}
+
+fn first_diff(a: &[u8], b: &[u8], width: usize) -> String {
+    for index in (0..a.len()).step_by(4) {
+        if a[index..index + 4] != b[index..index + 4] {
+            return format!(
+                "首差 ({}, {})：{:?} vs {:?}",
+                (index / 4) % width,
+                (index / 4) / width,
+                &a[index..index + 4],
+                &b[index..index + 4]
+            );
+        }
+    }
+    String::new()
+}
+
+#[test]
+fn 整数接缝多档增量与全新全量逐字节相等() {
+    let html = seam_html();
+    let page = Page::load(html.as_bytes(), Viewport { width: 240.0, height: 100.0 }, &BitmapFont);
+    let mut canvas = Canvas::new(240, 100);
+    canvas.fill(Color::WHITE);
+    page.paint(&mut canvas, (0.0, 0.0), &BitmapFont, Color::WHITE);
+    let mut previous = 0.0_f32;
+    for dy in [1.0_f32, 3.0, 7.0, 11.0, 20.0, 23.0, 31.0] {
+        let dirty = page.set_scroll(&mut canvas, (0.0, dy), (0.0, previous), &BitmapFont, Color::WHITE);
+        assert!(dirty.width > 0.0 && dirty.height > 0.0, "整数档 {dy} 应走局部快路径");
+        let oracle_page = Page::load(html.as_bytes(), Viewport { width: 240.0, height: 100.0 }, &BitmapFont);
+        let mut oracle = Canvas::new(240, 100);
+        oracle.fill(Color::WHITE);
+        oracle_page.paint(&mut oracle, (0.0, dy), &BitmapFont, Color::WHITE);
+        let (got, want) = (canvas.rgba8(), oracle.rgba8());
+        assert_eq!(got, want, "整数档 {dy} 增量与全量应逐字节相等；{}", first_diff(&got, &want, 240));
+        previous = dy;
+    }
+}
+
+#[test]
+fn 窄脏区局部重绘不得越界写入() {
+    let page = Page::load(seam_html().as_bytes(), Viewport { width: 240.0, height: 100.0 }, &BitmapFont);
+    let mut canvas = Canvas::new(240, 100);
+    canvas.fill(Color::WHITE);
+    page.paint(&mut canvas, (0.0, 0.0), &BitmapFont, Color::WHITE);
+    let before = canvas.rgba8();
+    let region = Rect::new(0.0, 30.0, 240.0, 5.0);
+    canvas.fill_rect(region.x, region.y, region.width, region.height, Color::WHITE);
+    page.repaint_region(&mut canvas, (0.0, 13.0), &BitmapFont, Color::WHITE, region);
+    let after = canvas.rgba8();
+    for y in 0..100usize {
+        for x in 0..240usize {
+            if (30..35).contains(&y) {
+                continue;
+            }
+            let index = (y * 240 + x) * 4;
+            assert_eq!(
+                after[index..index + 4],
+                before[index..index + 4],
+                "脏区外像素 ({x},{y}) 被改写"
+            );
+        }
+    }
+}
+
+#[test]
+fn 全量边框路径两次绘制逐字节相同() {
+    let html = seam_html();
+    let page = Page::load(html.as_bytes(), Viewport { width: 240.0, height: 100.0 }, &BitmapFont);
+    let mut first = Canvas::new(240, 100);
+    let mut second = Canvas::new(240, 100);
+    page.paint(&mut first, (0.0, 17.0), &BitmapFont, Color::WHITE);
+    page.paint(&mut second, (0.0, 17.0), &BitmapFont, Color::WHITE);
+    assert_eq!(first.rgba8(), second.rgba8(), "全量 region=None 路径保持确定性");
 }

@@ -245,17 +245,53 @@ pub fn draw_border(canvas: &mut Canvas, rect: Rect, width: Edges<f32>, style: Ed
 }
 
 /// 沿一条边按「实段 / 空段」交替绘制。
-fn dashed(canvas: &mut Canvas, r: Rect, horizontal: bool, on: f32, off: f32, color: Color) {
+///
+/// 接收 `&mut dyn PixelSink` 是为了让增量路径把每一段实线裁到脏区，同时虚线相位
+/// 仍在**未裁剪的完整边条**上递推；全量路径传入 `&mut Canvas` 自动强转，源码与字节不变。
+fn dashed(sink: &mut dyn PixelSink, r: Rect, horizontal: bool, on: f32, off: f32, color: Color) {
     let (start, end, cross, thickness) = if horizontal { (r.x, r.right(), r.y, r.height) } else { (r.y, r.bottom(), r.x, r.width) };
     let mut s = start;
     while s < end {
         let e = (s + on).min(end);
         if horizontal {
-            canvas.fill_rect(s, cross, e - s, thickness, color);
+            sink.fill_rect(s, cross, e - s, thickness, color);
         } else {
-            canvas.fill_rect(cross, s, thickness, e - s, color);
+            sink.fill_rect(cross, s, thickness, e - s, color);
         }
         s = e + off;
+    }
+}
+
+/// 增量脏区专用边框绘制：几何取**未被 region 裁剪**的边框盒，落笔裁到脏区。
+///
+/// 公开 [`draw_border`] 的签名与函数体逐字不动；全量 `region=None` 仍调用它。
+/// 这里用 `ClippedSink` 裁每一条边，避免 `border_rects` 以脏区截断后的矩形反推
+/// 下边框位置，从而根治整数滚动时视口末行 1px 的接缝。
+fn draw_border_region(
+    canvas: &mut Canvas,
+    rect: Rect,
+    region: Rect,
+    width: Edges<f32>,
+    style: Edges<BorderStyle>,
+    color: Edges<Color>,
+) {
+    let rects = border_rects(rect, width);
+    let widths = [width.top, width.right, width.bottom, width.left];
+    let styles = [style.top, style.right, style.bottom, style.left];
+    let colors = [color.top, color.right, color.bottom, color.left];
+    let mut sink = ClippedSink { canvas, clip: region };
+    for i in 0..4 {
+        let (w, c) = (widths[i], colors[i]);
+        if w <= 0.0 || c.is_transparent() || matches!(styles[i], BorderStyle::None) {
+            continue;
+        }
+        let r = rects[i];
+        let horizontal = i == 0 || i == 2;
+        match styles[i] {
+            BorderStyle::Dashed => dashed(&mut sink, r, horizontal, 3.0 * w, 3.0 * w, c),
+            BorderStyle::Dotted => dashed(&mut sink, r, horizontal, w, w, c),
+            _ => sink.fill_rect(r.x, r.y, r.width, r.height, c),
+        }
     }
 }
 
@@ -418,16 +454,20 @@ fn paint_fragment(
         }
         return;
     }
-    let paint_rect = intersect_rect(rect, own_clip.unwrap_or(rect));
+    // box_rect 是未与脏区相交的边框盒；全量路径下 paint_rect 与它数值恒等。
+    let box_rect = intersect_rect(rect, own_clip.unwrap_or(rect));
     let paint_rect = match region {
-        Some(r) => intersect_rect(paint_rect, r),
-        None => paint_rect,
+        Some(r) => intersect_rect(box_rect, r),
+        None => box_rect,
     };
     if in_region && paint_rect.width > 0.0 && paint_rect.height > 0.0 {
         if !frag.style.background.is_transparent() {
             canvas.fill_rect(paint_rect.x, paint_rect.y, paint_rect.width, paint_rect.height, frag.style.background);
         }
-        draw_border(canvas, paint_rect, frag.border, frag.style.border_style, frag.style.border_color);
+        match region {
+            None => draw_border(canvas, paint_rect, frag.border, frag.style.border_style, frag.style.border_color),
+            Some(r) => draw_border_region(canvas, box_rect, r, frag.border, frag.style.border_style, frag.style.border_color),
+        }
     }
 
     // 只有可滚容器命中偏移表时才换算子层坐标；clip 同步进入子层坐标系（D-70）。
