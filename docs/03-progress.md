@@ -6,10 +6,10 @@
 | 项 | 值 |
 | --- | --- |
 | 快照日期 | 2026-12-12 |
-| 当前 HEAD | 批次 1 grid 布局结项（工程师 `78dd505` → 自测/X-1 更正 `0ebfb09` → QA Round1 `c2aae1e` → P0 修复 `2833cfe` → QA Round2 扩散 `22acd60` → PRD/设计 `36c13a1` → 文档快照收尾）；见 `git log -1` |
-| 远程 | `origin/main` 原同步至 `ba42ac8`（分发版验证收尾，基线 2461）；本次收尾将 grid 布局 6 个提交 + 文档快照整体推送同步 |
-| 全量测试基线 | **2516 通过 / 0 失败 / 6 忽略**（2026-12-12 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测、退出码 0，遍历全部 `test result:` 行求和、零失败行、忽略项不增；内核渲染缺口终态 2461 → grid 工程师自测 +16 = 2477 → QA Round1 29 例 = 2506 → QA Round2 扩散 10 例 = 2516；主理人在最终 HEAD 独立复跑 EXIT=0，与 QA 全量日志 `qa_yan_g6_r2_baseline.log` 一致） |
-| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强全部完成**（CSS 布局补齐 / GUI 消费增量 API / 字体文本质量 / 浏览器实用小功能，均 QA `ROUTE: NoOne`）；**内核渲染/解析缺口补齐完成**（表格 auto 列宽 + border-collapse + 1px 接缝小数滚动修复，QA 自造 17 例 `ROUTE: NoOne`）；**批次 1 grid 布局完成**（Display 末尾追加 Grid/InlineGrid + 显式 px/%/fr/auto 轨道 + gap + 自动/显式放置 + 增量安全门；QA Round1 抓 1 个真 P0「fr/auto 混合收缩固定轨」→ 修复 → Round2 10 例扩散全绿，`ROUTE: NoOne`）；剩余批次（缩放/滚动条拖动/多窗口/X11、CLI 脚本 DOM 回灌、M7/M8 遗留、R31/N21 真机）按用户裁定继续；滚动条滑块拖动 / 整数滚动 1px 接缝（P2 既存）仍待单独立项；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
+| 当前 HEAD | 批次 2 缩放/滚动条/接缝根治结项（工程师 `a069c10`~`808c9b4` → QA 自造 `6ea6abc`/`466a1f9`/`4ef99fa` → 三档运行时拖动 `732abd0` → PRD/设计 `97d43c6` → 文档快照收尾）；见 `git log -1` |
+| 远程 | `origin/main` 原同步至 `36fff6f`（批次 1 grid 结项，基线 2516）；本次收尾将批次 2 的 8 个提交 + 文档快照整体推送同步 |
+| 全量测试基线 | **2558 通过 / 0 失败 / 6 忽略**（2026-12-12 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测、退出码 0，遍历全部 `test result:` 行求和、零失败行、忽略项不增；grid 终态 2516 → 批次 2 工程师自测 +13 = 2529 → QA 25 例 = 2554 → 三档运行时拖动 4 例 = 2558；主理人在最终 HEAD 独立复跑 EXIT=0，与 QA 全量日志 `qa_yan_g7_r2_full_baseline.txt` 一致） |
+| 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强全部完成**（CSS 布局补齐 / GUI 消费增量 API / 字体文本质量 / 浏览器实用小功能，均 QA `ROUTE: NoOne`）；**内核渲染/解析缺口补齐完成**（表格 auto 列宽 + border-collapse + 1px 接缝小数滚动修复，QA 自造 17 例 `ROUTE: NoOne`）；**批次 1 grid 布局完成**（Display 末尾追加 Grid/InlineGrid + 显式 px/%/fr/auto 轨道 + gap + 自动/显式放置 + 增量安全门；QA Round1 抓 1 个真 P0「fr/auto 混合收缩固定轨」→ 修复 → Round2 10 例扩散全绿，`ROUTE: NoOne`）；**批次 2 缩放/滚动条/接缝根治完成**（Ctrl+±/0 外壳层位图缩放 + 交互态滑块拖动 + 整数滚动接缝根治，G5 绘制层零 diff 承诺书面解禁仅限增量 region 分支；QA 25 例 + 三档运行时拖动 4 例 `ROUTE: NoOne`）；剩余批次（多窗口/X11、CLI 脚本 DOM 回灌、M7/M8 遗留、R31/N21 真机）按用户裁定继续；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
 | 依赖 | 30 个自有 crate + **用户批准的两枚第三方闭包**：`wasmi = "=0.32.3"`（仅 `zl-wasm`）与 **`boa_engine = "=0.22.0"`（仅 `zl-js-boa`，U-M6B-1）**；`Cargo.lock` 里 `source =` 157 行，逐包核验全部落在 wasmi ∪ boa 双闭包内（D-44/D-45 判定口径；QA 用自写解析器独立核对 + 假包负例拦截实证） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（25 处 `// SAFETY:`，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；M7/M8/M6B 新增 crate 全部 `forbid(unsafe_code)`（含 `zl-js-boa`，宿主回调走 D-46 零 unsafe 桥接） |
 
@@ -352,12 +352,24 @@
 | 基线守门 | **2516/0/6**（2461 → +16 自测 → +29 QA Round1 → +10 QA Round2）；11 张 PNG 逐字节零变化（前后 sha256 清单 diff 空、`render_regression` + `qa_l1_table_snapshot` 各 1/1、未设 UPDATE_SNAPSHOTS）；Cargo.lock diff 0 / `source =` 157；SAFETY 25/14；`Display` 既有 6 变体、`FragmentKind` 7 变体、`to_json` 38 键、UA/DOM/block/flex/table/float/positioned/overflow/paint 全仓 diff=0；其它六批次零夹带 |
 | 经验 | 工程师自判「设计伪代码有误、我按正确语义实现」必须由 QA 用独立 oracle 复算证伪——本次 3 处偏离 2 对 1 错，错的正是最复杂的 fr/auto，且工程师自测因 auto 列为空（measured=0）恰好掩盖了 bug。**自测全绿不等于语义正确，oracle 必须覆盖非零内容边界** |
 
+## 批次 2 缩放/滚动条/接缝根治落地实测（2026-12-12，QA `ROUTE: NoOne`）
+
+| 项 | 实测值 |
+| --- | --- |
+| 文档 | `docs/29-scale-scroll-prd.md`（U-G7-1~12、C1–C10）、`docs/30-scale-scroll-design.md`（约 810 行，D-168~D-184、坐标换算、C8 护栏边界） |
+| 范围 | ①缩放：Ctrl+±/0，外壳层逻辑视口重排 + 离屏最近邻重采样 + 命中坐标反算，内核字号/布局/命中/脏区零改，默认 1.0 走原路径，CLI/PNG 不感知；②滚动条：静态灰条零变化，滑块与拖动只在交互叠加层；③整数滚动接缝根治：改绘制层增量 region 分支 |
+| 提交链 | 工程师 `a069c10`（契约）→ `6fb8bcb`（缩放）→ `cb15e3a`（滚动条）→ `808c9b4`（接缝）；QA `6ea6abc`/`466a1f9`/`4ef99fa`（25 例）+ `732abd0`（三档运行时拖动 4 例）；PRD/设计 `97d43c6` |
+| **护栏变更登记** | **书面解禁 G5「绘制层零 diff」承诺**，仅限 `zl-paint` 增量 region 分支：新增私有 `draw_border_region`（未裁盒算边框几何 + ClippedSink 裁落笔到脏区）、`dashed` 参数改 `&mut dyn PixelSink` 在未裁边递推保相位；`draw_border` 公开函数/函数体、`border_rects`、`intersect_rect`、ClippedSink、滚动条占位、**全量 region=None 路径逐字不动**。QA diff 仅 2 hunk（dashed 类型 + 新增函数；paint_fragment region 分支），全量指纹与 36fff6f 一致 |
+| 主理人裁定与自我纠错 | C1 位图重采样、C2 范围 0.5–2.0、C5 静态零变化、C6 Cursor 保持 Arrow、C8 解禁、C9 最近邻、C10 跨导航保持、Y-1 滚轮 delta/s。**裁定 2（拖动量纲）过程中主理人连续两次判断失误**：先误判 `set_pointer`（pub）可驱动拖动（QA 运行时探针 `set_pointer=0` 后滚动量仍 0，证明拖动由 `run_window_loop@2584` 的 MouseMove 分支显式调用，`set_pointer` 只更新悬停）；再写错期望公式（漏 `max/travel` 滑块传动比，实为 `Δscroll = Δpx × ry × max/travel`）。两次均由 QA 运行时探针与源码实读纠正。最终批准仅追加 `#[cfg(test)] mod qa_yan_g7_drag_runtime`（180 行 0 删除，生产代码/公开 API/行为零改）三档直调私有 `drag_scroll`，以**滑块屏幕位移严格等于指针位移**为「跟随」判据 |
+| 基线守门 | **2558/0/6**（2516 → +13 自测 → +25 QA → +4 运行时拖动）；11 张 PNG SHA256 diff 空；5 处灰条断言全绿（qa_l1_scroll 9/9、qa_indep_scroll 9/9、qa_g2_independent 19/19、qa_g2_incremental 10/10、qa_m2_shell 20/20）；Cargo.lock diff 0 / source=157；SAFETY 25/14；Key 24 / Event 6 / Cursor 2 / Display 8 / to_json 38 / TimelineKind 11 零漂移；窗口循环 `render_with_overlays` 2 次 / `render_incremental` 0 次保持；其它五批次零夹带 |
+| 经验 | **主理人的判据本身也必须接受实测检验**——本轮我两下指令两次错（可达性看漏函数体、期望公式传动比漏项），若 QA 照错判据写测试会制造假 P0。独立对抗不只验实现，也验派单者的判据；QA 用运行时探针 + 源码实读纠正主理人，是正确的证伪。裁定 2 最终靠 `#[cfg(test)]` 模块直调私有路径拿到真运行时证据，而非静态断言 + 数值 oracle |
+
 ## 下一步建议
 
 > 用户 2026-12-12 裁定：剩余缺口**全部做**。按七批次串行推进，每批走完整 SOP（PM → 架构 → 工程师 → QA 独立对抗 → 文档推送），既有 10 页 PNG 逐字节零变化的原则保持（新能力只在显式声明/触发时生效）。
 
 1. **批次 1 grid 布局**（已完成，见上表）：Display 末尾追加 Grid/InlineGrid + 显式轨道 + 自动/显式放置 + 增量安全门；QA 2 轮 `ROUTE: NoOne`（Round1 抓 1 真 P0 已修）。
-2. **批次 2 缩放 + 滚动条拖动 + 整数滚动接缝根治**（进行中）：Ctrl+±/0 缩放（默认 1.0 不影响既有渲染）、滚动条滑块与拖动、整数绝对滚动量 1px 接缝根治（改 `paint_fragment`/`border_rects` 脏区换算）。滚动条静态绘制若必然改 `m2-overflow.png` 需单独裁定，不偷偷改基线。
+2. **批次 2 缩放 + 滚动条拖动 + 整数滚动接缝根治**（已完成，见上表）：外壳层位图缩放（默认 1.0 逐字节走原路径）、交互态滑块拖动（静态帧零变化）、整数接缝根治（G5 书面解禁仅限增量 region 分支）；QA 25 例 + 三档运行时拖动 4 例 `ROUTE: NoOne`。
 3. **批次 3 多窗口与任务切换**：重写 GUI 事件循环消费 `WindowSet`，Ctrl+T 新窗口/任务切换。
 4. **批次 4 X11 窗口后端**：条件编译新增平台后端；本机 Windows 无 X11 开发库，只能静态/单元验证，真机验证登记环境缺口。
 5. **批次 5 脚本链路**：CLI 脚本 DOM 回灌（消除 R-8 观察）、M6B 外部脚本 `src` 真实加载（M6-20-e）。

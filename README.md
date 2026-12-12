@@ -70,7 +70,7 @@ target/release/zhulong kb migrate <命名空间>
 运行测试：`cargo test --workspace --offline`（含 6 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手等）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 2516 通过 / 0 失败 / 6 忽略（2026-12-12 批次 1 grid 布局结项实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 2558 通过 / 0 失败 / 6 忽略（2026-12-12 批次 2 缩放/滚动条/接缝根治结项实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -82,6 +82,7 @@ target/release/zhulong kb migrate <命名空间>
 - 快捷键：`Alt+←/→` 后退/前进、`F5` 刷新、`Alt+Home` 首页；`↑↓` 滚动、`PgUp/PgDn` 翻页、
   `Home/End` 到顶/底、`Esc` 退出（在查找态或历史浮层里只关闭浮层，不退出程序）。
 - 快捷键（第四组）：`Ctrl+F` 页面内查找（再按一次跳到下一命中）、`Ctrl+D` 收藏/取消收藏当前页（落在本机数据目录）、`Ctrl+H` 打开/关闭历史浮层（`↑↓` 选择、`Enter` 跳转、`Esc` 关闭，也可点击条目直达）。
+- 缩放与滚动条：`Ctrl+ +` / `Ctrl+-` 放大/缩小（0.5–2.0，步进 0.1）、`Ctrl+0` 复位 100%，状态栏显示当前百分比且跨导航保持；缩放走外壳层画布重采样，命令行渲染与 PNG 快照不受影响。滚动条在鼠标悬停/拖动时显示可拖动滑块，点击轨道翻页（静态截图仍是灰条占位）。
 - 点击网页中的本地链接会压入历史栈（最多 100 条）。窗口都带网络会话：页面里的 `http(s)` 链接可以直接点开，地址栏也能直接输网址。
 - 地址栏按「浏览器」口径解析：`www.baidu.com`、`example.com/a?b=1` 这类没写协议的输入会补 `https://`；真实存在的文件路径、盘符路径、`demo.html` 这种文件名仍按本地文件打开。命令行 `zhulong open` 的口径不变（没协议就是文件）。
 - 鼠标悬停在按钮或链接上会变成手形指针。`zhulong open` 不带文件名时打开中文首页。
@@ -373,6 +374,9 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
   - **grid 布局**（批次 1，2026-12-12）：`display:grid`/`inline-grid` 新车、显式 px/%/fr/auto
     轨道 + `gap` + 自动/显式放置 + 增量安全门；QA 2 轮 `ROUTE: NoOne`（Round1 抓 1 真 P0 已修）；
     11 张 PNG 逐字节零变化，全量 2516 / 0 / 6
+  - **缩放/滚动条/接缝根治**（批次 2，2026-12-12）：Ctrl+±/0 外壳层位图缩放（默认 1.0 走原路径）、
+    交互态滑块拖动（静态帧零变化）、整数滚动 1px 接缝根治（G5 绘制层零 diff 书面解禁仅限增量 region 分支）；
+    QA 25 例 + 三档运行时拖动 4 例 `ROUTE: NoOne`；11 张 PNG 逐字节零变化，全量 2558 / 0 / 6
 - **M3 网络**（已完成，2026-11-28）：HTTP/1.1 客户端、URL 解析与编码、GB18030/GBK 解码、
   网络上下文与内核接入、CFF 字体、SChannel TLS 后端、headless 降级、跨平台护栏；
   批次 A/B/C 全部交付，基线 1071 / 0 / 3，HTTPS 生产接线与握手残帧修复同日完成。
