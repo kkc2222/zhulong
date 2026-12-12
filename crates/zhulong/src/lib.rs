@@ -767,7 +767,12 @@ impl BrowserShell {
         self.scroll_hover = None;
         self.scroll_drag = None;
         if percent != self.zoom_percent {
+            let returning_to_default = percent == 100 && !self.zoom_is_default();
             self.zoom_percent = percent;
+            // 回到默认口径时重新记账，保证与从未缩放的同状态 shell 统计逐字段相同。
+            if returning_to_default {
+                self.stats = PaintStats::default();
+            }
             let (width, height) = self.logical_viewport();
             self.page.set_viewport(viewport(width, height), text);
             self.scroll = self.page.clamp_scroll(self.scroll);
@@ -917,18 +922,20 @@ impl BrowserShell {
     ///
     /// 容器滚到头再继续滚时把余量交给页面（浏览器的链式滚动），不会「卡死」。
     pub fn wheel(&mut self, delta: i32) -> bool {
-        if self.pointer.1 >= TOOLBAR_HEIGHT as f32 {
-            let page_y = self.pointer.1 - TOOLBAR_HEIGHT as f32;
-            if let Some(node) = self.page.scrollable_container_at(self.pointer.0, page_y, self.scroll) {
+        let (page_x, page_y) = self.screen_to_logical(self.pointer.0, self.pointer.1);
+        // 缩放态按 PRD C4 默认口径把物理滚轮量换算成逻辑像素；默认态逐字为原值。
+        let step = if self.zoom_is_default() { delta as f32 } else { delta as f32 / self.zoom() };
+        if page_y >= 0.0 {
+            if let Some(node) = self.page.scrollable_container_at(page_x, page_y, self.scroll) {
                 // 滚轮约定「向上为正」，容器偏移「向下为正」，两套符号在这里对一次（D-67）。
                 let (x, y) = self.page.container_scroll(node);
-                if self.page.set_container_scroll(node, (x, y - delta as f32)) {
+                if self.page.set_container_scroll(node, (x, y - step)) {
                     return true;
                 }
             }
         }
         let previous = self.scroll;
-        self.scroll.1 -= delta as f32;
+        self.scroll.1 -= step;
         self.scroll = self.page.clamp_scroll(self.scroll);
         // 判定「是否真的动了」必须跟滚动前的值比：拿夹取后的值跟自己比永远是 false，
         // 窗口就不会重绘（旧实现的滚轮等于失效）。
@@ -1389,7 +1396,8 @@ impl BrowserShell {
             }
             return true;
         }
-        let href = self.page.link_at(x, y - TOOLBAR_HEIGHT as f32, self.scroll);
+        let (logical_x, logical_y) = self.screen_to_logical(x, y);
+        let href = self.page.link_at(logical_x, logical_y, self.scroll);
         let Some(href) = href else {
             return blurred;
         };
@@ -1418,7 +1426,8 @@ impl BrowserShell {
         if y < TOOLBAR_HEIGHT as f32 {
             return false;
         }
-        self.page.link_at(x, y - TOOLBAR_HEIGHT as f32, self.scroll).is_some()
+        let (logical_x, logical_y) = self.screen_to_logical(x, y);
+        self.page.link_at(logical_x, logical_y, self.scroll).is_some()
     }
 
     /// 打开新页面并压入历史栈（最多 100 条）。
@@ -1483,6 +1492,41 @@ impl BrowserShell {
     pub fn home(&mut self, text: &dyn TextEngine) {
         let home = Location::File(default_home());
         self.navigate_to(&home, text, true);
+    }
+
+    /// 基础帧：默认态走冻结增量入口；缩放态走全量离屏重采样，不碰持久内容画布。
+    fn base_frame(&mut self, text: &dyn TextEngine) -> Canvas {
+        if self.zoom_is_default() {
+            self.render_incremental(text)
+        } else {
+            self.render_scaled_full(text)
+        }
+    }
+
+    /// 缩放态专用：逻辑视口全量绘制 → 最近邻重采样 → 原生工具栏合成。
+    ///
+    /// 缩放态不写 `self.content`、不跑增量、不换算脏区；回到 1.0 时由
+    /// [`BrowserShell::apply_zoom`] 丢弃旧画布并强制重建，保证逐字节回到原路径。
+    fn render_scaled_full(&mut self, text: &dyn TextEngine) -> Canvas {
+        let (logical_w, logical_h) = self.logical_viewport();
+        let mut offscreen = Canvas::new(logical_w as usize, logical_h as usize);
+        self.page.paint(&mut offscreen, self.scroll, text, BACKGROUND);
+        let content_h = content_height(self.height);
+        let content = zoom::resample_nearest(&offscreen, self.width as usize, content_h as usize);
+        self.stats.full_paints += 1;
+        self.stats.last_dirty = Rect::new(0.0, 0.0, self.width as f32, content_h as f32);
+        self.stats.last_path = "full_zoom";
+        Self::compose_frame(
+            &content,
+            &self.page,
+            &self.path,
+            self.width,
+            self.height,
+            text,
+            self.status.as_deref(),
+            self.history_flags(),
+            self.editor.as_ref(),
+        )
     }
 
     /// 把工具栏与网页内容合成一张完整画布，方便窗口上屏与截图复用。
@@ -1704,7 +1748,7 @@ impl BrowserShell {
             self.refresh_find_status();
             self.find_generation = self.paint_generation;
         }
-        let mut frame = self.render_incremental(text);
+        let mut frame = self.base_frame(text);
         if self.find.is_none() && self.history_overlay.is_none() {
             return frame;
         }
@@ -1718,7 +1762,13 @@ impl BrowserShell {
         if let Some(state) = self.find.as_ref() {
             let current = state.current();
             for (index, hit) in state.matches().iter().enumerate() {
-                let window_rect = hit.rect.translate(-self.scroll.0, TOOLBAR_HEIGHT as f32 - self.scroll.1);
+                // 默认态保留原表达式的加法次序；缩放态走同一套实际比例换算。
+                let window_rect = if self.zoom_is_default() {
+                    hit.rect.translate(-self.scroll.0, TOOLBAR_HEIGHT as f32 - self.scroll.1)
+                } else {
+                    let logical = hit.rect.translate(-self.scroll.0, -self.scroll.1);
+                    self.logical_rect_to_screen(logical)
+                };
                 let visible = clip_to(window_rect, viewport);
                 if visible.width <= 0.0 || visible.height <= 0.0 {
                     continue;
