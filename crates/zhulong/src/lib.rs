@@ -2709,3 +2709,183 @@ mod tests {
         assert_eq!(shell.page().container_scroll(node).1, released, "释放后拖动不再生效");
     }
 }
+
+/// QA 自造运行时拖动回归（批次 2 / 裁定 2 的运行时证据）。
+///
+/// 架构事实：拖动步由 `run_window_loop` 的 `MouseMove` 分支显式调用 `drag_scroll`
+/// （见本文件 2584 行），`set_pointer` 只更新指针与悬停、不推进拖动；真实 GUI 窗口
+/// 循环是唯一事件入口，这不是可达性缺口。因此本模块在 crate 内直调私有方法，
+/// 与窗口循环该步等价，不需新增任何公开接口或改变生产代码。
+#[cfg(test)]
+mod qa_yan_g7_drag_runtime {
+    use super::*;
+
+    /// 自造夹具：可滚容器 + 铺满内容且延伸到灰条下方的链接；窗口尺寸异于工程师样例。
+    const W: u32 = 360;
+    const H: u32 = 420;
+    const DRAG_HTML: &str = r#"<html><body style="margin:0">
+<style>
+  #qaBox { width: 96px; height: 64px; overflow: auto; border: 1px solid #2b3c4d; }
+</style>
+<div id="qaBox"><div style="height:520px">
+  <a href="qa-drag-target.html" style="display:block;width:200px;height:300px">烛龙拖动靶标覆盖测试烛龙拖动靶标覆盖测试烛龙拖动靶标覆盖测试烛龙拖动靶标覆盖测试烛龙拖动靶标覆盖测试烛龙拖动靶标覆盖测试烛龙拖动靶标覆盖测试烛龙拖动靶标覆盖测试</a>
+</div></div>
+<div style="height:800px">尾部</div>
+</body></html>"#;
+
+    fn content_h() -> u32 {
+        H - TOOLBAR_HEIGHT
+    }
+
+    fn shell_at(percent: u16) -> BrowserShell {
+        let page = zl_engine::Page::load(
+            DRAG_HTML.as_bytes(),
+            zl_engine::Viewport { width: W as f32, height: content_h() as f32 },
+            &BitmapFont,
+        );
+        let mut shell = BrowserShell::from_page(
+            page,
+            &Location::File(PathBuf::from("qa-yan-g7-drag.html")),
+            W,
+            H,
+            None,
+        );
+        while ((shell.zoom() * 100.0).round() as u16) < percent {
+            assert_eq!(shell.key(Key::ZoomIn, &BitmapFont), ShellCommand::Repaint);
+        }
+        assert_eq!((shell.zoom() * 100.0).round() as u16, percent);
+        shell
+    }
+
+    /// 实际物理/逻辑比例；缩放态含 floor 误差，100% 档恒为 1。
+    fn ratios(shell: &BrowserShell) -> (f32, f32) {
+        let s = shell.zoom();
+        let lw = ((W as f32 / s).floor() as usize).max(1);
+        let lh = ((content_h() as f32 / s).floor() as usize).max(1);
+        (lw as f32 / W as f32, lh as f32 / content_h() as f32)
+    }
+
+    /// 三档运行时拖动：滑块屏幕位移必须严格等于指针物理位移（裁定 2 行为判据）。
+    #[test]
+    fn 三档运行时拖动滑块严格跟随指针() {
+        for percent in [100u16, 150, 200] {
+            let mut shell = shell_at(percent);
+            let (rx, ry) = ratios(&shell);
+            let (node, bar) = shell.page().scrollbar_rects(shell.scroll())
+                .into_iter().next().expect("自造夹具应有灰条");
+            let max_scroll = shell.page().scroll_range(node).1 .1;
+            let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, 0.0);
+            let travel = bar.height - thumb.height;
+            assert!(max_scroll > 0.0 && travel > 0.0, "{percent}% 档应有可拖范围");
+
+            let screen_x = (bar.x + 5.0) / rx - 0.5;
+            let screen_y = TOOLBAR_HEIGHT as f32 + (thumb.y + thumb.height * 0.5) / ry - 0.5;
+            let before_path = shell.path().to_path_buf();
+
+            // ① 按下滑块只进入拖动状态，不滚动、不导航。
+            assert!(shell.mouse_down(screen_x, screen_y, &BitmapFont), "{percent}% 档应命中滑块");
+            assert!(shell.scroll_drag.is_some(), "{percent}% 档按下应进入拖动");
+            assert_eq!(shell.page().container_scroll(node).1, 0.0, "{percent}% 档按下不得滚动");
+            assert_eq!(shell.path(), before_path, "{percent}% 档按下不得导航");
+
+            // ② 拖动物理 40px：容器滚动量按实现量纲 Δscroll = Δpx × ry × max/travel；
+            // 真正的行为判据是滑块屏幕位移 == 指针物理位移（除法实现会跑得更快）。
+            let physical = 40.0_f32;
+            assert!(shell.drag_scroll(screen_x, screen_y + physical), "{percent}% 档拖动应生效");
+            let moved = shell.page().container_scroll(node).1;
+            let wanted_scroll = physical * ry * max_scroll / travel;
+            assert!(
+                (moved - wanted_scroll).abs() < 0.01,
+                "{percent}% 档滚动量应为 {wanted_scroll}，实际 {moved}"
+            );
+            let moved_thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, moved);
+            let thumb_top_before = TOOLBAR_HEIGHT as f32 + thumb.y / ry - 0.5;
+            let thumb_top_after = TOOLBAR_HEIGHT as f32 + moved_thumb.y / ry - 0.5;
+            let follow = thumb_top_after - thumb_top_before;
+            assert!(
+                (follow - physical).abs() < 0.5,
+                "{percent}% 档滑块屏幕位移应严格跟随指针 {physical}px，实际 {follow}px"
+            );
+            assert_eq!(shell.path(), before_path, "{percent}% 档拖动不得导航");
+
+            // ③ 释放后再拖不再生效。
+            assert!(shell.mouse_up(screen_x, screen_y + physical));
+            assert!(shell.scroll_drag.is_none(), "{percent}% 档释放应清拖动状态");
+            assert!(!shell.drag_scroll(screen_x, screen_y + physical + 200.0));
+            assert_eq!(
+                shell.page().container_scroll(node).1,
+                moved,
+                "{percent}% 档释放后拖动不得再改变滚动"
+            );
+        }
+    }
+
+    /// 100% 档恒等：ry=1，滑块屏幕位移与指针物理位移 1:1。
+    #[test]
+    fn 默认档拖动位移恒等且无floor误差() {
+        let mut shell = shell_at(100);
+        let (rx, ry) = ratios(&shell);
+        assert_eq!((rx, ry), (1.0, 1.0));
+        let (node, bar) = shell.page().scrollbar_rects(shell.scroll()).into_iter().next().unwrap();
+        let max_scroll = shell.page().scroll_range(node).1 .1;
+        let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, 0.0);
+        let screen_y = TOOLBAR_HEIGHT as f32 + thumb.y + thumb.height * 0.5;
+        let screen_x = bar.x + 5.0;
+        assert!(shell.mouse_down(screen_x, screen_y, &BitmapFont));
+        assert!(shell.drag_scroll(screen_x, screen_y + 37.0));
+        let moved = shell.page().container_scroll(node).1;
+        let moved_thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, moved);
+        assert!(
+            ((moved_thumb.y - thumb.y) - 37.0).abs() < 0.001,
+            "默认档逻辑位移应恒等于物理位移 37px"
+        );
+    }
+
+    /// 架构事实回归：set_pointer 只更新悬停，拖动步只在私有 drag_scroll 中推进。
+    #[test]
+    fn 公开set_pointer序列不推进拖动是架构事实() {
+        let mut shell = shell_at(150);
+        let (rx, ry) = ratios(&shell);
+        let (node, bar) = shell.page().scrollbar_rects(shell.scroll()).into_iter().next().unwrap();
+        let max_scroll = shell.page().scroll_range(node).1 .1;
+        let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, 0.0);
+        let screen_x = (bar.x + 5.0) / rx - 0.5;
+        let screen_y = TOOLBAR_HEIGHT as f32 + (thumb.y + thumb.height * 0.5) / ry - 0.5;
+        assert!(shell.mouse_down(screen_x, screen_y, &BitmapFont));
+        assert!(shell.scroll_drag.is_some());
+        shell.set_pointer(screen_x, screen_y + 60.0);
+        assert_eq!(
+            shell.page().container_scroll(node).1,
+            0.0,
+            "set_pointer 不驱动拖动；真实窗口循环在 2584 行显式调用 drag_scroll"
+        );
+        shell.mouse_up(screen_x, screen_y + 60.0);
+    }
+
+    /// 灰条内链接冲突点：命中优先于内容链接，三档都不导航。
+    #[test]
+    fn 三档拖动序列全程不误触灰条下链接() {
+        for percent in [100u16, 150, 200] {
+            let mut shell = shell_at(percent);
+            let (rx, _) = ratios(&shell);
+            let (_, bar) = shell.page().scrollbar_rects(shell.scroll()).into_iter().next().unwrap();
+            let mut conflict = None;
+            let mut y = bar.y + 2.0;
+            while y + 1.0 < bar.bottom() {
+                if shell.page().link_at(bar.x + 2.0, y, shell.scroll()).is_some() {
+                    conflict = Some(y);
+                    break;
+                }
+                y += 1.0;
+            }
+            let conflict_y = conflict.expect("自造夹具：灰条下应有链接文本");
+            let screen_x = (bar.x + 2.0) / rx - 0.5;
+            let screen_y = TOOLBAR_HEIGHT as f32 + conflict_y / ratios(&shell).1 - 0.5;
+            let before_path = shell.path().to_path_buf();
+            assert!(shell.mouse_down(screen_x, screen_y, &BitmapFont));
+            assert_eq!(shell.path(), before_path, "{percent}% 档灰条内点击不得导航");
+            assert!(shell.scroll_hover.is_some(), "{percent}% 档灰条命中应优先于链接");
+            shell.mouse_up(screen_x, screen_y);
+        }
+    }
+}
