@@ -15,6 +15,7 @@
 
 pub mod flex;
 pub mod float;
+mod grid;
 pub mod incremental;
 pub mod margin;
 pub mod overflow;
@@ -418,7 +419,8 @@ impl<'a> Layouter<'a> {
     }
 
     fn is_block(&self, node: NodeId) -> bool {
-        self.styles.get(node).is_some_and(|s| matches!(s.display, Display::Block | Display::Flex))
+        // D-161：块级 Grid 参与混合上下文的块级排列；InlineGrid 保持行内原子，不加。
+        self.styles.get(node).is_some_and(|s| matches!(s.display, Display::Block | Display::Flex | Display::Grid))
     }
 
     /// 是否在正常流之外（绝对/固定定位由父容器单独摆放）。
@@ -431,6 +433,8 @@ impl<'a> Layouter<'a> {
         if entry.fragment.node != Some(node) || entry.fragment.style != *style {
             return false;
         }
+        // D-163：grid/flex/table 片段天然不可按纯平移复用；仅放行 Display::Block，
+        // 不放行 Grid/InlineGrid，避免整棵 grid 子树被误复用算错几何。
         if !matches!(style.display, Display::Block) {
             return false;
         }
@@ -633,6 +637,13 @@ impl<'a> Layouter<'a> {
         }
         if self.is_flex_container(style) {
             let mut flow = self.flex_children(node, style, width, x, y, item_cb, flex_axis);
+            flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, style));
+            return flow;
+        }
+        // D-155：grid 守卫插在 flex 之后；11 页无 grid 容器 ⇒ 恒 false，控制流与 HEAD 一致。
+        // 顺序必须 table → flex → grid → 行内/混合，display:flex 容器不会被误命中。
+        if self.is_grid_container(style) {
+            let mut flow = self.grid_children(node, style, width, x, y, item_cb);
             flow.fragments.extend(self.positioned_children(&out_of_flow, x, y, width, item_cb, style));
             return flow;
         }
@@ -855,8 +866,9 @@ impl<'a> Layouter<'a> {
         }
         let style = self.styles.get(node)?;
         match style.display {
-            Display::None | Display::Block | Display::Flex => None,
-            Display::InlineBlock | Display::InlineFlex => Some(Item::Atomic { node, style: Box::new(*style) }),
+            // D-161：Grid 不生成行内内容；InlineGrid 作为行内原子盒，与 inline-block 同口径。
+            Display::None | Display::Block | Display::Flex | Display::Grid => None,
+            Display::InlineBlock | Display::InlineFlex | Display::InlineGrid => Some(Item::Atomic { node, style: Box::new(*style) }),
             Display::Inline => {
                 if self.dom.tag(node) == Some("br") {
                     return Some(Item::Break);

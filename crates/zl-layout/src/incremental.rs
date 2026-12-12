@@ -44,7 +44,8 @@ fn reusable_document(dom: &Dom, styles: &StyleTree, dirty: &DirtySet, prev: &Lay
             || style.float != zl_css::Float::None
             || style.clear != zl_css::Clear::None
             || style.overflow.clips()
-            || matches!(style.display, Display::Flex | Display::InlineFlex | Display::InlineBlock)
+            // D-163：含 grid 节点整树降级；can_reuse 仍只放行 Block，不放行 Grid/InlineGrid。
+            || matches!(style.display, Display::Flex | Display::InlineFlex | Display::InlineBlock | Display::Grid | Display::InlineGrid)
             || style.z_index != 0
             || style.vertical_align != VerticalAlign::Baseline
             || style.visibility == zl_css::Visibility::Hidden

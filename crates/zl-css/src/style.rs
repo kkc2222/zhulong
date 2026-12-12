@@ -34,7 +34,7 @@ pub enum LineHeight {
     Px(f32),
 }
 
-/// `display`。
+/// `display`。既有六变体的名称、顺序、`#[default]` 全部零改；新变体追加末尾（C9/D-149）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Display {
     /// 行内。
@@ -50,6 +50,46 @@ pub enum Display {
     InlineFlex,
     /// 不生成盒子。
     None,
+    /// 块级 grid 容器（O-1 新增）。
+    Grid,
+    /// 行内 grid 容器（O-1 新增）。
+    InlineGrid,
+}
+
+/// 单条显式轨道尺寸（Style 为 Copy，故定长 Copy；D-150）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum TrackSize {
+    /// 关键字 auto：按该轨道项的 max-content 近似求解（探测口径见设计 §6）。
+    Auto,
+    /// 绝对像素（解析期钳到 ≥0）。
+    Px(f32),
+    /// 百分数（相对网格内容宽，解析期仅存数值）。
+    Percent(f32),
+    /// 弹性系数：来自 `1fr`；≤0 或非有限整条忽略（解析期保证分子 >0 且 finite）。
+    Fr(f32),
+}
+
+/// 显式轨道列表：定长上限 N=8；len 为有效条数（0..=8）；超过 8 条整条声明忽略（C1）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TrackList {
+    /// 有效轨道条数。
+    pub len: usize,
+    /// 定长槽位；仅前 len 项有意义，其后为 `TrackSize::Auto` 占位。
+    pub slots: [TrackSize; 8],
+}
+
+impl TrackList {
+    /// 空轨道列表（Style::INITIAL 默认值）。
+    pub const EMPTY: TrackList = TrackList { len: 0, slots: [TrackSize::Auto; 8] };
+}
+
+/// 网格项单轴显式放置（1 基）；None 表示由自动游标决定（D-150）。
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct GridPlacement {
+    /// 起始网格线（1 基）；None ⇒ 自动游标。
+    pub start: Option<i16>,
+    /// 跨越轨道数（≥1）；None 等价 span 1。
+    pub span: Option<u16>,
 }
 
 /// `table-layout`（裁定 C1：默认 `fixed`，保留既有均分几何）。
@@ -194,6 +234,14 @@ pub struct Style {
     pub align_self: AlignSelf,
     /// 项目之间的间隙。
     pub gap: f32,
+    /// grid 显式列轨道；不继承。
+    pub grid_template_columns: TrackList,
+    /// grid 显式行轨道；不继承。
+    pub grid_template_rows: TrackList,
+    /// 网格项列方向显式放置；不继承。
+    pub grid_column: GridPlacement,
+    /// 网格项行方向显式放置；不继承。
+    pub grid_row: GridPlacement,
 }
 
 impl Style {
@@ -237,6 +285,11 @@ impl Style {
         align_items: AlignItems::Stretch,
         align_self: AlignSelf::Auto,
         gap: 0.0,
+        grid_template_columns: TrackList::EMPTY,
+        grid_template_rows: TrackList::EMPTY,
+        // Default::default() 非 const，INITIAL 是 const：用等价字面量（start/span 均 None）。
+        grid_column: GridPlacement { start: None, span: None },
+        grid_row: GridPlacement { start: None, span: None },
     };
 
     /// 新元素的起点：可继承属性取自父元素，其余为初始值。
@@ -269,6 +322,8 @@ impl fmt::Display for Style {
             Display::Flex => "flex",
             Display::InlineFlex => "inline-flex",
             Display::None => "none",
+            Display::Grid => "grid",
+            Display::InlineGrid => "inline-grid",
         };
         let c = self.color;
         let b = self.background;
@@ -618,15 +673,112 @@ fn p_display(v: &[Value], _ctx: &Ctx) -> Option<Display> {
     let x = single(v)?;
     Some(match x {
         _ if is_keyword(x, "inline") => Display::Inline,
-        _ if is_keyword(x, "block") || is_keyword(x, "grid") || is_keyword(x, "flow-root") => Display::Block,
+        // O-1/D-153：grid、inline-grid 独立映射到新变体；其余关键字臂逐字保留。
+        _ if is_keyword(x, "block") || is_keyword(x, "flow-root") => Display::Block,
+        _ if is_keyword(x, "grid") => Display::Grid,
         _ if is_keyword(x, "flex") => Display::Flex,
         _ if is_keyword(x, "inline-flex") => Display::InlineFlex,
         // 表格布局尚未实现，先按块级排列
         _ if is_keyword(x, "list-item") || is_keyword(x, "table") || is_keyword(x, "table-caption") || is_keyword(x, "table-column-group") => Display::Block,
-        _ if is_keyword(x, "inline-block") || is_keyword(x, "inline-grid") || is_keyword(x, "table-cell") => Display::InlineBlock,
+        _ if is_keyword(x, "inline-block") || is_keyword(x, "table-cell") => Display::InlineBlock,
+        _ if is_keyword(x, "inline-grid") => Display::InlineGrid,
         _ if is_keyword(x, "none") => Display::None,
         _ => return None,
     })
+}
+
+/// 解析单条显式轨道：`auto` / `<length>`（px/%/em…，走既有 px_length 口径）/ `<number>fr`。
+/// `fr` 来自 `Value::Dimension(n, Unit::Other("fr"))`；非有限或 ≤0 ⇒ None（整条忽略）。
+fn p_track_size(x: &Value, ctx: &Ctx) -> Option<TrackSize> {
+    if is_keyword(x, "auto") {
+        return Some(TrackSize::Auto);
+    }
+    match x {
+        // fr：走词法器既有 Unit::Other("fr")，单位名已小写化；权重须有限且 >0。
+        Value::Dimension(n, Unit::Other(unit)) if unit.eq_ignore_ascii_case("fr") => {
+            if n.is_finite() && *n > 0.0 {
+                Some(TrackSize::Fr(*n))
+            } else {
+                None
+            }
+        }
+        // 百分数：解析期仅存数值（求解期相对网格内容宽换算，见设计 §7.2）。
+        Value::Dimension(n, Unit::Percent) => {
+            if n.is_finite() && *n >= 0.0 {
+                Some(TrackSize::Percent(*n))
+            } else {
+                None
+            }
+        }
+        // 其它长度/数字（px/em/rem/vw…）：走既有 px_length 口径，钳到 ≥0。
+        Value::Number(_) | Value::Dimension(..) => {
+            let px = px_length(x, ctx.font_size, 0.0, ctx)?;
+            if px.is_finite() {
+                Some(TrackSize::Px(px.max(0.0)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 解析显式轨道列表（`grid-template-columns` / `grid-template-rows`）。
+/// 超过 8 条或任一 token 非法 ⇒ 整条返回 None（保留旧值/默认，C1）。
+fn p_track_list(v: &[Value], ctx: &Ctx) -> Option<TrackList> {
+    if v.is_empty() || v.len() > 8 {
+        return None;
+    }
+    let mut slots = [TrackSize::Auto; 8];
+    for (i, x) in v.iter().enumerate() {
+        slots[i] = p_track_size(x, ctx)?;
+    }
+    Some(TrackList { len: v.len(), slots })
+}
+
+/// 从单个 Value 读取 1 基正整数（起始线或 span 计数）；0、负数、非整数、非有限 ⇒ None。
+fn p_grid_line_number(x: &Value) -> Option<i16> {
+    match x {
+        Value::Number(n) if n.is_finite() && *n >= 1.0 && n.fract() == 0.0 && *n <= f32::from(i16::MAX) => Some(*n as i16),
+        _ => None,
+    }
+}
+
+/// 解析 `grid-column` / `grid-row` 的一段：`起始线` 或 `span n`（各 1~2 个 token）。
+fn p_placement_part(v: &[Value]) -> Option<GridPlacement> {
+    match v {
+        [x] => p_grid_line_number(x).map(|start| GridPlacement { start: Some(start), span: None }),
+        [word, count] if is_keyword(word, "span") => {
+            let n = p_grid_line_number(count)?;
+            u16::try_from(n).ok().map(|span| GridPlacement { start: None, span: Some(span) })
+        }
+        _ => None,
+    }
+}
+
+/// 解析 `grid-column` / `grid-row`：`起始` / `span n` / `起始 / span n`（Delim('/')）。
+/// P0 只接受「起始 + span n」；纯「起始 / 起始」（终止线）归 P1 ⇒ None（整条忽略）。
+fn p_grid_placement(v: &[Value], _ctx: &Ctx) -> Option<GridPlacement> {
+    if v.is_empty() {
+        return None;
+    }
+    let slashes = v.iter().filter(|x| matches!(x, Value::Delim('/'))).count();
+    if slashes == 0 {
+        return p_placement_part(v);
+    }
+    if slashes != 1 {
+        return None;
+    }
+    let slash = v.iter().position(|x| matches!(x, Value::Delim('/')))?;
+    let lhs = p_placement_part(&v[..slash])?;
+    let rhs = p_placement_part(&v[slash + 1..])?;
+    if lhs.start.is_some() && rhs.span.is_some() {
+        return Some(GridPlacement { start: lhs.start, span: rhs.span });
+    }
+    if lhs.span.is_some() && rhs.start.is_some() {
+        return Some(GridPlacement { start: rhs.start, span: lhs.span });
+    }
+    None
 }
 
 /// 解析 `table-layout`：`auto` → Auto；`fixed` 与非法值 → None（沿用 INITIAL 的 Fixed）。
@@ -854,6 +1006,11 @@ longhands! {
     ("gap", false, gap, p_gap);
     ("row-gap", false, gap, p_gap);
     ("column-gap", false, gap, p_gap);
+    // O-1/D-151：四个 grid 属性登记为不继承；与 compute_one 三遍层叠共用。
+    ("grid-template-columns", false, grid_template_columns, p_track_list);
+    ("grid-template-rows", false, grid_template_rows, p_track_list);
+    ("grid-column", false, grid_column, p_grid_placement);
+    ("grid-row", false, grid_row, p_grid_placement);
 }
 
 fn get4<T: Copy>(e: &Edges<T>, i: usize) -> T {
