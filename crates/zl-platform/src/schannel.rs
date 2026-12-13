@@ -598,6 +598,27 @@ mod backend {
         }
     }
 
+    /// 单个候选地址最多等多久再判「这个地址不通」。
+    ///
+    /// `TcpStream::connect(&[..])` 用系统默认超时逐条串行尝试：一个被挡住的地址
+    /// 就要等二十来秒，域名又有 2 条 AAAA + 2 条 A，用户只会看到浏览器「假死」。
+    const CONNECT_PER_ADDRESS: Duration = Duration::from_secs(4);
+
+    /// 依次尝试每个地址建立 TCP（IPv4 优先），全部失败时返回最后一条错误。
+    fn connect_first(addresses: &[std::net::SocketAddr]) -> io::Result<TcpStream> {
+        let mut ordered = addresses.to_vec();
+        // 桌面机器多数没有可用 IPv6 出口，先试 v6 往往白等一轮。
+        ordered.sort_by_key(|address| address.is_ipv6());
+        let mut last: Option<io::Error> = None;
+        for address in &ordered {
+            match TcpStream::connect_timeout(address, CONNECT_PER_ADDRESS) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last = Some(error),
+            }
+        }
+        Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "没有可用的地址")))
+    }
+
     impl SchannelProvider {
         /// 生产入口：由 SChannel 按系统信任链校验服务器证书。
         pub fn new() -> SchannelProvider {
@@ -629,7 +650,7 @@ mod backend {
             if addresses.is_empty() {
                 return Err(PlatformError::Io("TLS 目标没有解析出任何地址".to_string()));
             }
-            let mut tcp = TcpStream::connect(&addresses[..])
+            let mut tcp = connect_first(&addresses)
                 .map_err(|e| PlatformError::Io(format!("连接 TLS 目标失败：{e}")))?;
             tcp.set_read_timeout(Some(IO_TIMEOUT)).map_err(|e| PlatformError::Io(e.to_string()))?;
             tcp.set_write_timeout(Some(IO_TIMEOUT)).map_err(|e| PlatformError::Io(e.to_string()))?;

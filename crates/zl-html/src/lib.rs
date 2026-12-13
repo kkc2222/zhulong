@@ -11,10 +11,12 @@
 
 pub mod document;
 pub mod entities;
+pub mod refresh;
 pub mod scripts;
 mod tokenizer;
 
 pub use document::parse_document;
+pub use refresh::{meta_refresh, MetaRefresh};
 pub use scripts::{script_sources, ScriptKind, ScriptSource};
 pub use tokenizer::{Token, Tokenizer, RAW_TEXT_ELEMENTS};
 

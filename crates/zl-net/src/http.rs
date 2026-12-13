@@ -52,7 +52,7 @@ use std::fmt;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::headers::{parse_headers, Headers};
 use crate::tls::{TlsErrorKind, TlsProvider};
@@ -437,11 +437,29 @@ fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, NetError> {
     Ok(addresses)
 }
 
+/// 单个候选地址最多等多久再判「这个地址不通」。
+///
+/// 真实站点通常几百毫秒就连上；一个地址等 30 秒只说明它被挡住了。域名常见
+/// 2 条 AAAA + 2 条 A，串行等满 30 秒就是两分钟——窗口看着就像死了。
+const CONNECT_PER_ADDRESS: Duration = Duration::from_secs(4);
+
 /// 依次尝试每个地址，返回第一个连上的连接。
+///
+/// - **IPv4 优先**：桌面机器常常没有可用 IPv6 出口，先试 v6 往往白等一轮；
+/// - 每个地址最多等 `min(timeout, 4s)`，总时长仍受 `timeout` 约束；
+/// - 全部失败时报最后一条错误，与逐个尝试的旧行为一致。
 fn connect(addresses: &[SocketAddr], timeout: Duration) -> Result<TcpStream, NetError> {
+    let mut ordered: Vec<SocketAddr> = addresses.to_vec();
+    ordered.sort_by_key(|address| address.is_ipv6());
+    let per_address = timeout.min(CONNECT_PER_ADDRESS);
+    let deadline = Instant::now() + timeout;
     let mut last: Option<(SocketAddr, std::io::Error)> = None;
-    for address in addresses {
-        match TcpStream::connect_timeout(address, timeout) {
+    for address in &ordered {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(address, per_address.min(left)) {
             Ok(stream) => return Ok(stream),
             Err(error) => last = Some((*address, error)),
         }

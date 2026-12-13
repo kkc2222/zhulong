@@ -364,6 +364,19 @@
 | 基线守门 | **2558/0/6**（2516 → +13 自测 → +25 QA → +4 运行时拖动）；11 张 PNG SHA256 diff 空；5 处灰条断言全绿（qa_l1_scroll 9/9、qa_indep_scroll 9/9、qa_g2_independent 19/19、qa_g2_incremental 10/10、qa_m2_shell 20/20）；Cargo.lock diff 0 / source=157；SAFETY 25/14；Key 24 / Event 6 / Cursor 2 / Display 8 / to_json 38 / TimelineKind 11 零漂移；窗口循环 `render_with_overlays` 2 次 / `render_incremental` 0 次保持；其它五批次零夹带 |
 | 经验 | **主理人的判据本身也必须接受实测检验**——本轮我两下指令两次错（可达性看漏函数体、期望公式传动比漏项），若 QA 照错判据写测试会制造假 P0。独立对抗不只验实现，也验派单者的判据；QA 用运行时探针 + 源码实读纠正主理人，是正确的证伪。裁定 2 最终靠 `#[cfg(test)]` 模块直调私有路径拿到真运行时证据，而非静态断言 + 数值 oracle |
 
+## 可用性修复：地址栏输网址打不开（2026-12-13）
+
+| 项 | 实测值 |
+| --- | --- |
+| 现象 | 用户在地址栏输 `baidu` / `www.baidu.com` 回车，窗口出来一片白，判定「网页打不开」 |
+| 根因 1（主因） | 百度对非浏览器 UA 的 `https` 响应是一页**只有 meta 刷新的桩页**：`<script>location.replace(location.href.replace("https://","http://"))</script>` + `<noscript><meta http-equiv="refresh" content="0;url=http://www.baidu.com/"></noscript>`。本内核不执行 JS，此前也**不认 meta 刷新**，于是白页。3xx 本身由 `zl-netctx` 跟随（最多 5 跳），不是问题所在 |
+| 根因 2 | 取页是同步的，且建连沿用系统默认超时逐地址串行：`example.com` 这类被挡的地址要等 22–45 秒，窗口停在旧帧上看着像死机（实测同一台机器 `TcpStream::connect(&[..])` 对 Cloudflare 段 23 s 才失败） |
+| 修复 | ①`zl-html` 新增 `refresh::meta_refresh`（只读 DOM，认 `0;url=`、大小写/引号/空格宽松）；②`load_location` 跟随 0 秒桩页（上限 4 跳），并把**真正落地的地址**回写地址栏与历史；③`zl-net`/`schannel` 建连改「IPv4 优先 + 单地址 4 s 上限 + 总时长受 timeout 约束」；④多窗口循环在编辑态回车前先贴一帧「正在打开，请稍候…」 |
+| 不改的地方 | 5 秒以上的 meta 刷新不抢跳（那是正文的一部分）；`run_window_loop` 函数体逐字未动（`qa_yan_g8_singlerun` 的参考实现零差异断言保持）；`file://` 地址输入的位置口径不变（仍是 URL 形态），只有 meta 改道才改写位置 |
+| 证据 | 真机：`dist\烛龙浏览器.exe` 地址栏输 `www.baidu.com` 回车 → 标题变「百度一下，你就知道」、正文与页脚完整渲染（截图 `zl-baidu-fixed.png`）；命令行 `open https://baidu.com --headless` 从白页变正文，耗时 458 ms → 577 ms；`https://example.com` 22 049 ms → 1 321 ms |
+| 回归 | `crates/zhulong/tests/redirect_follow.rs`（3 例：302+meta 链、环形重定向上限、本地文件 meta 刷新）+ `zl-html` 4 例 meta 解析；全量 `cargo test --workspace --offline` **2617 通过 / 0 失败 / 7 忽略** |
+| 顺手修的 QA 缺陷 | `qa_yan_g8_tasks.rs:158` 原断言「聚焦未登记的任务应成功」（`focus(丁)`），与本用例「聚焦不存在返回假」自相矛盾，改为聚焦已存在的 `乙`；属批次 3 未提交 QA 文件的笔误，非实现问题 |
+
 ## 下一步建议
 
 > 用户 2026-12-12 裁定：剩余缺口**全部做**。按七批次串行推进，每批走完整 SOP（PM → 架构 → 工程师 → QA 独立对抗 → 文档推送），既有 10 页 PNG 逐字节零变化的原则保持（新能力只在显式声明/触发时生效）。

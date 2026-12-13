@@ -70,7 +70,8 @@ target/release/zhulong kb migrate <命名空间>
 运行测试：`cargo test --workspace --offline`（含 6 个默认忽略的用例：窗口上屏、平台 trait 占位、SChannel 握手等）。窗口上屏自检需要桌面会话：
 `cargo test -p zhulong --test window_smoke -- --ignored`；TLS 握手自检：
 `cargo test -p zl-net --test tls_schannel_handshake -- --ignored`（需 Windows 与可用网络）。
-当前基线为 2558 通过 / 0 失败 / 6 忽略（2026-12-12 批次 2 缩放/滚动条/接缝根治结项实测；口径与断档对账见 `docs/03-progress.md`）。读不到系统字体的机器上，
+当前基线为 2617 通过 / 0 失败 / 7 忽略（2026-12-13 可用性修复后实测，含批次 3 的 g8 QA 套件；
+上一版结项口径 2558/0/6 见 `docs/03-progress.md`）。读不到系统字体的机器上，
 `zl-text` 里验证真实字体的几个测试会跳过而不是失败。渲染回归基线在 `crates/zhulong/tests/snapshots/`，
 改动布局后用 `UPDATE_SNAPSHOTS=1 cargo test -p zhulong --test render_regression` 显式更新。
 
@@ -85,6 +86,12 @@ target/release/zhulong kb migrate <命名空间>
 - 缩放与滚动条：`Ctrl+ +` / `Ctrl+-` 放大/缩小（0.5–2.0，步进 0.1）、`Ctrl+0` 复位 100%，状态栏显示当前百分比且跨导航保持；缩放走外壳层画布重采样，命令行渲染与 PNG 快照不受影响。滚动条在鼠标悬停/拖动时显示可拖动滑块，点击轨道翻页（静态截图仍是灰条占位）。
 - 点击网页中的本地链接会压入历史栈（最多 100 条）。窗口都带网络会话：页面里的 `http(s)` 链接可以直接点开，地址栏也能直接输网址。
 - 地址栏按「浏览器」口径解析：`www.baidu.com`、`example.com/a?b=1` 这类没写协议的输入会补 `https://`；真实存在的文件路径、盘符路径、`demo.html` 这种文件名仍按本地文件打开。命令行 `zhulong open` 的口径不变（没协议就是文件）。
+- 换地址的两种写法都会跟随：HTTP `301/302/303/307/308`（网络上下文最多 5 跳）与
+  `<meta http-equiv="refresh" content="0;url=…">` 的 0 秒桩页（最多 4 跳，环形有中文提示）。
+  百度对非浏览器 UA 回的就是一页 meta 桩页，不认它用户只会看到白页；5 秒以上的 meta 刷新
+  属于正文，不抢跳。改道落地后地址栏记的是真正加载成功的那个地址。
+- 取页是同步的：按回车后窗口先贴一帧「正在打开，请稍候…」再发请求，慢站点不会像卡死；
+  单个候选地址最多等 4 秒（域名常有 2 条 AAAA + 2 条 A），IPv4 优先尝试。
 - 鼠标悬停在按钮或链接上会变成手形指针。`zhulong open` 不带文件名时打开中文首页。
 
 ### 双击即用的打包版

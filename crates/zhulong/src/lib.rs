@@ -506,43 +506,95 @@ impl LoadFailure {
     }
 }
 
-/// 按位置加载一份页面。
+/// 按位置加载一份页面，并给出「被桩页改道后的落地地址」。
+///
+/// 加载过程会认两种「页面自己要求换地址」的写法：
+///
+/// - HTTP 3xx：网络上下文按 `Location` 跟随（`zl-netctx`，最多 5 跳）；
+/// - `<meta http-equiv="refresh" content="0;url=…">`：0 秒的**桩页**直接跟着走。
+///   百度对非浏览器 UA 就回这种桩页，不认它用户只会看到空白。
+///
+/// 第二个返回值**只在 meta 刷新真的改道时**是 `Some(落地地址)`：普通加载仍按调用方
+/// 给的位置口径记账（`file://` 地址就还是 URL 形态），这样地址栏与历史的既有语义不变。
 fn load_location(
     location: &Location,
     width: u32,
     height: u32,
     text: &dyn TextEngine,
     session: Option<&Session>,
-) -> Result<Page, LoadFailure> {
-    match location {
-        Location::File(path) => {
-            load_file(path, width, height, text).map_err(|_| LoadFailure::File(path.clone()))
-        }
-        Location::Url(url) => {
-            // `file:` 是本地文件，不需要网络会话。
-            if url.to_ascii_lowercase().starts_with("file://") {
-                let document = zl_kernel::DocumentLoader::new()
-                    .load_file_url(url)
-                    .map_err(|error| LoadFailure::Url(url.clone(), error.to_string()))?;
-                // 外链 CSS 按 `file:` 所在目录解析（file URL 里的百分号编码要先还原）。
-                let base_path = zl_platform::path::file_url_to_path(url).ok();
-                let base = base_path
-                    .as_ref()
-                    .map(|path| Location::File(path.clone()))
-                    .unwrap_or_else(|| Location::Url(url.clone()));
-                let resolve = stylesheet_resolver(&base, None);
-                return Ok(Page::load_with_css(&document.bytes, viewport(width, height), text, &resolve));
+) -> Result<(Page, Option<Location>), LoadFailure> {
+    let mut current = location.clone();
+    let mut hops = 0usize;
+    let mut moved = false;
+    loop {
+        let (bytes, base, css_session) = match &current {
+            Location::File(path) => (
+                std::fs::read(path).map_err(|_| LoadFailure::File(path.clone()))?,
+                Location::File(path.clone()),
+                None,
+            ),
+            Location::Url(url) => {
+                // `file:` 是本地文件，不需要网络会话。
+                if url.to_ascii_lowercase().starts_with("file://") {
+                    let document = zl_kernel::DocumentLoader::new()
+                        .load_file_url(url)
+                        .map_err(|error| LoadFailure::Url(url.clone(), error.to_string()))?;
+                    // 外链 CSS 按 `file:` 所在目录解析（file URL 里的百分号编码要先还原）。
+                    let base_path = zl_platform::path::file_url_to_path(url).ok();
+                    let base = base_path
+                        .as_ref()
+                        .map(|path| Location::File(path.clone()))
+                        .unwrap_or_else(|| Location::Url(url.clone()));
+                    (document.bytes, base, None)
+                } else {
+                    let Some(session) = session else {
+                        return Err(LoadFailure::Url(url.clone(), "当前没有网络会话".to_string()));
+                    };
+                    let document = session
+                        .load(url)
+                        .map_err(|error| LoadFailure::Url(url.clone(), error.to_string()))?;
+                    // 相对外链按**最终地址**解析（跟随过重定向后，基底是重定向之后的 URL）。
+                    let base = Location::Url(document.final_url.clone());
+                    (document.bytes, base, Some(session))
+                }
             }
-            let Some(session) = session else {
-                return Err(LoadFailure::Url(url.clone(), "当前没有网络会话".to_string()));
-            };
-            let document = session.load(url).map_err(|error| LoadFailure::Url(url.clone(), error.to_string()))?;
-            // 相对外链按**最终地址**解析（跟随过重定向后，基底是重定向之后的 URL）。
-            let base = Location::Url(document.final_url.clone());
-            let resolve = stylesheet_resolver(&base, Some(session));
-            Ok(Page::load_with_css(&document.bytes, viewport(width, height), text, &resolve))
+        };
+        // 0 秒 meta 刷新：桩页换地址，继续加载真正的内容页（有上限，防环形跳转）。
+        if hops < MAX_META_REFRESH_HOPS {
+            if let Some(next) = meta_refresh_target(&bytes, &base) {
+                if next != current {
+                    hops += 1;
+                    moved = true;
+                    current = next;
+                    continue;
+                }
+            }
         }
+        // 解析器只借用 base 到建页为止，建完就释放，好把 base 当「落地地址」交出去。
+        let page = {
+            let resolve = stylesheet_resolver(&base, css_session);
+            Page::load_with_css(&bytes, viewport(width, height), text, &resolve)
+        };
+        return Ok((page, moved.then_some(base)));
     }
+}
+
+/// 一次加载最多跟随的 `<meta http-equiv="refresh">` 次数。
+const MAX_META_REFRESH_HOPS: usize = 4;
+
+/// 页面里 0 秒 meta 刷新的目标位置；没有就返回 `None`。
+///
+/// 只认 **0 秒**：`content="5;url=…"` 那种「等 5 秒再走」是正文的一部分，
+/// 立刻跳走等于吞掉页面内容。
+fn meta_refresh_target(bytes: &[u8], base: &Location) -> Option<Location> {
+    let dom = zl_html::parse(bytes);
+    let refresh = zl_html::meta_refresh(&dom)?;
+    if refresh.delay_secs != 0 {
+        return None;
+    }
+    let url = refresh.url?;
+    let target = resolve_link_location(base, &url);
+    Some(target)
 }
 
 /// 把页面里的链接解析成一个位置。
@@ -672,13 +724,14 @@ impl BrowserShell {
         text: &dyn TextEngine,
         session: Option<Session>,
     ) -> Result<BrowserShell, String> {
-        let page = load_location(location, width, content_height(height), text, session.as_ref())
+        let (page, landed) = load_location(location, width, content_height(height), text, session.as_ref())
             .map_err(|failure| failure.message())?;
+        let landed = landed.unwrap_or_else(|| location.clone());
         let mut shell = BrowserShell {
             page,
-            path: location_display_path(location),
-            location: location.clone(),
-            history: vec![location.clone()],
+            path: location_display_path(&landed),
+            location: landed.clone(),
+            history: vec![landed],
             index: 0,
             scroll: (0.0, 0.0),
             width,
@@ -867,6 +920,11 @@ impl BrowserShell {
     /// 工具栏上的提示语。
     pub fn status(&self) -> Option<&str> {
         self.status.as_deref()
+    }
+
+    /// 地址栏是否处于编辑态（窗口循环据此在回车取页前先画一帧「正在打开」）。
+    pub fn is_editing_address(&self) -> bool {
+        self.editor.is_some()
     }
 
     /// 地址栏是否处于编辑态（已聚焦、出现插入符）。
@@ -1578,26 +1636,30 @@ impl BrowserShell {
     }
 
     /// 打开一个新位置（本地文件或 URL）并压入历史栈（最多 100 条）。
+    ///
+    /// 只有「0 秒 meta 刷新把页面改道」时才把位置改成落地地址；普通加载仍记调用方
+    /// 给的那个位置，保持地址栏与历史的既有口径。
     pub fn navigate_to(&mut self, target: &Location, text: &dyn TextEngine, push: bool) {
         let (logical_w, logical_h) = self.logical_viewport();
         let loaded = load_location(target, logical_w, logical_h, text, self.session.as_ref());
-        let page = match loaded {
-            Ok(page) => page,
+        let (page, landed) = match loaded {
+            Ok(loaded) => loaded,
             Err(failure) => {
                 self.status = Some(failure.message());
                 return;
             }
         };
+        let landed = landed.unwrap_or_else(|| target.clone());
         if push {
             self.history.truncate(self.index + 1);
-            self.history.push(target.clone());
+            self.history.push(landed.clone());
             if self.history.len() > HISTORY_LIMIT {
                 self.history.remove(0);
             }
             self.index = self.history.len() - 1;
         }
-        self.path = location_display_path(target);
-        self.location = target.clone();
+        self.path = location_display_path(&landed);
+        self.location = landed;
         self.page = page;
         self.scroll = (0.0, 0.0);
         self.status = None;
@@ -2779,11 +2841,18 @@ where
                     }
                 }
                 Event::MouseDown { x, y } => repaint = slot.shell.mouse_down(x, y, text),
-                Event::Key(normal) => match slot.shell.key(normal, text) {
-                    ShellCommand::Quit => should_close = true,
-                    ShellCommand::Repaint => repaint = true,
-                    ShellCommand::None => {}
-                },
+                Event::Key(normal) => {
+                    // 编辑态回车等于一次**同步**取页：先把「正在打开」贴到窗口上，
+                    // 否则取页期间窗口停在旧帧，用户会以为回车没反应（慢站点尤其明显）。
+                    if normal == Key::Enter && slot.shell.is_editing_address() {
+                        report_source(&mut set, slot, text, "正在打开，请稍候…".to_string());
+                    }
+                    match slot.shell.key(normal, text) {
+                        ShellCommand::Quit => should_close = true,
+                        ShellCommand::Repaint => repaint = true,
+                        ShellCommand::None => {}
+                    }
+                }
                 Event::MouseUp { x, y } => repaint = slot.shell.mouse_up(x, y),
             }
         }
