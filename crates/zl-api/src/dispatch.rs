@@ -8,7 +8,11 @@
 //! （[`Kernel::decide`]）裁决。
 
 use zl_json::Value;
-use zl_kernel::{Action, Kernel, KernelError, Step, TaskFilter, TaskId, TaskSpec};
+use zl_kernel::SharedPageExt;
+use zl_kernel::{
+    Action, Kernel, KernelError, PageError, PageId, PageRecord, PathStep, Step, TaskFilter,
+    TaskId, TaskSpec,
+};
 use zl_principal::{
     decide, ActionRequest, ApprovalId, ApprovalOutcome, Decision, DenyReason, PrincipalId,
     TaskPolicy,
@@ -368,6 +372,63 @@ fn call_kernel(
             out.insert("path", Value::String(path.display().to_string()));
             Ok(out)
         }
+        // ── 一期页面 / DOM 工具（D-210 ～ D-217）────────────────────────
+        "page.list" => kernel.page_list_json().map_err(map_page_error),
+        "page.current" => {
+            let id = optional_page_id(&params)?;
+            kernel.page_current_json(id).map_err(map_page_error)
+        }
+        "page.snapshot" => {
+            let id = optional_page_id(&params)?;
+            let include_hidden = optional_bool(&params, "include_hidden")?.unwrap_or(false);
+            kernel.page_snapshot_json(id, include_hidden).map_err(map_page_error)
+        }
+        "page.links" => {
+            let id = optional_page_id(&params)?;
+            let same_origin_only = optional_bool(&params, "same_origin_only")?.unwrap_or(false);
+            kernel.page_links_json(id, same_origin_only).map_err(map_page_error)
+        }
+        "dom.node" => {
+            let id = optional_page_id(&params)?;
+            let node_id = optional_u32(&params, "node_id")?;
+            let path = optional_path(&params, "path")?;
+            let include_children = optional_bool(&params, "include_children")?.unwrap_or(true);
+            kernel.dom_node_json(id, node_id, path, include_children).map_err(map_page_error)
+        }
+        "dom.query" => {
+            let id = optional_page_id(&params)?;
+            let tag = optional_str(&params, "tag")?;
+            let element_id = optional_str(&params, "id")?;
+            let class = optional_str(&params, "class")?;
+            let text_contains = optional_str(&params, "text_contains")?;
+            let limit = optional_u32(&params, "limit")?.unwrap_or(200);
+            kernel
+                .dom_query_json(id, tag, element_id, class, text_contains, limit)
+                .map_err(map_page_error)
+        }
+        "page.open" => {
+            // Q3 / §9.5：本工具没有 mode，多给即拒绝。
+            if params.get("mode").is_some() {
+                return Err(ApiError::invalid_params("page.open 不支持 mode 参数；一律新开窗口"));
+            }
+            let url = required_str(&params, "url")?;
+            if !is_openable_url(&url) {
+                return Err(ApiError::invalid_params(format!("网址「{url}」不是可打开的绝对地址")));
+            }
+            let Some(host) = host else {
+                return Err(ApiError::io("当前连接没有 GUI 页面宿主，无法打开窗口"));
+            };
+            let viewport = kernel.config().nominal_viewport;
+            let text = kernel.headless().text();
+            let prepared = kernel
+                .prepare_page(&url, viewport, text)
+                .map_err(map_page_error)?;
+            let window = host
+                .present_page(prepared.clone())
+                .map_err(|reason| ApiError::io(format!("打开新窗口失败：{reason}")))?;
+            let record = kernel.commit_page(prepared, window).map_err(map_page_error)?;
+            Ok(page_open_value(&record))
+        }
         "approval.list" => list_approvals(kernel, &params),
         "netctx.create" => {
             let owner = kernel
@@ -396,6 +457,93 @@ fn call_kernel(
             "方法 {other} 在方法表里但没有分发分支（bug 线索）"
         ))),
     }
+}
+
+
+/// `page.open` 成功回包的固定字段顺序（§3.4）。
+fn page_open_value(record: &PageRecord) -> Value {
+    let mut out = Value::object();
+    out.insert("page_id", Value::Int(record.identity.page_id.get() as i64));
+    out.insert("url", Value::String(record.requested_url.clone()));
+    out.insert("final_url", Value::String(record.final_url.clone()));
+    out.insert("title", Value::String(record.title.clone()));
+    out.insert(
+        "revision",
+        Value::Int(record.page.read(|page| page.dom().revision()) as i64),
+    );
+    out.insert("window_id", Value::Int(record.window_id.0 as i64));
+    out
+}
+
+/// 页面错误 → 既有十枚 API 错误码（D-212：不新增 `E_*`）。
+fn map_page_error(error: PageError) -> ApiError {
+    match error {
+        PageError::NotFound(message) => ApiError::not_found(message),
+        PageError::Stale(message) => ApiError::not_found(message),
+        PageError::NoGui(message) => ApiError::io(message),
+        PageError::InvalidParams(message) => ApiError::invalid_params(message),
+        PageError::Internal(message) => ApiError::kernel(message),
+    }
+}
+
+/// 可选页面号参数（正整数）。
+fn optional_page_id(params: &Value) -> Result<Option<PageId>, ApiError> {
+    match optional_i64(params, "page_id")? {
+        None => Ok(None),
+        Some(raw) if raw > 0 => Ok(Some(PageId(raw as u64))),
+        Some(_) => Err(ApiError::invalid_params("page_id 需要正整数")),
+    }
+}
+
+/// 可选布尔参数；非布尔值回 `E_INVALID_PARAMS`。
+fn optional_bool(params: &Value, key: &str) -> Result<Option<bool>, ApiError> {
+    match params.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
+        Some(_) => Err(ApiError::invalid_params(format!("参数「{key}」需要布尔值"))),
+    }
+}
+
+/// 可选非负整数参数。
+fn optional_u32(params: &Value, key: &str) -> Result<Option<u32>, ApiError> {
+    match optional_i64(params, key)? {
+        None => Ok(None),
+        Some(raw) => u32::try_from(raw)
+            .map(Some)
+            .map_err(|_| ApiError::invalid_params(format!("参数「{key}」需要 0 到 4294967295 的整数"))),
+    }
+}
+
+/// 可选路径数组：每项 `{tag, index}`，与快照 `NodeLocator.path` 同形。
+fn optional_path(params: &Value, key: &str) -> Result<Option<Vec<PathStep>>, ApiError> {
+    let Some(value) = params.get(key) else { return Ok(None) };
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let items = value
+        .as_array()
+        .ok_or_else(|| ApiError::invalid_params(format!("参数「{key}」需要路径数组")))?;
+    let mut steps = Vec::with_capacity(items.len());
+    for item in items {
+        let tag = item
+            .get("tag")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ApiError::invalid_params("路径项缺少 tag"))?
+            .to_string();
+        let index = item
+            .get("index")
+            .and_then(Value::as_i64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| ApiError::invalid_params("路径项的 index 需要非负整数"))?;
+        steps.push(PathStep { tag, index });
+    }
+    Ok(Some(steps))
+}
+
+/// `page.open` 只接受绝对 `http:` / `https:` / `file:` 地址。
+fn is_openable_url(url: &str) -> bool {
+    let lower = url.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
 }
 
 /// 列出审批：已裁决记录 + 待裁决审批（E-A6 的轮询入口）。

@@ -50,6 +50,8 @@ pub use script_host::{
 // M7：语义快照只读句柄与语义执行器由内核统一转出。
 pub use semantic::SemanticExecutor;
 pub use zl_semantic::SemanticSnapshot;
+// DOM 路径步骤由 zl-dom 定义，这里原样转出，避免上层为调用页面工具多依赖一层。
+pub use zl_dom::{NodeId, PathStep};
 
 // 任务内核的常用类型从数据层原样转出，上层不必为了拿一个类型就多依赖一个 crate。
 pub use zl_sched::{SchedError, StepContext, StepReport};

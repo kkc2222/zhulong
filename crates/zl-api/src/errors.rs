@@ -65,6 +65,11 @@ impl ApiErrorCode {
         }
     }
 
+    /// 从错误码字符串反查枚举；未知码返回 `None`（薄桥还原远端应答用）。
+    pub fn from_code(code: &str) -> Option<ApiErrorCode> {
+        ALL_ERROR_CODES.into_iter().find(|item| item.code() == code)
+    }
+
     /// 一句话中文语义（E-A4「错误码文档」的来源行）。
     pub fn summary(self) -> &'static str {
         match self {

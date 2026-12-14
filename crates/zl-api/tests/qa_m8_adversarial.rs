@@ -149,6 +149,12 @@ fn qa_dispatch_全方法都有分支_不存在漏接的_bug_线索() {
                 });
                 object(&[("context_id", Value::Int(*id))])
             }
+            // 一期页面 / DOM 工具：本测试只校验「有分发分支且不回 E_INTERNAL」，
+            // 无 GUI 场景下这些工具返回 E_NOT_FOUND / E_INVALID_PARAMS 属预期。
+            "page.list" | "page.current" | "page.snapshot" | "page.links" => Value::object(),
+            "dom.node" => object(&[("node_id", Value::Int(1))]),
+            "dom.query" => object(&[("tag", s("a"))]),
+            "page.open" => object(&[("url", s("https://example.com"))]),
             other => panic!("方法表出现了未知方法 {other}，请补全本测试"),
         };
         let outcome = dispatch(&mut kernel, principal, spec.name, params);
@@ -221,7 +227,8 @@ fn qa_CLI_与_API_等价_自造对照表() {
     assert!(methods().iter().all(|spec| !spec.name.contains("migrate")));
     // API 有、CLI 缺的方法（pause/resume/submit）在 CLI 属 P0 范围外，但要保证
     // 方法表与设计 §5.2 一一对应、没有私加方法。
-    assert_eq!(methods().len(), 23);
+    // 一期新增 7 个页面 / DOM 工具：23 → 30（设计 §7.2 明确此处随方法表更新）。
+    assert_eq!(methods().len(), 30);
 }
 
 // ── H02：令牌熵、作用域矩阵、明文一次、不落盘、重启失效 ─────────────────────

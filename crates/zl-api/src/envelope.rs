@@ -85,6 +85,54 @@ impl ApiResponse {
         ApiResponse::Err { id, error: error.into() }
     }
 
+    /// 从 GUI 本地服务回的一行 JSON 还原响应；结构不符一律 `E_INVALID_PARAMS`。
+    ///
+    /// 薄桥收到远端回包后用本方法还原，再按既有 `tools/call` 规则包成
+    /// MCP 的 `content + isError`，不重复实现信封解析。
+    pub fn parse_line(line: &str) -> Result<ApiResponse, ApiError> {
+        let value = parse(line)
+            .map_err(|error| ApiError::invalid_params(format!("服务应答不是合法 JSON：{error}")))?;
+        let ok = value
+            .get("ok")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| ApiError::invalid_params("服务应答缺少 ok 字段"))?;
+        let id = value.get("id").cloned().unwrap_or(Value::Null);
+        if ok {
+            let result = value
+                .get("result")
+                .cloned()
+                .ok_or_else(|| ApiError::invalid_params("成功应答缺少 result 字段"))?;
+            Ok(ApiResponse::Ok { id, result })
+        } else {
+            let error = value
+                .get("error")
+                .ok_or_else(|| ApiError::invalid_params("失败应答缺少 error 字段"))?;
+            let code = error
+                .get("code")
+                .and_then(Value::as_str)
+                .ok_or_else(|| ApiError::invalid_params("错误应答缺少 code 字段"))?;
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let known = crate::errors::ApiErrorCode::from_code(code)
+                .ok_or_else(|| ApiError::invalid_params(format!("未知错误码 {code}")))?;
+            let mut extra = Vec::new();
+            if let Some(entries) = error.as_object() {
+                for (key, value) in entries {
+                    if key != "code" && key != "message" {
+                        extra.push((key.clone(), value.clone()));
+                    }
+                }
+            }
+            Ok(ApiResponse::Err {
+                id,
+                error: ApiErrorBody { code: known, message, extra },
+            })
+        }
+    }
+
     /// 序列化成一行 JSON（含换行由调用方决定，这里不带换行符）。
     pub fn to_line(&self) -> String {
         let mut out = Value::object();

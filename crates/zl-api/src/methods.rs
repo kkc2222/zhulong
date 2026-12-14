@@ -308,9 +308,88 @@ const EXTENDED_METHODS: &[MethodSpec] = api_methods_extend! {
     },
 };
 
-/// 全部方法规格（基础表 + 扩展表）。
+/// 一期新增的页面 / DOM 方法表（D-210：追加到 `api_methods_extend!`，不动既有表）。
+///
+/// 作用域按主理人裁定 U-02 复用既有 16 项：6 个读工具 `snapshot:read`，
+/// `page.open` `task:create + CreateTask`；专用 `page:read`/`page:open` 列 P1。
+const PAGE_METHODS: &[MethodSpec] = api_methods_extend! {
+    "page.list" => {
+        doc: "列出当前已打开的页面（未关窗）",
+        scope: "snapshot:read",
+        effect: Effect::Read,
+        caps: &[],
+        params: &[],
+    },
+    "page.current" => {
+        doc: "读取当前活动页；显式 page_id 时读取指定页面",
+        scope: "snapshot:read",
+        effect: Effect::Read,
+        caps: &[],
+        params: &[param("page_id", false, "页面号；缺省取最近活动窗口的页面")],
+    },
+    "page.snapshot" => {
+        doc: "从共享页即时提取语义快照（九分组，不缓存）",
+        scope: "snapshot:read",
+        effect: Effect::Read,
+        caps: &[Capability::ReadSnapshot],
+        params: &[
+            param("page_id", false, "页面号；缺省取当前页"),
+            param("include_hidden", false, "是否把隐藏节点也计入正文，缺省 false"),
+        ],
+    },
+    "page.links" => {
+        doc: "读取页面链接分组，可按同源过滤",
+        scope: "snapshot:read",
+        effect: Effect::Read,
+        caps: &[],
+        params: &[
+            param("page_id", false, "页面号；缺省取当前页"),
+            param("same_origin_only", false, "只返回同源链接，缺省 false"),
+        ],
+    },
+    "dom.node" => {
+        doc: "按节点号或路径读取 DOM 节点与回链信息",
+        scope: "snapshot:read",
+        effect: Effect::Read,
+        caps: &[],
+        params: &[
+            param("page_id", false, "页面号；缺省取当前页"),
+            param("node_id", false, "arena 节点号；与 path 必须恰好给一个"),
+            param("path", false, "元素路径数组，每项含 tag 与 index"),
+            param("include_children", false, "是否附带直接子节点摘要，缺省 true"),
+        ],
+    },
+    "dom.query" => {
+        doc: "按标签、id、class 或文本查询 DOM（不支持 CSS 选择器）",
+        scope: "snapshot:read",
+        effect: Effect::Read,
+        caps: &[],
+        params: &[
+            param("page_id", false, "页面号；缺省取当前页"),
+            param("tag", false, "按标签名过滤"),
+            param("id", false, "按 id 属性过滤"),
+            param("class", false, "按 class 过滤"),
+            param("text_contains", false, "按节点文本包含过滤"),
+            param("limit", false, "最多返回条数，缺省 200"),
+        ],
+    },
+    "page.open" => {
+        doc: "加载网址并新开一个窗口成为活动页（不打断人当前页）",
+        scope: "task:create",
+        effect: Effect::Write,
+        caps: &[Capability::CreateTask],
+        params: &[param("url", true, "要打开的网址；本工具没有 mode 参数")],
+    },
+};
+
+/// 全部方法规格（基础表 + 扩展表 + 一期页面表）。
 pub fn methods() -> Vec<MethodSpec> {
-    BASE_METHODS.iter().chain(EXTENDED_METHODS.iter()).cloned().collect()
+    BASE_METHODS
+        .iter()
+        .chain(EXTENDED_METHODS.iter())
+        .chain(PAGE_METHODS.iter())
+        .cloned()
+        .collect()
 }
 
 /// 按名称查方法规格。
@@ -325,8 +404,8 @@ mod tests {
     #[test]
     fn 方法表登记齐全且五要素无空缺() {
         let specs = methods();
-        // T02 基础表 19 个 + T05 扩展表 4 个（19–22 号）。
-        assert_eq!(specs.len(), 23, "实际方法：{:?}", specs.iter().map(|s| s.name).collect::<Vec<_>>());
+        // 既有基础表 19 个 + 扩展表 4 个 + 一期页面表 7 个 = 30。
+        assert_eq!(specs.len(), 30, "实际方法：{:?}", specs.iter().map(|s| s.name).collect::<Vec<_>>());
         for spec in &specs {
             assert!(!spec.name.is_empty());
             assert!(!spec.doc.is_empty(), "{} 的 doc 不能为空", spec.name);

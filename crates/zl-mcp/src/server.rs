@@ -60,6 +60,21 @@ pub fn run(
     }
 }
 
+/// 薄桥模式的一行处理器（实现在 [`crate::bridge`]，这里保留同形入口）。
+///
+/// 既有 [`handle_line`] 签名与离线行为零改；GUI 连接成功后页面工具改走薄桥。
+pub fn handle_line_bridge(ctx: &mut crate::bridge::BridgeContext, line: &str) -> Option<String> {
+    crate::bridge::handle_line_bridge(ctx, line)
+}
+
+/// 薄桥模式的 stdio 循环（实现在 [`crate::bridge`]）。
+pub fn run_bridge(
+    ctx: &mut crate::bridge::BridgeContext,
+    transport: &mut dyn LineTransport,
+) -> Result<(), ServerError> {
+    crate::bridge::run_bridge(ctx, transport)
+}
+
 /// `initialize` 应答：协议版本 + 能力 + 服务器信息。
 fn initialize_result() -> Value {
     let mut result = Value::object();
@@ -111,7 +126,13 @@ fn tools_call(
     };
     // 走与本地 API / TCP 完全相同的 dispatch（E-A5 的逐字节一致依赖这一点）。
     let response = dispatch_request(kernel, tokens, Some(token_hex), &request);
-    // E-A5：成功回包与本地 API 完全同字节（同一 dispatch 的 result 原样序列化）。
+    wrap_response(response, id)
+}
+
+/// 把 API 应答包成 MCP `tools/call` 的 `content + isError`（薄桥共用）。
+///
+/// 离线路径与 GUI 回环路径共用这一处，保证成功回包逐字节一致。
+pub fn wrap_response(response: zl_api::ApiResponse, id: Option<Value>) -> Option<JsonRpcResponse> {
     let (text, is_error) = match response {
         zl_api::ApiResponse::Ok { result, .. } => (to_string(&result), false),
         zl_api::ApiResponse::Err { error, .. } => (approval_text(&error), true),

@@ -61,6 +61,18 @@ pub fn serve_tcp_with_listener(
     }
 }
 
+/// 一请求一短连（Q1 / D-202）：读一行、回一行、关闭。
+///
+/// 实现统一收在 [`crate::gui_service::serve_one_request`]，这里只做一层
+/// 便捷转发，既有 `serve_tcp` 的逐连接串行语义完全不变。
+pub fn serve_one_request(
+    kernel: &mut Kernel,
+    tokens: &TokenRegistry,
+    stream: std::net::TcpStream,
+) -> Result<(), ServerError> {
+    crate::gui_service::serve_one_request(kernel, tokens, stream)
+}
+
 /// 服务一条已 accept 的连接直到对端关闭（TCP 模式：每请求必须带令牌）。
 ///
 /// 单独成函数供测试的确定性收尾复用：测试用非阻塞 accept 轮询拿连接后

@@ -254,6 +254,7 @@ fn qa_ping_回空对象且_错误经_content_isError_回传() {
 fn qa_tools_json_直接生成面与方法数一致() {
     let tools = tools_json(&zl_api::methods());
     let entries = tools.as_array().expect("应是数组");
-    assert_eq!(entries.len(), 23, "工具数应等于方法数");
+    // 一期方法表 23 → 30；工具清单由方法表机械生成（设计 §7.2）。
+    assert_eq!(entries.len(), 30, "工具数应等于方法数");
     let _ = to_string(&tools);
 }

@@ -11,6 +11,7 @@
 //!
 //! 范围边界：不实现 batch、subscription、HTTP/SSE（设计 §7）。
 
+pub mod bridge;
 pub mod jsonrpc;
 pub mod server;
 pub mod tools;
@@ -19,5 +20,6 @@ pub use jsonrpc::{
     JsonRpcRequest, JsonRpcResponse, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND,
     PARSE_ERROR, PROTOCOL_VERSION,
 };
+pub use bridge::{discover, handle_line_bridge, run_bridge, BridgeContext};
 pub use server::{handle_line, run};
 pub use tools::tools_json;
