@@ -22,13 +22,18 @@
 
 pub mod dispatch;
 pub mod envelope;
+pub mod gui_service;
 pub mod errors;
 pub mod line;
 pub mod local_server;
 pub mod methods;
 pub mod tokens;
 
-pub use dispatch::{dispatch, dispatch_request};
+pub use dispatch::{dispatch, dispatch_request, dispatch_request_with_host, dispatch_with_host, PageOpenHost};
+pub use gui_service::{
+    discard_stale_handshake, read_handshake, remove_handshake, serve_one_request,
+    serve_one_request_with_host, write_handshake, GuiLocalService, GuiServiceHandshake,
+};
 pub use envelope::{ApiErrorBody, ApiRequest, ApiResponse, MAX_LINE_BYTES};
 pub use errors::{error_code_doc, ApiError, ApiErrorCode};
 pub use line::{bind_local, LineTransport, ServerError, StdioLineTransport, TcpLineTransport, LOCAL_BIND};
@@ -38,6 +43,10 @@ pub use tokens::{TokenEntry, TokenRegistry};
 
 // 下游 crate（zl-mcp / zhulong）按设计只依赖 zl-api + 自有 crate，
 // 这里把要用到的内核与主体类型原样转出，避免它们各自多依赖一层。
-pub use zl_kernel::Kernel;
+pub use zl_kernel::{
+    Kernel, PageError, PageId, PageIdentity, PageRecord, PageRegistry, PreparedPage, SharedPage,
+    SharedPageExt,
+};
+pub use zl_platform::WindowKey;
 pub use zl_principal::KNOWN_SCOPES;
 pub use zl_principal::PrincipalId;

@@ -6,6 +6,7 @@
 pub mod address_bar;
 pub mod bookmarks;
 pub mod find;
+pub mod gui_page_host;
 pub mod script_runner;
 pub mod window_tasks;
 mod scrollbar_overlay;

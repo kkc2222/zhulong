@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use zl_engine::Viewport;
+use zl_dom::{node_path, resolve_path, NodeId, PathStep};
+use zl_engine::{Page, Viewport};
+use zl_json::Value;
 use zl_netctx::context::{Clock, ContextPolicy, NetworkContext, NetworkContextId, SystemClock};
 use zl_netctx::registry::{NetworkContextRegistry, RegistryError};
 use zl_principal::{
@@ -27,7 +29,7 @@ use zl_principal::{
     verify_approval,
 };
 use zl_sched::{execute_step, ReadyQueue, SchedError, StepContext, StepReport};
-use zl_semantic::{ModelGate, SemanticSnapshot};
+use zl_semantic::{locate, extract, ExtractOptions, ModelGate, SemanticSnapshot};
 use zl_task::{
     export_task, Action, Artifact, DocId, Document, DocumentEntry, FailReason, Mode,
     NodeRef, Step, StepEvent, Task, TaskError, TaskExport, TaskId, TaskSpec, TaskState,
@@ -37,7 +39,11 @@ use zl_text::{BitmapFont, TextEngine};
 
 use crate::headless::{HeadlessRenderer, VisualRequest};
 use crate::events::KernelEvent;
-use crate::loader::{DocumentLoader, LoadError, LoadedDocument};
+use crate::loader::{DocumentLoader, LoadError, LoadedDocument, resolve_url};
+use crate::page_registry::{
+    PageError, PageId, PageIdentity, PageRecord, PageRegistry, SharedPage, SharedPageExt,
+};
+use zl_platform::WindowKey;
 
 /// 进程内的内核启动序号（C-08）：不落盘、不引入墙钟。
 static NEXT_KERNEL_START: AtomicU64 = AtomicU64::new(1);
@@ -306,6 +312,8 @@ pub struct Kernel {
     pub(crate) semantic_snapshot_ids: BTreeMap<(u64, u32), String>,
     /// 语言模型闸门：默认 `NoModel`、策略关闭，三个调用点零请求零时间线（D-24）。
     pub(crate) model_gate: ModelGate,
+    /// 一期共享页面登记簿（D-199）：内核以 `&self` 方法访问，适配既有 `Arc<Kernel>`。
+    page_registry: Mutex<PageRegistry>,
 }
 
 impl fmt::Debug for Kernel {
@@ -361,6 +369,7 @@ impl Kernel {
             semantic_snapshots: BTreeMap::new(),
             semantic_snapshot_ids: BTreeMap::new(),
             model_gate: ModelGate::new(None, false, 0),
+            page_registry: Mutex::new(PageRegistry::new()),
         }
     }
 
@@ -1202,6 +1211,542 @@ impl Kernel {
     pub fn queued_count(&self) -> usize {
         self.state.ready.len()
     }
+}
+
+// ── 一期共享页面 API（D-199 ～ D-217）───────────────────────────────────
+
+/// 已经加载并解析好、但尚未登记进注册表的页面。
+///
+/// `page.open` 先走 `prepare_page`，宿主开窗成功后才 `commit_page`；
+/// 这样开窗失败不会留下「只有 API 能读到」的幽灵页（D-207）。
+#[derive(Debug, Clone)]
+pub struct PreparedPage {
+    /// 页面身份（分配了但尚未登记）。
+    pub identity: PageIdentity,
+    /// 唯一页面句柄。
+    pub page: SharedPage,
+    /// 调用方请求的原始地址。
+    pub requested_url: String,
+    /// 跟随重定向后的落地地址。
+    pub final_url: String,
+    /// 页面标题。
+    pub title: String,
+    /// 解析时使用的视口。
+    pub viewport: Viewport,
+}
+
+impl Kernel {
+    /// 取共享页面登记簿的锁；中毒时恢复内部值继续，不 panic。
+    fn page_registry_guard(&self) -> std::sync::MutexGuard<'_, PageRegistry> {
+        self.page_registry.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 登记 GUI 侧的网络上下文；没有它时页面加载与 `page.open` 回 `NoGui`。
+    pub fn set_gui_context(&self, context: NetworkContextId) {
+        self.page_registry_guard().set_gui_context(context);
+    }
+
+    /// 登记一份已加载的页面并置为当前活动页。
+    pub fn register_page(
+        &self,
+        page: SharedPage,
+        requested_url: String,
+        final_url: String,
+        title: String,
+        window_id: WindowKey,
+    ) -> PageRecord {
+        let mut guard = self.page_registry_guard();
+        let identity = guard.allocate();
+        guard.register(identity, page, requested_url, final_url, title, window_id)
+    }
+
+    /// 同窗口导航/刷新：保留身份与窗口，换页面并把版本严格抬升（D-209）。
+    pub fn replace_page(
+        &self,
+        page_id: PageId,
+        page: SharedPage,
+        final_url: String,
+        title: String,
+    ) -> Result<PageRecord, PageError> {
+        let old = self.page_registry_guard().get(page_id)?;
+        let old_revision = old.page.read(|current| current.dom().revision());
+        let floor = old_revision.saturating_add(1);
+        let mut guard = self.page_registry_guard();
+        guard.replace_page(page_id, page, final_url, title, floor)
+    }
+
+    /// 触摸页面，使其成为缺省「当前页」（Q2）。
+    pub fn touch_page(&self, page_id: PageId) {
+        self.page_registry_guard().touch(page_id);
+    }
+
+    /// 同步外壳视口状态（滚动与缩放）到登记记录。
+    pub fn set_page_view(&self, page_id: PageId, scroll: (f32, f32), zoom: f32) {
+        self.page_registry_guard().set_view(page_id, scroll, zoom);
+    }
+
+    /// 关窗：标记记录关闭，不再对外枚举与读取。
+    pub fn retire_page(&self, page_id: PageId) {
+        self.page_registry_guard().retire(page_id);
+    }
+
+    /// 先取记录克隆、出锁后再锁页面；调用方不得反向持锁（§5.3）。
+    fn page_record(&self, page_id: Option<PageId>) -> Result<PageRecord, PageError> {
+        let guard = self.page_registry_guard();
+        match page_id {
+            Some(id) => guard.get(id),
+            None => guard.current(),
+        }
+    }
+
+    /// 页面版本号：与 `Dom::revision()` 同口径（§3.3）。
+    fn page_revision(record: &PageRecord) -> u64 {
+        record.page.read(|page| page.dom().revision())
+    }
+
+    /// `page.list` 的返回值：未关闭页面摘要，按页面号升序。
+    pub fn page_list_json(&self) -> Result<Value, PageError> {
+        let records = self.page_registry_guard().list();
+        if records.is_empty() && self.page_registry_guard().gui_context().is_none() {
+            return Err(PageError::NoGui("当前没有 GUI 页面宿主".to_string()));
+        }
+        let items: Vec<Value> = records
+            .iter()
+            .map(|record| {
+                let mut item = Value::object();
+                item.insert("page_id", Value::Int(record.identity.page_id.get() as i64));
+                item.insert("url", Value::String(record.final_url.clone()));
+                item.insert("title", Value::String(record.title.clone()));
+                item.insert("revision", Value::Int(Self::page_revision(record) as i64));
+                item.insert("doc_id", Value::Int(i64::from(record.identity.doc_id.0)));
+                item.insert("window_id", Value::Int(record.window_id.0 as i64));
+                item
+            })
+            .collect();
+        Ok(Value::Array(items))
+    }
+
+    /// `page.current` 的返回值：缺省取活动页，显式取指定页面。
+    pub fn page_current_json(&self, page_id: Option<PageId>) -> Result<Value, PageError> {
+        let record = self.page_record(page_id)?;
+        let mut out = Value::object();
+        out.insert("page_id", Value::Int(record.identity.page_id.get() as i64));
+        out.insert("url", Value::String(record.requested_url.clone()));
+        out.insert("final_url", Value::String(record.final_url.clone()));
+        out.insert("title", Value::String(record.title.clone()));
+        out.insert("revision", Value::Int(Self::page_revision(&record) as i64));
+        let viewport = record.page.read(|page| page.viewport());
+        let mut view = Value::object();
+        view.insert("width", Value::Int(viewport.width as i64));
+        view.insert("height", Value::Int(viewport.height as i64));
+        out.insert("viewport", view);
+        out.insert(
+            "scroll",
+            Value::Array(vec![
+                Value::Float(record.scroll.0 as f64),
+                Value::Float(record.scroll.1 as f64),
+            ]),
+        );
+        out.insert("zoom", Value::Float(record.zoom as f64));
+        out.insert("has_active_window", Value::Bool(record.has_active_window));
+        Ok(out)
+    }
+
+    /// 从共享页即时提取语义快照（D-214：不写内核快照表、不缓存）。
+    fn snapshot_for(record: &PageRecord) -> Result<zl_semantic::SemanticSnapshot, PageError> {
+        let url = zl_net::parse(&record.final_url)
+            .map_err(|error| PageError::Internal(format!("页面地址无法解析：{error}")))?;
+        Ok(record.page.read(|page| {
+            extract(
+                page.dom(),
+                page.styles(),
+                &url,
+                record.identity.task_id,
+                record.identity.doc_id,
+                &ExtractOptions::default(),
+            )
+        }))
+    }
+
+    /// `page.snapshot` 的返回值：`SemanticSnapshot::to_json()` 原样（18 顶层键）。
+    pub fn page_snapshot_json(
+        &self,
+        page_id: Option<PageId>,
+        include_hidden: bool,
+    ) -> Result<Value, PageError> {
+        let record = self.page_record(page_id)?;
+        // 一期默认口径已保留 visibility:hidden；显式要求时把 display:none 也计入正文。
+        let mut options = ExtractOptions::default();
+        if include_hidden {
+            options.include_display_none = true;
+            options.include_aria_hidden = true;
+        }
+        let url = zl_net::parse(&record.final_url)
+            .map_err(|error| PageError::Internal(format!("页面地址无法解析：{error}")))?;
+        let snapshot = record.page.read(|page| {
+            extract(
+                page.dom(),
+                page.styles(),
+                &url,
+                record.identity.task_id,
+                record.identity.doc_id,
+                &options,
+            )
+        });
+        Ok(snapshot.to_json())
+    }
+
+    /// `page.links` 的返回值：只过滤语义快照的 `links` 分组（D-215）。
+    pub fn page_links_json(
+        &self,
+        page_id: Option<PageId>,
+        same_origin_only: bool,
+    ) -> Result<Value, PageError> {
+        let record = self.page_record(page_id)?;
+        let snapshot = Self::snapshot_for(&record)?;
+        let mut items = Vec::new();
+        for link in snapshot.links {
+            if same_origin_only && !link.same_origin {
+                continue;
+            }
+            let mut item = Value::object();
+            item.insert("text", Value::String(link.text));
+            item.insert("href", Value::String(link.href));
+            item.insert("same_origin", Value::Bool(link.same_origin));
+            item.insert(
+                "rel",
+                if link.rel.is_empty() { Value::Null } else { Value::String(link.rel) },
+            );
+            item.insert(
+                "download",
+                if link.download { Value::Bool(true) } else { Value::Null },
+            );
+            item.insert("node", link.node.to_json());
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    /// 把 DOM 节点连同回链信息写成固定键序的对象。
+    fn node_value(record: &PageRecord, node: NodeId, include_children: bool) -> Value {
+        let locator = record.page.read(|page| {
+            locate(page.dom(), record.identity.doc_id, node)
+        });
+        let mut out = Value::object();
+        out.insert("node", locator.to_json());
+        let revision = record.page.read(|page| page.dom().revision());
+        out.insert("revision", Value::Int(revision as i64));
+        let path = record.page.read(|page| node_path(page.dom(), node));
+        out.insert(
+            "path",
+            Value::Array(
+                path.iter()
+                    .map(|step| {
+                        let mut entry = Value::object();
+                        entry.insert("tag", Value::String(step.tag.clone()));
+                        entry.insert("index", Value::Int(i64::from(step.index)));
+                        entry
+                    })
+                    .collect(),
+            ),
+        );
+        let detail = record.page.read(|page| {
+            let dom = page.dom();
+            (
+                dom.tag(node).map(str::to_string),
+                dom.element(node)
+                    .map(|element| {
+                        let mut attrs = Value::object();
+                        for (name, value) in &element.attrs {
+                            attrs.insert(name.clone(), Value::String(value.clone()));
+                        }
+                        attrs
+                    })
+                    .unwrap_or_else(Value::object),
+                dom.text(node).map(str::to_string).or_else(|| {
+                    // 非文本节点：拼接直接子文本，让 AI 拿到可读内容。
+                    let mut text = String::new();
+                    for &child in dom.children(node) {
+                        if let Some(piece) = dom.text(child) {
+                            text.push_str(piece);
+                        }
+                    }
+                    if text.is_empty() { None } else { Some(text) }
+                }),
+                dom.parent(node),
+                if include_children {
+                    dom.children(node)
+                        .iter()
+                        .map(|&child| (child, dom.tag(child).map(str::to_string), dom.text(child).map(str::to_string)))
+                        .collect::<Vec<_>>()
+                } else {
+                    Vec::new()
+                },
+            )
+        });
+        out.insert("tag", detail.0.map_or(Value::Null, Value::String));
+        out.insert("attrs", detail.1);
+        out.insert("text", detail.2.map_or(Value::Null, Value::String));
+        out.insert(
+            "parent",
+            detail.3.map_or(Value::Null, |parent| {
+                let locator = record.page.read(|page| {
+                    locate(page.dom(), record.identity.doc_id, parent)
+                });
+                locator.to_json()
+            }),
+        );
+        let children: Vec<Value> = detail
+            .4
+            .into_iter()
+            .map(|(child, tag, text)| {
+                let mut entry = Value::object();
+                let locator = record.page.read(|page| {
+                    locate(page.dom(), record.identity.doc_id, child)
+                });
+                entry.insert("node", locator.to_json());
+                entry.insert("tag", tag.map_or(Value::Null, Value::String));
+                entry.insert("text", text.map_or(Value::Null, Value::String));
+                entry
+            })
+            .collect();
+        out.insert("children", Value::Array(children));
+        out
+    }
+
+    /// `dom.node` 的返回值：按 `node_id` 或 `path` 恰好一种方式定位节点。
+    pub fn dom_node_json(
+        &self,
+        page_id: Option<PageId>,
+        node_id: Option<u32>,
+        path: Option<Vec<PathStep>>,
+        include_children: bool,
+    ) -> Result<Value, PageError> {
+        if node_id.is_some() == path.is_some() {
+            return Err(PageError::InvalidParams(
+                "node_id 与 path 必须恰好给一个".to_string(),
+            ));
+        }
+        let record = self.page_record(page_id)?;
+        let node = match node_id {
+            Some(id) => NodeId(id),
+            None => {
+                let steps = path.unwrap_or_default();
+                record
+                    .page
+                    .read(|page| resolve_path(page.dom(), &steps))
+                    .ok_or_else(|| PageError::NotFound("路径没有命中任何节点".to_string()))?
+            }
+        };
+        let exists = record.page.read(|page| node.index() < page.dom().len());
+        if !exists {
+            return Err(PageError::NotFound(format!("节点 {node:?} 不存在")));
+        }
+        Ok(Self::node_value(&record, node, include_children))
+    }
+
+    /// `dom.query` 的返回值：只做标签/id/class/文本过滤，不支持 CSS 选择器（D-216）。
+    pub fn dom_query_json(
+        &self,
+        page_id: Option<PageId>,
+        tag: Option<String>,
+        id: Option<String>,
+        class: Option<String>,
+        text_contains: Option<String>,
+        limit: u32,
+    ) -> Result<Value, PageError> {
+        if tag.is_none() && id.is_none() && class.is_none() && text_contains.is_none() {
+            return Err(PageError::InvalidParams(
+                "tag / id / class / text_contains 至少要给一个".to_string(),
+            ));
+        }
+        if limit == 0 || limit > 2000 {
+            return Err(PageError::InvalidParams("limit 需要在 1 到 2000 之间".to_string()));
+        }
+        let record = self.page_record(page_id)?;
+        let matches = record.page.read(|page| {
+            let dom = page.dom();
+            let mut found = Vec::new();
+            for node in dom.descendants(dom.document()) {
+                if found.len() >= limit as usize {
+                    break;
+                }
+                if let Some(expected) = tag.as_deref() {
+                    if dom.tag(node) != Some(expected) {
+                        continue;
+                    }
+                }
+                if let Some(expected) = id.as_deref() {
+                    if dom.id(node) != Some(expected) {
+                        continue;
+                    }
+                }
+                if let Some(expected) = class.as_deref() {
+                    if !dom.has_class(node, expected) {
+                        continue;
+                    }
+                }
+                if let Some(needle) = text_contains.as_deref() {
+                    let text = dom.text(node).unwrap_or_default();
+                    if !text.contains(needle) {
+                        continue;
+                    }
+                }
+                found.push(node);
+            }
+            found
+        });
+        let items: Vec<Value> = matches
+            .into_iter()
+            .map(|node| {
+                let mut out = Value::object();
+                let locator = record.page.read(|page| {
+                    locate(page.dom(), record.identity.doc_id, node)
+                });
+                out.insert("node", locator.to_json());
+                let path = record.page.read(|page| node_path(page.dom(), node));
+                out.insert(
+                    "path",
+                    Value::Array(
+                        path.iter()
+                            .map(|step| {
+                                let mut entry = Value::object();
+                                entry.insert("tag", Value::String(step.tag.clone()));
+                                entry.insert("index", Value::Int(i64::from(step.index)));
+                                entry
+                            })
+                            .collect(),
+                    ),
+                );
+                let detail = record.page.read(|page| {
+                    let dom = page.dom();
+                    (
+                        dom.tag(node).map(str::to_string),
+                        dom.element(node)
+                            .map(|element| {
+                                let mut attrs = Value::object();
+                                for (name, value) in &element.attrs {
+                                    attrs.insert(name.clone(), Value::String(value.clone()));
+                                }
+                                attrs
+                            })
+                            .unwrap_or_else(Value::object),
+                        dom.text(node).map(str::to_string).unwrap_or_default(),
+                    )
+                });
+                out.insert("tag", detail.0.map_or(Value::Null, Value::String));
+                out.insert("attrs", detail.1);
+                out.insert("text", Value::String(detail.2));
+                out
+            })
+            .collect();
+        Ok(Value::Array(items))
+    }
+
+    /// 用 GUI 网络上下文加载并解析一份页面，但**不登记**（开窗失败不留幽灵页）。
+    ///
+    /// 复用 `Kernel::load` 的 3xx 跟随链；0 秒 meta 刷新与外链 CSS 走同一
+    /// 口径的轻量实现，避免 MCP 侧另建数据源（Q1 / D-205）。
+    pub fn prepare_page(
+        &self,
+        requested_url: &str,
+        viewport: Viewport,
+        text: &dyn TextEngine,
+    ) -> Result<PreparedPage, PageError> {
+        let context = self
+            .page_registry_guard()
+            .gui_context()
+            .ok_or_else(|| PageError::NoGui("当前没有 GUI 网络上下文，无法打开页面".to_string()))?;
+        let mut current = requested_url.to_string();
+        let mut loaded = None;
+        for hop in 0..=4usize {
+            let document = self.load(context, &current).map_err(|error| {
+                PageError::Internal(format!("无法加载 {current}：{error}"))
+            })?;
+            if let Some(next) = meta_refresh_target(&document.bytes, &document.final_url) {
+                if hop < 4 && next != current {
+                    current = next;
+                    continue;
+                }
+            }
+            loaded = Some(document);
+            break;
+        }
+        let document = loaded.ok_or_else(|| {
+            PageError::Internal("页面加载超过了 0 秒刷新次数上限".to_string())
+        })?;
+        let base = document.final_url.clone();
+        let resolve = |href: &str| -> Option<String> {
+            let href = href.trim();
+            if href.is_empty() || href.starts_with("data:") || href.starts_with("javascript:") {
+                return None;
+            }
+            let absolute = if href.to_ascii_lowercase().starts_with("http") {
+                href.to_string()
+            } else {
+                resolve_url(&base, href)?
+            };
+            self.load(context, &absolute).ok().map(|css| {
+                String::from_utf8_lossy(&css.bytes).into_owned()
+            })
+        };
+        let page = Page::load_with_css(&document.bytes, viewport, text, &resolve);
+        let title = page.title().unwrap_or_default();
+        let identity = self.page_registry_guard().allocate();
+        let shared = <SharedPage as SharedPageExt>::new(page);
+        shared.write(|prepared| prepared.dom_mut().advance_revision_to(1));
+        Ok(PreparedPage {
+            identity,
+            page: shared,
+            requested_url: requested_url.to_string(),
+            final_url: document.final_url,
+            title,
+            viewport,
+        })
+    }
+
+    /// 宿主开窗成功后才登记页面并置活动；失败时调用方直接丢弃 `PreparedPage`。
+    pub fn commit_page(&self, prepared: PreparedPage, window_id: WindowKey) -> Result<PageRecord, PageError> {
+        let mut guard = self.page_registry_guard();
+        Ok(guard.register(
+            prepared.identity,
+            prepared.page,
+            prepared.requested_url,
+            prepared.final_url,
+            prepared.title,
+            window_id,
+        ))
+    }
+}
+
+/// 轻量 0 秒 meta 刷新探测：只认标准写法的 `http-equiv="refresh"`。
+///
+/// 这里不引入新的 html 依赖；探测失败时按普通页面处理，不打断加载。
+fn meta_refresh_target(bytes: &[u8], base: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let lowered = text.to_ascii_lowercase();
+    let pos = lowered.find("http-equiv")?;
+    let tail = &lowered[pos..];
+    if !tail.starts_with("http-equiv") || !tail[..tail.len().min(80)].contains("refresh") {
+        return None;
+    }
+    let content_pos = tail.find("content")?;
+    let content = &tail[content_pos..];
+    let url_pos = content.find("url=")?;
+    let mut value = &content[url_pos + 4..];
+    if value.starts_with('\'') || value.starts_with('"') {
+        let quote = value.as_bytes()[0] as char;
+        value = &value[1..];
+        let end = value.find(quote).unwrap_or(value.len());
+        value = &value[..end];
+    } else {
+        let end = value.find(|c: char| c.is_whitespace() || c == ';').unwrap_or(value.len());
+        value = &value[..end];
+    }
+    if value.is_empty() {
+        return None;
+    }
+    resolve_url(base, value)
 }
 
 // ── StepContext：L4 通过 trait 借用 L5，依赖方向不反转（D-14）─────────────

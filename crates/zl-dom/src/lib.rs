@@ -112,6 +112,17 @@ impl Dom {
         self.revision
     }
 
+    /// 把变更计数抬到不小于 `floor` 的位置（D-209）。
+    ///
+    /// 导航替换 `Dom` 时旧树的计数可能高于新树，直接暴露会让对外版本倒退。
+    /// 本方法只在这里向上抬升，低于 `floor` 才写；既有 `revision()` 语义与所有
+    /// 旧方法完全不变。调用方传入 `old_revision + 1` 即可保证严格递增。
+    pub fn advance_revision_to(&mut self, floor: u64) {
+        if self.revision < floor {
+            self.revision = floor;
+        }
+    }
+
     /// 创建只含文档根的空树。
     pub fn new() -> Self {
         let mut dom = Dom::default();

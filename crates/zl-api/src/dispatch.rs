@@ -19,15 +19,39 @@ use crate::errors::{ApiError, ApiErrorCode};
 use crate::methods::{lookup_method, MethodSpec};
 use crate::tokens::whoami_value;
 
-/// 唯一分发入口（架构 §7.8 H01 的既定签名）。
+/// `page.open` 的 GUI 宿主：把已准备好的共享页面同步呈现为新窗口。
+///
+/// 只有 GUI 侧（事件循环内）实现它；CLI / MCP 离线兼容路径传 `None`，
+/// 因此不会产生只有 API 能读到的隐藏页（D-207）。
+pub trait PageOpenHost {
+    /// 呈现一份已加载但尚未登记的页面；成功返回新窗口号。
+    fn present_page(&mut self, prepared: zl_kernel::PreparedPage) -> Result<zl_platform::WindowKey, String>;
+}
+
+/// 唯一分发入口（架构 §7.8 H01 的既定签名，D-213 保持）。
 ///
 /// 调用方先用 `TokenRegistry::authenticate` 把令牌换成本参数里的
-/// `principal`；本函数只认主体，不再接触令牌明文。
+/// `principal`；本函数只认主体，不再接触令牌明文。等价于
+/// [`dispatch_with_host`] 传 `None`。
 pub fn dispatch(
     kernel: &mut Kernel,
     principal: PrincipalId,
     method: &str,
     params: Value,
+) -> Result<Value, ApiError> {
+    dispatch_with_host(kernel, principal, method, params, None)
+}
+
+/// 可注入页面宿主的分发入口（D-213）。
+///
+/// `host=None` 时既有 23 个工具的结果与 [`dispatch`] 逐字节一致；
+/// 只有 `page.open` 在宿主缺失时报告 `E_IO`。
+pub fn dispatch_with_host(
+    kernel: &mut Kernel,
+    principal: PrincipalId,
+    method: &str,
+    params: Value,
+    host: Option<&mut dyn PageOpenHost>,
 ) -> Result<Value, ApiError> {
     // ① 查表：方法不在方法表 → E_UNKNOWN_METHOD。
     let spec = lookup_method(method)
@@ -60,7 +84,8 @@ pub fn dispatch(
         }
     }
     // ④ 调内核并做错误映射（映射表见 map_kernel_error）。
-    call_kernel(kernel, principal, &spec, params)
+    let _ = &host;
+    call_kernel(kernel, principal, &spec, params, host)
 }
 
 /// 对一次能力请求做判定（不写任何状态）。
@@ -84,7 +109,9 @@ fn call_kernel(
     principal: PrincipalId,
     spec: &MethodSpec,
     params: Value,
+    host: Option<&mut dyn PageOpenHost>,
 ) -> Result<Value, ApiError> {
+    let _ = &host;
     match spec.name {
         "system.whoami" => {
             let kind = kernel.principal_kind(principal);
@@ -767,10 +794,24 @@ pub fn dispatch_request(
     token_hex: Option<&str>,
     request: &crate::envelope::ApiRequest,
 ) -> ApiResponse {
+    dispatch_request_with_host(kernel, tokens, token_hex, request, None)
+}
+
+/// 可注入页面宿主的信封处理器（D-213 / §3.5）。
+///
+/// 原 [`dispatch_request`] 签名与行为保持不变；GUI 本地服务通过本函数
+/// 让 `page.open` 走同步开窗，其余方法与离线路径逐字节一致。
+pub fn dispatch_request_with_host(
+    kernel: &mut Kernel,
+    tokens: &crate::tokens::TokenRegistry,
+    token_hex: Option<&str>,
+    request: &crate::envelope::ApiRequest,
+    host: Option<&mut dyn PageOpenHost>,
+) -> ApiResponse {
     let outcome = tokens
         .authenticate_or_error(token_hex.or(request.token.as_deref()))
         .and_then(|principal| {
-            dispatch(kernel, principal, &request.method, request.params.clone())
+            dispatch_with_host(kernel, principal, &request.method, request.params.clone(), host)
         });
     match outcome {
         Ok(result) => ApiResponse::ok(request.id.clone(), result),

@@ -26,6 +26,7 @@ pub mod kb_bridge;
 pub mod kernel;
 mod r#loop;
 pub mod loader;
+pub mod page_registry;
 pub mod script_host;
 pub mod semantic;
 pub mod takeover;
@@ -37,6 +38,11 @@ pub use headless::{HeadlessOutcome, HeadlessRenderer, VisualRequest};
 pub use kb_bridge::{KbAccess, KbBridge};
 pub use kernel::{Kernel, KernelConfig, KernelError, TaskFilter, TaskSummary, TaskView};
 pub use loader::{resolve_url, DocumentLoader, LoadError, LoadedDocument};
+// 一期共享页面：页面句柄、身份、登记簿与「开窗前准备好但未登记」的页面。
+pub use kernel::PreparedPage;
+pub use page_registry::{
+    PageError, PageId, PageIdentity, PageRecord, PageRegistry, SharedPage, SharedPageExt,
+};
 // M6：脚本会话对外只暴露状态与事件缓冲，内核侧不出现引擎类型。
 pub use script_host::{
     push_script_timeline, ScriptDispatcher, ScriptSession, ScriptStatus,
