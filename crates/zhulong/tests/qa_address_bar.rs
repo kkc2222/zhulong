@@ -201,7 +201,7 @@ fn qa_编辑态点击链接先失焦再导航() {
     let mut shell = BrowserShell::open(&example("index.html"), 800, 600, &BitmapFont).unwrap();
     click_bar(&mut shell);
     assert!(shell.is_editing());
-    let (x, y) = link_center(shell.page(), "demo.html");
+    let (x, y) = link_center(&shell.page(), "demo.html");
     assert!(shell.mouse_down(x, y + TOOLBAR_HEIGHT as f32, &BitmapFont));
     assert!(!shell.is_editing(), "点链接应先退出编辑态");
     assert_eq!(shell.path(), example("demo.html"), "链接照常导航");

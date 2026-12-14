@@ -80,7 +80,7 @@ fn qa_shell_canvas_public_api_matches_render() {
     let shell = BrowserShell::open(&example("demo.html"), 640, 480, &BitmapFont).unwrap();
     let a = shell.render(&BitmapFont).rgba8();
     let b = zhulong::shell_canvas(
-        shell.page(),
+        &shell.page(),
         shell.path(),
         shell.scroll(),
         640,
@@ -187,7 +187,7 @@ fn qa_four_toolbar_buttons_all_work() {
 #[test]
 fn qa_clicking_content_link_opens_the_local_file() {
     let mut shell = BrowserShell::open(&example("index.html"), 800, 600, &BitmapFont).unwrap();
-    let (x, y) = link_center(shell.page(), "demo.html");
+    let (x, y) = link_center(&shell.page(), "demo.html");
     assert!(shell.is_hand_cursor(x, y + TOOLBAR_HEIGHT as f32), "链接上应是手形指针");
     assert!(shell.mouse_down(x, y + TOOLBAR_HEIGHT as f32, &BitmapFont));
     assert_eq!(shell.path(), example("demo.html"));
@@ -198,7 +198,7 @@ fn qa_remote_link_and_bad_path_never_panic() {
     let tmp = std::env::temp_dir().join("zhulong-qa-remote-link.html");
     std::fs::write(&tmp, b"<a href='https://example.com/go'>go</a>").unwrap();
     let mut shell = BrowserShell::open(&tmp, 400, 300, &BitmapFont).unwrap();
-    let (x, y) = link_center(shell.page(), "https://example.com/go");
+    let (x, y) = link_center(&shell.page(), "https://example.com/go");
     assert!(shell.mouse_down(x, y + TOOLBAR_HEIGHT as f32, &BitmapFont));
     let status = shell.status().unwrap_or_default();
     assert!(status.contains("暂不支持网络") && status.contains("https://example.com/go"), "中文提示：{status}");
@@ -253,7 +253,7 @@ fn qa_wheel_clamp_and_resize_keep_viewport_consistent() {
     assert_eq!(shell.page().viewport().width as u32, 600);
     assert_eq!(shell.page().viewport().height as u32, 400 - TOOLBAR_HEIGHT);
     // 鼠标坐标换算：resize 后点链接仍应命中同一文件
-    let (x, y) = link_center(shell.page(), "demo.html");
+    let (x, y) = link_center(&shell.page(), "demo.html");
     assert!(shell.mouse_down(x, y + TOOLBAR_HEIGHT as f32, &BitmapFont));
     assert_eq!(shell.path(), example("demo.html"));
     shell.resize(0, 0, &BitmapFont);

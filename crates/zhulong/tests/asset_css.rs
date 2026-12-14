@@ -41,7 +41,7 @@ fn 本地页面的外链样式表按相对目录加载() {
     std::fs::write(dir.join("site.css"), CSS).unwrap();
     std::fs::write(dir.join("index.html"), HTML).unwrap();
     let shell = BrowserShell::open(&dir.join("index.html"), 400, 300, &BitmapFont).expect("页面应当能打开");
-    assert_color(shell.page(), "a", (1.0, 0.0, 0.0));
+    assert_color(&shell.page(), "a", (1.0, 0.0, 0.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -52,7 +52,7 @@ fn 外链取不到时页面照常打开() {
     let shell = BrowserShell::open(&dir.join("index.html"), 400, 300, &BitmapFont)
         .expect("缺一份 CSS 不该让页面打不开");
     // 退回默认文字色（UA 的黑色），且没有任何错误提示。
-    assert_color(shell.page(), "a", (0.0, 0.0, 0.0));
+    assert_color(&shell.page(), "a", (0.0, 0.0, 0.0));
     assert!(shell.status().is_none(), "不该把缺 CSS 报成加载失败：{:?}", shell.status());
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -69,7 +69,7 @@ fn 层叠顺序按文档先后链接在style之后则style胜出() {
     )
     .unwrap();
     let shell = BrowserShell::open(&dir.join("index.html"), 400, 300, &BitmapFont).unwrap();
-    assert_color(shell.page(), "a", (0.0, 0.0, 1.0));
+    assert_color(&shell.page(), "a", (0.0, 0.0, 1.0));
 
     // 反过来：style 在前，link 在后，外链胜。
     std::fs::write(
@@ -79,7 +79,7 @@ fn 层叠顺序按文档先后链接在style之后则style胜出() {
     )
     .unwrap();
     let shell = BrowserShell::open(&dir.join("index.html"), 400, 300, &BitmapFont).unwrap();
-    assert_color(shell.page(), "a", (1.0, 0.0, 0.0));
+    assert_color(&shell.page(), "a", (1.0, 0.0, 0.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -96,7 +96,7 @@ fn 纯打印媒体与禁用链接不参与屏幕渲染() {
     )
     .unwrap();
     let shell = BrowserShell::open(&dir.join("index.html"), 400, 300, &BitmapFont).unwrap();
-    assert_color(shell.page(), "a", (0.0, 0.0, 0.0));
+    assert_color(&shell.page(), "a", (0.0, 0.0, 0.0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -147,6 +147,6 @@ fn 网址页面的外链样式表经会话加载相对地址() {
         Some(Session::new()),
     )
     .expect("网址页面应当能打开");
-    assert_color(shell.page(), "a", (1.0, 0.0, 0.0));
+    assert_color(&shell.page(), "a", (1.0, 0.0, 0.0));
     assert!(shell.page().title().is_none(), "测试页面没有 title");
 }

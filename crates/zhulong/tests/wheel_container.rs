@@ -38,8 +38,7 @@ fn node_of(page: &zl_engine::Page, id: &str) -> zl_engine::NodeId {
 fn 指针在容器上滚轮只滚容器() {
     let path = write_page("inside");
     let mut shell = BrowserShell::open(&path, 500, 300, &BitmapFont).unwrap();
-    let page = shell.page();
-    let box_id = node_of(page, "box");
+    let box_id = node_of(&shell.page(), "box");
     // 工具栏 48px；容器内容从 y≈49 开始，取容器中部。
     shell.set_pointer(60.0, 48.0 + 40.0);
     assert!(shell.wheel(-120), "容器应当被滚动");
@@ -52,8 +51,7 @@ fn 指针在容器上滚轮只滚容器() {
 fn 指针在容器外滚轮滚整页() {
     let path = write_page("outside");
     let mut shell = BrowserShell::open(&path, 500, 300, &BitmapFont).unwrap();
-    let page = shell.page();
-    let box_id = node_of(page, "box");
+    let box_id = node_of(&shell.page(), "box");
     // 容器右侧的空白处，y 落在 filler 上。
     shell.set_pointer(420.0, 48.0 + 200.0);
     assert!(shell.wheel(-120));
@@ -66,7 +64,7 @@ fn 指针在容器外滚轮滚整页() {
 fn 容器滚到底后余量交给页面() {
     let path = write_page("chain");
     let mut shell = BrowserShell::open(&path, 500, 300, &BitmapFont).unwrap();
-    let box_id = node_of(shell.page(), "box");
+    let box_id = node_of(&shell.page(), "box");
     shell.set_pointer(60.0, 48.0 + 40.0);
     // 先滚到容器底部（内容 200、视口 80，最大偏移 120）。
     assert!(shell.wheel(-120));
@@ -82,7 +80,7 @@ fn 容器滚到底后余量交给页面() {
 fn 容器偏移会被夹在可滚范围内() {
     let path = write_page("clamp");
     let mut shell = BrowserShell::open(&path, 500, 300, &BitmapFont).unwrap();
-    let box_id = node_of(shell.page(), "box");
+    let box_id = node_of(&shell.page(), "box");
     shell.set_pointer(60.0, 48.0 + 40.0);
     assert!(shell.wheel(-1000));
     assert_eq!(shell.page().container_scroll(box_id).1, 120.0, "最大偏移 = 内容高 - 视口高");

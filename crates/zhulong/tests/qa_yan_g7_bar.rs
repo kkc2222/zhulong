@@ -47,7 +47,7 @@ fn make_shell() -> BrowserShell {
 }
 
 fn node_by_id(shell: &BrowserShell, id: &str) -> NodeId {
-    let dom = shell.page().dom();
+    let dom = shell.page().dom().clone();
     dom.descendants(dom.document())
         .find(|&n| dom.attr(n, "id") == Some(id))
         .unwrap_or_else(|| panic!("自造夹具应含 id={id}"))

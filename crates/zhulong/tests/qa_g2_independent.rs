@@ -135,8 +135,9 @@ fn fresh_full(path: &Path, scroll: (f32, f32), width: u32, height: u32) -> Vec<u
 /// 全新外壳默认 (false,false)，须对齐否则工具栏像素差异会被误判为内容 bug。
 fn fresh_full_with_flags(path: &Path, scroll: (f32, f32), width: u32, height: u32, history: (bool, bool)) -> Vec<u8> {
     let fresh = BrowserShell::open(path, width, height, &BitmapFont).expect("全新 Page::load");
+    let guard = fresh.page();
     shell_canvas(
-        fresh.page(), fresh.path(), scroll, width, height, &BitmapFont,
+        &guard, fresh.path(), scroll, width, height, &BitmapFont,
         None, history, None,
     )
     .rgba8()
@@ -158,7 +159,7 @@ fn alpha_html() -> String {
 /// 冻结全量 oracle：shell_canvas 对同一外壳状态做一次完整重绘。
 fn oracle(shell: &BrowserShell, width: u32, height: u32) -> Vec<u8> {
     shell_canvas(
-        shell.page(),
+        &shell.page(),
         shell.path(),
         shell.scroll(),
         width,
@@ -370,7 +371,7 @@ fn 容器与页面叠加反向滚动逐像素一致() {
     let (w, h) = (432u32, 288u32); // 内容高 240，工程师用 500×300
     let path = write_v("overlay", &overlay_html());
     let mut shell = BrowserShell::open(&path, w, h, &BitmapFont).expect("打开叠加夹具");
-    let box_id = node_of(shell.page(), "box");
+    let box_id = node_of(&shell.page(), "box");
 
     shell.render_incremental(&BitmapFont);
     // 容器先滚 72（工程师用 120）。
@@ -504,8 +505,8 @@ fn 容器偏移变化脏区为零仍重绘且灰条正确() {
     assert_eq!(after, oracle(&shell, w, h), "容器滚动帧必须与全量逐字节相等");
 
     // 滚动条 10px 灰条位置 / 颜色与全量一致。
-    let box_id = node_of(shell.page(), "box");
-    let clip = clip_of(shell.page(), box_id);
+    let box_id = node_of(&shell.page(), "box");
+    let clip = clip_of(&shell.page(), box_id);
     let bar_x = (clip.right() - 5.0) as usize;
     let bar_y = (clip.y + 8.0) as usize + TOOLBAR_HEIGHT as usize;
     let full = oracle(&shell, w, h);
@@ -521,8 +522,8 @@ fn 嵌套容器按节点单层滚动不破坏另一层() {
     let (w, h) = (400u32, 280u32);
     let path = write_v("nested", &nested_html());
     let mut shell = BrowserShell::open(&path, w, h, &BitmapFont).expect("打开嵌套夹具");
-    let outer = node_of(shell.page(), "outer");
-    let inner = node_of(shell.page(), "inner");
+    let outer = node_of(&shell.page(), "outer");
+    let inner = node_of(&shell.page(), "inner");
 
     shell.render_incremental(&BitmapFont);
     // 指针落在内层容器内部（内容坐标约 (100, 60)）。
@@ -646,7 +647,7 @@ fn 内核片段无法对齐时脏区退化为整视口() {
 fn immutable_probe(shell: &BrowserShell, w: u32, h: u32) -> (Vec<u8>, Vec<u8>, PaintStats) {
     let a = shell.render(&BitmapFont).rgba8();
     let b = shell_canvas(
-        shell.page(), shell.path(), shell.scroll(), w, h, &BitmapFont,
+        &shell.page(), shell.path(), shell.scroll(), w, h, &BitmapFont,
         shell.status(), shell.history_flags(), None,
     ).rgba8();
     let c = shell.paint_stats();

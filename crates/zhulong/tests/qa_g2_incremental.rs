@@ -137,7 +137,7 @@ fn inside(rect: Rect, x: usize, y: usize) -> bool {
 /// 全量 oracle：冻结的 `shell_canvas` 对同一页面状态做一次完整重绘。
 fn oracle_no_editor(shell: &BrowserShell, width: u32, height: u32) -> Vec<u8> {
     shell_canvas(
-        shell.page(),
+        &shell.page(),
         shell.path(),
         shell.scroll(),
         width,
@@ -232,7 +232,7 @@ fn 容器滚动在重排脏区为零时仍走增量() {
     let path = write_page("container", CONTAINER_HTML);
     let (width, height) = (500u32, 300u32);
     let mut shell = BrowserShell::open(&path, width, height, &BitmapFont).expect("打开页面");
-    let box_id = node_of(shell.page(), "box");
+    let box_id = node_of(&shell.page(), "box");
     let mut unchanged = shell.page().clone();
     assert_eq!(unchanged.relayout_dirty(&BitmapFont), Rect::ZERO, "仅容器偏移变化不改布局脏区");
 

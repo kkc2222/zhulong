@@ -12,12 +12,14 @@ pub mod window_tasks;
 mod scrollbar_overlay;
 mod zoom;
 
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use zl_css::BorderStyle;
 use zl_engine::Page;
+use zl_kernel::{PageId, SharedPage, SharedPageExt};
 use zl_geom::{Color, Edges, Rect};
 use zl_kernel::{resolve_url, Kernel, LoadError, LoadedDocument, NetworkContextId};
 use zl_paint::{draw_border, Canvas};
@@ -25,6 +27,7 @@ use zl_platform::font::{FontLocator, SystemFontLocator, FONT_FAMILY_NAMES};
 use zl_platform::{Cursor, Event, Key, Window, WindowKey, WindowSet};
 use zl_text::{BitmapFont, PixelSink, SharedTextEngine, TextEngine};
 
+use crate::gui_page_host::{pump_gui_service, touch_page};
 use crate::bookmarks::{bookmark_path, load_bookmarks, save_bookmarks, toggle_bookmark, Bookmark};
 use crate::find::{FindSnapshot, FindState};
 use crate::window_tasks::{TaskStrip, MAX_TASKS};
@@ -71,6 +74,27 @@ impl Default for PaintStats {
             last_dirty: Rect::ZERO,
             last_path: "idle",
         }
+    }
+}
+
+/// [`BrowserShell::page`] 的只读守卫：仅暴露 `&Page`，不提供写句柄。
+///
+/// `SharedPage = Arc<Mutex<Page>>` 无法直接返回 `&Page`；这里用标准库
+/// `MutexGuard` 实现 `Deref<Target = Page>`，既有 `shell.page().viewport()`
+/// 一类调用保持源码形态，只有「把引用跨语句持有」的少数测试需要适配。
+pub struct PageGuard<'a>(MutexGuard<'a, Page>);
+
+impl Deref for PageGuard<'_> {
+    type Target = Page;
+
+    fn deref(&self) -> &Page {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for PageGuard<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.debug_struct("PageGuard").finish_non_exhaustive()
     }
 }
 
@@ -627,7 +651,12 @@ pub fn resolve_link_location(current: &Location, href: &str) -> Location {
 /// 当前位置既可以是**本地文件**，也可以是 **URL**：两种形态都存在历史栈里，
 /// 切换时只是换一种加载方式。
 pub struct BrowserShell {
-    page: Page,
+    /// 页面唯一句柄（与 Kernel 的 PageRegistry 共享同一份 Dom/StyleTree）。
+    page: SharedPage,
+    /// 本窗口页面在共享注册表里的编号；未登记时为 `None`。
+    page_id: Option<PageId>,
+    /// 承载本窗口的窗口号；未挂到窗口集合时为 `None`。
+    window_key: Option<WindowKey>,
     /// 当前置的显示文本（本地路径或 URL 原文）。
     path: PathBuf,
     /// 当前位置。
@@ -682,7 +711,9 @@ impl BrowserShell {
     pub fn open(path: &Path, width: u32, height: u32, text: &dyn TextEngine) -> Result<BrowserShell, String> {
         let page = load_file(path, width, content_height(height), text)?;
         let mut shell = BrowserShell {
-            page,
+            page: <SharedPage as SharedPageExt>::new(page),
+            page_id: None,
+            window_key: None,
             path: path.to_path_buf(),
             location: Location::File(path.to_path_buf()),
             history: vec![Location::File(path.to_path_buf())],
@@ -729,7 +760,9 @@ impl BrowserShell {
             .map_err(|failure| failure.message())?;
         let landed = landed.unwrap_or_else(|| location.clone());
         let mut shell = BrowserShell {
-            page,
+            page: <SharedPage as SharedPageExt>::new(page),
+            page_id: None,
+            window_key: None,
             path: location_display_path(&landed),
             location: landed.clone(),
             history: vec![landed],
@@ -774,7 +807,57 @@ impl BrowserShell {
         session: Option<Session>,
     ) -> BrowserShell {
         let mut shell = BrowserShell {
+            page: <SharedPage as SharedPageExt>::new(page),
+            page_id: None,
+            window_key: None,
+            path: location_display_path(location),
+            location: location.clone(),
+            history: vec![location.clone()],
+            index: 0,
+            scroll: (0.0, 0.0),
+            width,
+            height,
+            status: None,
+            session,
+            editor: None,
+            pointer: (0.0, 0.0),
+            content: None,
+            painted_scroll: (0.0, 0.0),
+            painted_size: (0, 0),
+            paint_generation: 0,
+            painted_generation: 0,
+            painted_container_scroll: Vec::new(),
+            stats: PaintStats::default(),
+            find: None,
+            history_overlay: None,
+            bookmarks: Vec::new(),
+            last_query: String::new(),
+            find_generation: 0,
+            zoom_percent: 100,
+            scroll_hover: None,
+            scroll_drag: None,
+        };
+        shell.load_startup_bookmarks();
+        shell
+    }
+
+    /// 用共享页面句柄建立外壳（`page.open` 的新窗口入口）。
+    ///
+    /// 与 [`BrowserShell::open_location`] 的唯一区别是页面已经由内核加载好，
+    /// 这里只接住同一个 `SharedPage`，不重新下载、不重新解析。
+    pub fn from_shared_page(
+        page: SharedPage,
+        page_id: PageId,
+        _final_url: String,
+        location: &Location,
+        width: u32,
+        height: u32,
+        session: Option<Session>,
+    ) -> BrowserShell {
+        let mut shell = BrowserShell {
             page,
+            page_id: Some(page_id),
+            window_key: None,
             path: location_display_path(location),
             location: location.clone(),
             history: vec![location.clone()],
@@ -831,8 +914,8 @@ impl BrowserShell {
                 self.stats = PaintStats::default();
             }
             let (width, height) = self.logical_viewport();
-            self.page.set_viewport(viewport(width, height), text);
-            self.scroll = self.page.clamp_scroll(self.scroll);
+            self.page.write(|page| page.set_viewport(viewport(width, height), text));
+            self.scroll = self.page.read(|page| page.clamp_scroll(self.scroll));
             self.content = None;
             self.bump_paint_generation();
         }
@@ -891,9 +974,35 @@ impl BrowserShell {
         )
     }
 
-    /// 当前页面。
-    pub fn page(&self) -> &Page {
-        &self.page
+    /// 当前页面的只读守卫（与 `PageRegistry` 共享同一份页面）。
+    pub fn page(&self) -> PageGuard<'_> {
+        PageGuard(self.page.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+    }
+
+    /// 页面的共享句柄（供注册表登记与 MCP 侧读取，不复制 DOM）。
+    pub fn shared_page(&self) -> SharedPage {
+        self.page.clone()
+    }
+
+    /// 本窗口在共享注册表里的页面号。
+    pub fn page_id(&self) -> Option<PageId> {
+        self.page_id
+    }
+
+    /// 把当前页面同步到共享注册表；无 GUI 运行时保持离线语义。
+    fn register_shared_page(&mut self, landed: &Location) {
+        let Some(window_id) = self.window_key else { return; };
+        let requested_url = location_requested_url(landed);
+        let final_url = requested_url.clone();
+        let title = title_of(&self.page(), &self.path);
+        self.page_id = crate::gui_page_host::register_shell_page(
+            self.page.clone(),
+            self.page_id,
+            requested_url,
+            final_url,
+            title,
+            window_id,
+        );
     }
 
     /// 当前页面路径。
@@ -910,7 +1019,7 @@ impl BrowserShell {
 
     /// 窗口标题。
     pub fn title(&self) -> String {
-        format!("烛龙浏览器 — {}", title_of(&self.page, &self.path))
+        format!("烛龙浏览器 — {}", title_of(&self.page(), &self.path))
     }
 
     /// 当前滚动位置。
@@ -969,8 +1078,8 @@ impl BrowserShell {
         self.width = width;
         self.height = height;
         let (logical_w, logical_h) = self.logical_viewport();
-        self.page.set_viewport(viewport(logical_w, logical_h), text);
-        self.scroll = self.page.clamp_scroll(self.scroll);
+        self.page.write(|page| page.set_viewport(viewport(logical_w, logical_h), text));
+        self.scroll = self.page.read(|page| page.clamp_scroll(self.scroll));
         self.bump_paint_generation();
     }
 
@@ -985,9 +1094,9 @@ impl BrowserShell {
     fn hit_scrollbar(&self, x: f32, y: f32) -> Option<scrollbar_overlay::ScrollbarHit> {
         let (logical_x, logical_y) = self.screen_to_logical(x, y);
         let mut hit = None;
-        for (node, bar) in self.page.scrollbar_rects(self.scroll) {
-            let max_scroll = self.page.scroll_range(node).1.1;
-            let (_, current) = self.page.container_scroll(node);
+        for (node, bar) in self.page.read(|page| page.scrollbar_rects(self.scroll)) {
+            let max_scroll = self.page.read(|page| page.scroll_range(node)).1.1;
+            let (_, current) = self.page.read(|page| page.container_scroll(node));
             let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, current);
             if let Some(part) = scrollbar_overlay::classify_hit(bar, thumb, logical_x, logical_y) {
                 hit = Some(scrollbar_overlay::ScrollbarHit { node, part, bar, thumb });
@@ -1017,13 +1126,13 @@ impl BrowserShell {
             return false;
         };
         self.pointer = (x, y);
-        let Some(bar) = self.page.scrollbar_rects(self.scroll).into_iter()
+        let Some(bar) = self.page.read(|page| page.scrollbar_rects(self.scroll)).into_iter()
             .find(|(node, _)| *node == drag.node)
             .map(|(_, rect)| rect)
         else {
             return false;
         };
-        let max_scroll = self.page.scroll_range(drag.node).1.1;
+        let max_scroll = self.page.read(|page| page.scroll_range(drag.node)).1.1;
         let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, drag.start_scroll_y);
         let travel = bar.height - thumb.height;
         let (_, ratio_y) = self.content_scale();
@@ -1036,8 +1145,8 @@ impl BrowserShell {
             drag.start_scroll_y + delta_logical * max_scroll / travel,
             max_scroll,
         );
-        let (current_x, _) = self.page.container_scroll(drag.node);
-        self.page.set_container_scroll(drag.node, (current_x, next))
+        let (current_x, _) = self.page.read(|page| page.container_scroll(drag.node));
+        self.page.write(|page| page.set_container_scroll(drag.node, (current_x, next)))
     }
 
     /// 只在交互态叠加滑块；无悬停且无拖动时一行不落笔。
@@ -1055,12 +1164,12 @@ impl BrowserShell {
             self.width as f32,
             content_height(self.height) as f32,
         );
-        for (owner, bar) in self.page.scrollbar_rects(self.scroll) {
+        for (owner, bar) in self.page.read(|page| page.scrollbar_rects(self.scroll)) {
             if owner != node {
                 continue;
             }
-            let max_scroll = self.page.scroll_range(owner).1.1;
-            let (_, current) = self.page.container_scroll(owner);
+            let max_scroll = self.page.read(|page| page.scroll_range(owner)).1.1;
+            let (_, current) = self.page.read(|page| page.container_scroll(owner));
             let thumb = scrollbar_overlay::thumb_rect(bar, max_scroll, current);
             let screen_bar = self.logical_rect_to_screen(bar);
             let screen_thumb = self.logical_rect_to_screen(thumb);
@@ -1085,17 +1194,17 @@ impl BrowserShell {
         // 缩放态按 PRD C4 默认口径把物理滚轮量换算成逻辑像素；默认态逐字为原值。
         let step = if self.zoom_is_default() { delta as f32 } else { delta as f32 / self.zoom() };
         if page_y >= 0.0 {
-            if let Some(node) = self.page.scrollable_container_at(page_x, page_y, self.scroll) {
+            if let Some(node) = self.page.read(|page| page.scrollable_container_at(page_x, page_y, self.scroll)) {
                 // 滚轮约定「向上为正」，容器偏移「向下为正」，两套符号在这里对一次（D-67）。
-                let (x, y) = self.page.container_scroll(node);
-                if self.page.set_container_scroll(node, (x, y - step)) {
+                let (x, y) = self.page.read(|page| page.container_scroll(node));
+                if self.page.write(|page| page.set_container_scroll(node, (x, y - step))) {
                     return true;
                 }
             }
         }
         let previous = self.scroll;
         self.scroll.1 -= step;
-        self.scroll = self.page.clamp_scroll(self.scroll);
+        self.scroll = self.page.read(|page| page.clamp_scroll(self.scroll));
         // 判定「是否真的动了」必须跟滚动前的值比：拿夹取后的值跟自己比永远是 false，
         // 窗口就不会重绘（旧实现的滚轮等于失效）。
         self.scroll != previous
@@ -1192,16 +1301,16 @@ impl BrowserShell {
             }
             Key::Down => self.scroll_by(40.0),
             Key::Up => self.scroll_by(-40.0),
-            Key::PageDown => self.scroll_by(self.page.viewport().height * 0.8),
-            Key::PageUp => self.scroll_by(-self.page.viewport().height * 0.8),
+            Key::PageDown => self.scroll_by(self.page.read(|page| page.viewport()).height * 0.8),
+            Key::PageUp => self.scroll_by(-self.page.read(|page| page.viewport()).height * 0.8),
             Key::Home => {
                 self.scroll.1 = 0.0;
-                self.scroll = self.page.clamp_scroll(self.scroll);
+                self.scroll = self.page.read(|page| page.clamp_scroll(self.scroll));
                 ShellCommand::Repaint
             }
             Key::End => {
                 self.scroll.1 = f32::INFINITY;
-                self.scroll = self.page.clamp_scroll(self.scroll);
+                self.scroll = self.page.read(|page| page.clamp_scroll(self.scroll));
                 ShellCommand::Repaint
             }
             // Ctrl+L：聚焦地址栏（交互约定：清空现有文本、插入符到行首）
@@ -1426,9 +1535,13 @@ impl BrowserShell {
 
     /// 以当前页的片段重算命中集，并把中文提示写进状态栏。
     fn refresh_find_status(&mut self) {
-        let fragments = self.page.layout().fragments();
-        if let Some(state) = self.find.as_mut() {
-            let message = state.recompute(&fragments);
+        // 片段切片借用页面守卫，必须在同一次只读借用里完成重算。
+        let find = &mut self.find;
+        let message = self.page.read(|page| {
+            let fragments = page.layout().fragments();
+            find.as_mut().map(|state| state.recompute(&fragments))
+        });
+        if let Some(message) = message {
             self.status = Some(message);
         }
     }
@@ -1504,7 +1617,7 @@ impl BrowserShell {
 
     fn scroll_by(&mut self, dy: f32) -> ShellCommand {
         self.scroll.1 += dy;
-        self.scroll = self.page.clamp_scroll(self.scroll);
+        self.scroll = self.page.read(|page| page.clamp_scroll(self.scroll));
         ShellCommand::Repaint
     }
 
@@ -1571,9 +1684,9 @@ impl BrowserShell {
         // 滑块/轨道优先于内容链接：命中灰条后绝不误触下面的链接。
         if let Some(hit) = self.hit_scrollbar(x, y) {
             self.scroll_hover = Some(hit.node);
-            let max_scroll = self.page.scroll_range(hit.node).1.1;
-            let (_, current) = self.page.container_scroll(hit.node);
-            let (current_x, _) = self.page.container_scroll(hit.node);
+            let max_scroll = self.page.read(|page| page.scroll_range(hit.node)).1.1;
+            let (_, current) = self.page.read(|page| page.container_scroll(hit.node));
+            let (current_x, _) = self.page.read(|page| page.container_scroll(hit.node));
             match hit.part {
                 scrollbar_overlay::ScrollbarPart::Thumb => {
                     self.scroll_drag = Some(scrollbar_overlay::ScrollDrag {
@@ -1592,13 +1705,13 @@ impl BrowserShell {
                         current + step
                     };
                     let next = scrollbar_overlay::clamp_scroll_y(target, max_scroll);
-                    self.page.set_container_scroll(hit.node, (current_x, next));
+                    self.page.write(|page| page.set_container_scroll(hit.node, (current_x, next)));
                     return true;
                 }
             }
         }
         self.scroll_hover = None;
-        let href = self.page.link_at(logical_x, logical_y, self.scroll);
+        let href = self.page.read(|page| page.link_at(logical_x, logical_y, self.scroll));
         let Some(href) = href else {
             return blurred;
         };
@@ -1628,7 +1741,7 @@ impl BrowserShell {
             return false;
         }
         let (logical_x, logical_y) = self.screen_to_logical(x, y);
-        self.page.link_at(logical_x, logical_y, self.scroll).is_some()
+        self.page.read(|page| page.link_at(logical_x, logical_y, self.scroll)).is_some()
     }
 
     /// 打开新页面并压入历史栈（最多 100 条）。
@@ -1660,11 +1773,12 @@ impl BrowserShell {
             self.index = self.history.len() - 1;
         }
         self.path = location_display_path(&landed);
-        self.location = landed;
-        self.page = page;
+        self.location = landed.clone();
+        self.page = <SharedPage as SharedPageExt>::new(page);
         self.scroll = (0.0, 0.0);
         self.status = None;
         self.bump_paint_generation();
+        self.register_shared_page(&landed);
     }
 
     /// 后退。
@@ -1715,7 +1829,7 @@ impl BrowserShell {
     fn render_scaled_full(&mut self, text: &dyn TextEngine) -> Canvas {
         let (logical_w, logical_h) = self.logical_viewport();
         let mut offscreen = Canvas::new(logical_w as usize, logical_h as usize);
-        self.page.paint(&mut offscreen, self.scroll, text, BACKGROUND);
+        self.page.read(|page| page.paint(&mut offscreen, self.scroll, text, BACKGROUND));
         let content_h = content_height(self.height);
         let content = zoom::resample_nearest(&offscreen, self.width as usize, content_h as usize);
         self.stats.full_paints += 1;
@@ -1723,7 +1837,7 @@ impl BrowserShell {
         self.stats.last_path = "full_zoom";
         Self::compose_frame(
             &content,
-            &self.page,
+            &self.page(),
             &self.path,
             self.width,
             self.height,
@@ -1737,7 +1851,7 @@ impl BrowserShell {
     /// 把工具栏与网页内容合成一张完整画布，方便窗口上屏与截图复用。
     pub fn render(&self, text: &dyn TextEngine) -> Canvas {
         shell_canvas(
-            &self.page,
+            &self.page(),
             &self.path,
             self.scroll,
             self.width,
@@ -1759,7 +1873,7 @@ impl BrowserShell {
             frame.fill(Color::WHITE);
             Self::compose_toolbar(
                 &mut frame,
-                &self.page,
+                &self.page(),
                 &self.path,
                 self.width,
                 text,
@@ -1782,20 +1896,20 @@ impl BrowserShell {
         let mut painted_now = false;
         if structural {
             // 首帧 / resize / 导航：页面、尺寸、容器偏移全部重建基准。
-            self.page.paint(&mut content, self.scroll, text, BACKGROUND);
+            self.page.read(|page| page.paint(&mut content, self.scroll, text, BACKGROUND));
             self.stats.full_paints += 1;
             self.stats.last_dirty = viewport;
             self.stats.last_path = "full_paint";
             self.painted_scroll = self.scroll;
             self.painted_size = (self.width, content_h);
             self.painted_generation = self.paint_generation;
-            self.painted_container_scroll = self.page.container_scroll_entries();
+            self.painted_container_scroll = self.page.read(|page| page.container_scroll_entries());
         } else {
             // ① 页面级滚动：判脏键是滚动前的值（D-85），基准恒取上次实际绘制值。
             if self.scroll != self.painted_scroll {
-                let bg = self.page.canvas_background(BACKGROUND);
-                let next = self.page.clamp_scroll(self.scroll);
-                let prev = self.page.clamp_scroll(self.painted_scroll);
+                let bg = self.page.read(|page| page.canvas_background(BACKGROUND));
+                let next = self.page.read(|page| page.clamp_scroll(self.scroll));
+                let prev = self.page.read(|page| page.clamp_scroll(self.painted_scroll));
                 let (dx, dy) = (prev.0 - next.0, prev.1 - next.1);
                 // 降级判据：非有限坐标 / 半透明底色 / 非整数位移 / 片段无法对齐。
                 let unsafe_scroll = !self.scroll.0.is_finite()
@@ -1806,7 +1920,7 @@ impl BrowserShell {
                 let mut scroll_fallback = unsafe_scroll;
                 let mut dirty = Rect::ZERO;
                 if !scroll_fallback {
-                    dirty = self.page.set_scroll(&mut content, self.scroll, self.painted_scroll, text, BACKGROUND);
+                    dirty = self.page.write(|page| page.set_scroll(&mut content, self.scroll, self.painted_scroll, text, BACKGROUND));
                     if Self::dirty_too_large(dirty, viewport) {
                         // set_scroll 内部因半透明 / 非整数走了全量，按降级记账。
                         scroll_fallback = true;
@@ -1831,13 +1945,13 @@ impl BrowserShell {
             }
             // ② 容器偏移变化：relayout_dirty()==ZERO 也不得跳过（D-81）。
             if !full_painted {
-                let current = self.page.container_scroll_entries();
+                let current = self.page.read(|page| page.container_scroll_entries());
                 let changed = Self::changed_container_nodes(&self.painted_container_scroll, &current);
                 if !changed.is_empty() {
-                    let clip = Self::container_dirty(&self.page, &changed);
+                    let clip = Self::container_dirty(&self.page(), &changed);
                     let region = clip.map(|r| r.translate(-self.scroll.0, -self.scroll.1));
                     let can_incremental = !unsafe_scroll_now(self.scroll)
-                        && self.page.canvas_background(BACKGROUND).a >= 1.0
+                        && self.page.read(|page| page.canvas_background(BACKGROUND)).a >= 1.0
                         && region.is_some_and(|r| !Self::dirty_too_large(r, viewport));
                     if !can_incremental {
                         // 容器 clip 缺失 / 面积达标 / 坐标异常：宁可全量，不可算错。
@@ -1847,7 +1961,7 @@ impl BrowserShell {
                     } else {
                         let region = region.unwrap_or(Rect::ZERO);
                         let region = Self::clamp_viewport(region, viewport);
-                        let dirty = self.page.repaint_region(&mut content, self.scroll, text, BACKGROUND, region);
+                        let dirty = self.page.write(|page| page.repaint_region(&mut content, self.scroll, text, BACKGROUND, region));
                         if dirty == Rect::ZERO {
                             if !painted_now {
                                 self.stats.skipped += 1;
@@ -1865,7 +1979,7 @@ impl BrowserShell {
             }
             // ③ 内容变化结算点：脏区相对 scroll 0，先 -scroll 回当前视口。
             if !full_painted {
-                let dirty_0 = self.page.relayout_dirty(text);
+                let dirty_0 = self.page.write(|page| page.relayout_dirty(text));
                 if dirty_0 == Rect::ZERO {
                     if !painted_now {
                         self.stats.skipped += 1;
@@ -1877,10 +1991,10 @@ impl BrowserShell {
                         viewport,
                     );
                     if !unsafe_scroll_now(self.scroll)
-                        && self.page.canvas_background(BACKGROUND).a >= 1.0
+                        && self.page.read(|page| page.canvas_background(BACKGROUND)).a >= 1.0
                         && !Self::dirty_too_large(region, viewport)
                     {
-                        let dirty = self.page.repaint_region(&mut content, self.scroll, text, BACKGROUND, region);
+                        let dirty = self.page.write(|page| page.repaint_region(&mut content, self.scroll, text, BACKGROUND, region));
                         if dirty == Rect::ZERO {
                             if !painted_now {
                                 self.stats.skipped += 1;
@@ -1899,7 +2013,7 @@ impl BrowserShell {
         }
         let frame = Self::compose_frame(
             &content,
-            &self.page,
+            &self.page(),
             &self.path,
             self.width,
             self.height,
@@ -2178,14 +2292,14 @@ impl BrowserShell {
         // 必须丢弃旧像素：半透明底色下 `page.paint` 用 `color.over(旧像素)` 填底，
         // 复用持久画布会二次合成变暗；冻结的 `render()` 每帧新建画布正是这个口径。
         *content = Canvas::new(self.width as usize, content_h as usize);
-        self.page.paint(content, self.scroll, text, BACKGROUND);
+        self.page.read(|page| page.paint(content, self.scroll, text, BACKGROUND));
         self.stats.full_paints += 1;
         self.stats.last_dirty = viewport;
         self.stats.last_path = "full_fallback";
         self.painted_scroll = self.scroll;
         self.painted_size = (self.width, content_h);
         self.painted_generation = self.paint_generation;
-        self.painted_container_scroll = self.page.container_scroll_entries();
+        self.painted_container_scroll = self.page.read(|page| page.container_scroll_entries());
     }
 
     /// 脏区面积是否达到视口的 50%（含整视口）。
@@ -2282,6 +2396,15 @@ pub fn address_bar_rect(window_width: u32) -> Rect {
 }
 
 /// 位置的显示文本：本地路径原样，URL 当作路径文本用。
+/// 页面登记用的请求地址：本地文件转成 `file:` URL，URL 原样保留。
+fn location_requested_url(location: &Location) -> String {
+    match location {
+        Location::Url(url) => url.clone(),
+        Location::File(path) => zl_platform::path::path_to_file_url(path)
+            .unwrap_or_else(|_| path.display().to_string()),
+    }
+}
+
 fn location_display_path(location: &Location) -> PathBuf {
     match location {
         Location::File(path) => path.clone(),
@@ -2677,6 +2800,9 @@ fn close_slot(
     tasks: &mut TaskStrip,
     key: WindowKey,
 ) -> Option<WindowKey> {
+    if let Some(slot) = slots.iter().find(|slot| slot.key == key) {
+        crate::gui_page_host::retire_shell_page(slot.shell.page_id());
+    }
     set.close(key);
     tasks.close(key);
     slots.retain(|slot| slot.key != key);
@@ -2684,12 +2810,14 @@ fn close_slot(
 }
 
 /// 把首个外壳与窗口装配成循环需要的集合、槽位与任务条。
-fn first_window_state(window: Window, shell: BrowserShell) -> (WindowSet, Vec<WindowSlot>, TaskStrip) {
+fn first_window_state(window: Window, mut shell: BrowserShell) -> (WindowSet, Vec<WindowSlot>, TaskStrip) {
     let mut set = WindowSet::new();
     let key = set.attach(window);
+    shell.window_key = Some(key);
     let mut tasks = TaskStrip::new();
     // 空任务条上的首个标识必然登记成功，并自动成为当前任务。
     let _ = tasks.open(key);
+    shell.register_shared_page(&shell.location.clone());
     let slots = vec![WindowSlot { key, shell, cursor: Cursor::Arrow }];
     (set, slots, tasks)
 }
@@ -2763,14 +2891,34 @@ fn run_window_set_loop<F>(
 where
     F: Fn(&str, u32, u32) -> Result<Window, String>,
 {
+    // GUI 运行时只在真正有会话的窗口循环里启动；离屏与纯注入入口零副作用（D-201）。
+    let has_session = slots.iter().any(|slot| slot.shell.session.is_some());
+    if has_session {
+        let (width, height) = slots
+            .first()
+            .map(|slot| (slot.shell.width, slot.shell.height))
+            .unwrap_or((1024, 720));
+        // 绑定失败不打断窗口：页面工具降级为 E_IO，旧窗口行为零改（§5.4）。
+        let _ = crate::gui_page_host::setup_gui_runtime(width, height);
+        for slot in slots.iter_mut() {
+            let location = slot.shell.location.clone();
+            slot.shell.register_shared_page(&location);
+        }
+    }
     for slot in slots.iter_mut() {
         if let Some(window) = set.window_mut(slot.key) {
             window.present(&slot.shell.render_with_overlays(text));
         }
     }
     while !tasks.is_empty() {
+        // 事件循环内同步服务一条 GUI 本地短连；无请求时立即返回（D-201 / D-202）。
+        if has_session {
+            let _ = pump_gui_service(&mut set, &mut slots, &mut tasks, text);
+        }
         let Some((key, event)) = set.poll_any_nonblocking(MULTI_POLL_TIMEOUT) else { continue; };
         let Some(source_index) = slots.iter().position(|slot| slot.key == key) else { continue; };
+        // 任一窗口的键鼠/导航事件都把它置为当前页（Q2 / §5.2）。
+        touch_page(slots[source_index].shell.page_id());
 
         // 四个命令键由循环前置拦截，不投递给外壳的普通键位处理。
         if let Event::Key(command) = event {
@@ -2870,6 +3018,9 @@ where
                 }
             }
         }
+    }
+    if has_session {
+        crate::gui_page_host::teardown_gui_runtime();
     }
     Ok(())
 }

@@ -80,7 +80,7 @@ fn to_screen(lx: f32, ly: f32, rx: f32, ry: f32) -> (f32, f32) {
 }
 
 fn node_by_id(shell: &BrowserShell, id: &str) -> NodeId {
-    let dom = shell.page().dom();
+    let dom = shell.page().dom().clone();
     dom.descendants(dom.document())
         .find(|&node| dom.attr(node, "id") == Some(id))
         .unwrap_or_else(|| panic!("自造夹具应含 id={id}"))
@@ -88,11 +88,12 @@ fn node_by_id(shell: &BrowserShell, id: &str) -> NodeId {
 
 /// 自造夹具中链接文本片段的逻辑矩形中心。
 fn anchor_center(shell: &BrowserShell) -> (f32, f32) {
-    let dom = shell.page().dom();
+    let dom = shell.page().dom().clone();
     let anchor = dom.descendants(dom.document())
         .find(|&node| dom.tag(node) == Some("a"))
         .expect("自造夹具应含链接");
-    let fragment = shell.page().layout().fragments().into_iter()
+    let __page_guard = shell.page();
+    let fragment = __page_guard.layout().fragments().into_iter()
         .find(|frag| !frag.text.is_empty() && frag.node.is_some_and(|n| dom.ancestors(n).any(|a| a == anchor)))
         .expect("链接应有文本片段");
     (fragment.rect.x + 3.0, fragment.rect.y + fragment.rect.height * 0.5)
@@ -233,7 +234,7 @@ fn 三档缩放下链接命中手形指针与命中测试同点一致() {
             "{target}% 档 link_at 应命中自造链接"
         );
         let hit = shell.page().hit_test(lx, ly, scroll).expect("应命中文本");
-        let dom = shell.page().dom();
+        let dom = shell.page().dom().clone();
         assert!(dom.ancestors(hit.node).any(|n| dom.tag(n) == Some("a")), "{target}% 档 hit_test 节点错");
         assert_eq!(
             shell.page().scrollable_container_at(lx, ly, scroll),
@@ -323,7 +324,7 @@ fn 缩放态查找高亮中心落在内容区且反算仍命中同一文本() {
     let lx = (cx + 0.5) * rx;
     let ly = (cy + 0.5 - TOOLBAR_HEIGHT as f32) * ry;
     let hit = shell.page().hit_test(lx, ly, scroll).expect("高亮中心反算应命中文本");
-    let dom = shell.page().dom();
+    let dom = shell.page().dom().clone();
     let anchor = dom.descendants(dom.document()).find(|&n| dom.tag(n) == Some("a")).expect("夹具应含链接");
     assert!(
         dom.ancestors(hit.node).any(|n| n == anchor),

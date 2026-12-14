@@ -56,7 +56,7 @@ fn logical_to_screen(lx: f32, ly: f32) -> (f32, f32) {
 }
 
 fn node_with_id(shell: &BrowserShell, id: &str) -> NodeId {
-    let dom = shell.page().dom();
+    let dom = shell.page().dom().clone();
     dom.descendants(dom.document())
         .find(|&node| dom.attr(node, "id") == Some(id))
         .expect("夹具应包含目标节点")
@@ -69,11 +69,12 @@ fn content_bytes(canvas: &Canvas) -> Vec<u8> {
 }
 
 fn anchor_point(shell: &BrowserShell) -> (f32, f32) {
-    let dom = shell.page().dom();
+    let dom = shell.page().dom().clone();
     let anchor = dom.descendants(dom.document())
         .find(|&node| dom.tag(node) == Some("a"))
         .expect("夹具应包含链接");
-    let fragment = shell.page().layout().fragments().into_iter()
+    let __page_guard = shell.page();
+    let fragment = __page_guard.layout().fragments().into_iter()
         .find(|fragment| {
             if fragment.text.is_empty() {
                 return false;
@@ -165,7 +166,7 @@ fn 一五倍缩放下三命中接口滚轮与高亮同点一致() {
 
     assert_eq!(shell.page().link_at(logical_x, logical_y, scroll).as_deref(), Some("next.html"));
     let hit_node = shell.page().hit_test(logical_x, logical_y, scroll).expect("应命中文本").node;
-    let dom = shell.page().dom();
+    let dom = shell.page().dom().clone();
     assert!(dom.ancestors(hit_node).any(|node| dom.tag(node) == Some("a")));
     assert_eq!(shell.page().scrollable_container_at(logical_x, logical_y, scroll), Some(box_node));
 
