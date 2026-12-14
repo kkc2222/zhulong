@@ -5,10 +5,10 @@
 
 | 项 | 值 |
 | --- | --- |
-| 快照日期 | 2026-12-12 |
-| 当前 HEAD | 批次 2 缩放/滚动条/接缝根治结项（工程师 `a069c10`~`808c9b4` → QA 自造 `6ea6abc`/`466a1f9`/`4ef99fa` → 三档运行时拖动 `732abd0` → PRD/设计 `97d43c6` → 文档快照收尾）；见 `git log -1` |
-| 远程 | `origin/main` 原同步至 `36fff6f`（批次 1 grid 结项，基线 2516）；本次收尾将批次 2 的 8 个提交 + 文档快照整体推送同步 |
-| 全量测试基线 | **2558 通过 / 0 失败 / 6 忽略**（2026-12-12 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 运行时实测、退出码 0，遍历全部 `test result:` 行求和、零失败行、忽略项不增；grid 终态 2516 → 批次 2 工程师自测 +13 = 2529 → QA 25 例 = 2554 → 三档运行时拖动 4 例 = 2558；主理人在最终 HEAD 独立复跑 EXIT=0，与 QA 全量日志 `qa_yan_g7_r2_full_baseline.txt` 一致） |
+| 快照日期 | 2026-12-14 |
+| 当前 HEAD | 批次 3 多窗口与任务切换 + 可用性修复（地址栏 meta 刷新桩页/建连超时）结项：工程师 `0277c95` → net 修复 `aa93b05` → QA 自造 `qa_yan_g8_*` 31 例 `ROUTE: NoOne`；见 `git log -1` |
+| 远程 | `origin/main` 原同步至批次 2 结项 `52969cf`（基线 2558）；本次收尾把 `0277c95`/`aa93b05` + 批次 3 文档与 QA 整体推送同步 |
+| 全量测试基线 | **2617 通过 / 0 失败 / 7 忽略**（2026-12-14 `RUSTFLAGS='--cfg getrandom_backend="windows_legacy"' cargo test --workspace --offline -j 2` 实测、退出码 0；批次 2 结项 2558 → 批次 3 工程师自测 +21 = 2579 → net 修复 +7 = 2586 → QA 自造 31 例 = 2617；忽略项 6 + 1 GUI 多窗 smoke = 7。QA 用 worktree 检出 `52969cf` 跑出 117 行逐字段行为指纹金标准，当前 HEAD 逐字段全绿；11 PNG `git hash-object` 与 HEAD blob 全 SAME；与 QA 全量日志 `qa_g8_full_baseline.log` 一致） |
 | 里程碑 | **M0–M8 全部完成**（均 QA `ROUTE: NoOne` 结项）；**M6B 完成**（2026-12-07：用户批准 `boa_engine = "=0.22.0"`，Boa 0.22 真实 JS 引擎适配器 + 页面内联 `<script>` 自动执行 + `--no-js` + 兼容冒烟与耗时基线；QA 自造 21 例对抗，Round 1 `ROUTE: NoOne`）；M7 语义完成；M8 扩展完成；**四组并行增强全部完成**（CSS 布局补齐 / GUI 消费增量 API / 字体文本质量 / 浏览器实用小功能，均 QA `ROUTE: NoOne`）；**内核渲染/解析缺口补齐完成**（表格 auto 列宽 + border-collapse + 1px 接缝小数滚动修复，QA 自造 17 例 `ROUTE: NoOne`）；**批次 1 grid 布局完成**（Display 末尾追加 Grid/InlineGrid + 显式 px/%/fr/auto 轨道 + gap + 自动/显式放置 + 增量安全门；QA Round1 抓 1 个真 P0「fr/auto 混合收缩固定轨」→ 修复 → Round2 10 例扩散全绿，`ROUTE: NoOne`）；**批次 2 缩放/滚动条/接缝根治完成**（Ctrl+±/0 外壳层位图缩放 + 交互态滑块拖动 + 整数滚动接缝根治，G5 绘制层零 diff 承诺书面解禁仅限增量 region 分支；QA 25 例 + 三档运行时拖动 4 例 `ROUTE: NoOne`）；剩余批次（多窗口/X11、CLI 脚本 DOM 回灌、M7/M8 遗留、R31/N21 真机）按用户裁定继续；G11 远端模型客户端、M8 的 H07-b 迁移执行 / H05-b 白名单扩展为 P1/P2 未做；M9 未开工 |
 | 依赖 | 30 个自有 crate + **用户批准的两枚第三方闭包**：`wasmi = "=0.32.3"`（仅 `zl-wasm`）与 **`boa_engine = "=0.22.0"`（仅 `zl-js-boa`，U-M6B-1）**；`Cargo.lock` 里 `source =` 157 行，逐包核验全部落在 wasmi ∪ boa 双闭包内（D-44/D-45 判定口径；QA 用自写解析器独立核对 + 假包负例拦截实证） |
 | `unsafe` 白名单 | 仅 `zl-platform/src/win32.rs`（25 处 `// SAFETY:`，M8 新增 1 处 RtlGenRandom 熵源）与 `zl-platform/src/schannel.rs`（14 处 `// SAFETY:`）；白名单外实际 unsafe 代码 0 处；M7/M8/M6B 新增 crate 全部 `forbid(unsafe_code)`（含 `zl-js-boa`，宿主回调走 D-46 零 unsafe 桥接） |
@@ -376,6 +376,17 @@
 | 证据 | 真机：`dist\烛龙浏览器.exe` 地址栏输 `www.baidu.com` 回车 → 标题变「百度一下，你就知道」、正文与页脚完整渲染（截图 `zl-baidu-fixed.png`）；命令行 `open https://baidu.com --headless` 从白页变正文，耗时 458 ms → 577 ms；`https://example.com` 22 049 ms → 1 321 ms |
 | 回归 | `crates/zhulong/tests/redirect_follow.rs`（3 例：302+meta 链、环形重定向上限、本地文件 meta 刷新）+ `zl-html` 4 例 meta 解析；全量 `cargo test --workspace --offline` **2617 通过 / 0 失败 / 7 忽略** |
 | 顺手修的 QA 缺陷 | `qa_yan_g8_tasks.rs:158` 原断言「聚焦未登记的任务应成功」（`focus(丁)`），与本用例「聚焦不存在返回假」自相矛盾，改为聚焦已存在的 `乙`；属批次 3 未提交 QA 文件的笔误，非实现问题 |
+
+## 批次 3：多窗口与任务切换（2026-12-14 结项，`ROUTE: NoOne`）
+
+| 项 | 实测值 |
+| --- | --- |
+| 提交链 | PRD `docs/31-windows-prd.md` → 设计 `docs/32-windows-design.md`（D-185～D-198，953 行，Y-1/Y-2 主理人已裁定 + H1/H2/H3 三条硬约束）→ 工程师 `0277c95`（T01～T03）→ QA 自造 `qa_yan_g8_*` 31 例 → 结项回写。net 修复 `aa93b05` 在 `0277c95` 之上落地，未触碰本批冻结面 |
+| 能力 | 平台层 `Key` 末尾追加 4 变体（NewWindow/CloseWindow/NextWindow/SwitchWindow）+ 纯函数 `translate_key`（旧 23 条映射逐字保留）；`WindowSet` 加法式 `attach`/`poll_any_nonblocking`（非首窗 `wait_event(Duration::ZERO)`，零 `poll_event()`）；GUI 新循环 `run_window_set_loop` 按来源 `WindowKey` 路由、每窗独立外壳与光标；`TaskStrip` 纯状态机（上限 9、open 不夺 active、关当前后一个优先/末尾回绕、越界无副作用）；Ctrl+T 新窗 / Ctrl+Tab / Alt+1..9 / Ctrl+W / 点 X 关窗；关窗不再靠线程级 `WM_QUIT`，退出唯一化为「最后窗口关闭」 |
+| 三阻塞点解法 | ①`poll_any` 非首窗阻塞 → 加法式非阻塞轮询（原方法零改）；②`WM_DESTROY` 广播 `WM_QUIT` → `WM_CLOSE` 压 CloseWindow 不交默认过程 + 去广播（unsafe 25/14 不增）；③GUI 无多窗口入口 + 源码断言布局 → 新循环定义于原循环之前、名不以其开头、新代码全在前 |
+| 单窗零回归（H1） | QA 用 `git worktree` 检出 `52969cf` **实际跑出 117 行逐字段行为指纹**作金标准，当前 HEAD 逐行比对全绿：旧 24 键×4 上下文（页面/地址编辑/查找/浮层）+ 导航 + 鼠标/滚轮/Resize（含 w=0/h=0、光标、命中/拖动），每行含 ShellCommand/location/history/index/scroll/zoom/find_state/编辑文本/status/PaintStats 全字段/title 逐字节。**源码等价推理不作放行依据** |
+| 守门 | 全量 **2617/0/7**（含 net 修复 +7、QA +31）；11 PNG `git hash-object` 与 HEAD blob 全 SAME、SHA256 清单 diff 空；原 `run_window_loop` 函数体与 `52969cf` 逐字零差异（括号配对独立提取）；切片 `render_with_overlays` 2 / `render_incremental` 0 / 含 `Event::MouseUp`；六键字面串 5 处、`已拦截六键` 恰 4、`unreachable!` 0；Cargo.lock diff 0 / source=157；SAFETY 25/14 |
+| 环境缺口（不作判据） | GUI 多窗冒烟 `window_multi_smoke.rs` 为 `#[ignore]`、CI 无桌面会话未实跑；`translate_key` 为平台私有函数，§9.2 键位真值表降级为源码断言 + 变体存在性断言（23+4 条逐行核验完整），强度下降已标注 |
 
 ## 下一步建议
 
