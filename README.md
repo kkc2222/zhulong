@@ -245,7 +245,7 @@ GC 根 + 句柄表、值双向转换；根部 `#![forbid(unsafe_code)]`）——
   （安全门内复用干净子树并平移）、增量绘制（只重绘脏区 + 滚动平移画布）；
   `Page::relayout_dirty()` 返回需重绘的视口矩形，`Page::set_scroll()` 只重画露出区域；
   增量结果与全量**逐节点 / 逐字节 / 逐像素相等**（QA 独立对抗验收）。
-  **GUI 外壳目前仍走全量 `Page::paint`，尚未消费增量 API**
+  GUI 外壳已消费增量 API（`render_incremental` + `PaintStats`，见下文「已知限制」）
 - **网络**：URL 解析与百分号规范化编码（中文路径/查询可直接用）、MIME 与字符集
   （自研 GB18030/GBK 解码）、请求头、Cookie（RFC 6265）、自研 DEFLATE/gzip/zlib 解码、
   HTTP/1.1 客户端；TLS 已在生产路径装配（Windows SChannel 走系统信任链，
