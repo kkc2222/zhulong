@@ -58,6 +58,20 @@ impl StyledDocument {
         StyledDocument::from_dom_with_css(parse(html), viewport, resolve)
     }
 
+    /// 视口感知的静态文档入口（T04-B2 / D-219）。
+    ///
+    /// 宽视口按完整文档解析并补全 `html>head>body`，让 `<head>` 里的
+    /// `title/meta/link/style` 不混入主体流，静态分类节点才有非空可见区域；
+    /// 窄视口维持既有片段解析口径。**该入口只由显式调用方使用**，
+    /// `load` / `load_document` / `Page::load` 的字节产物与 PNG 基线零改。
+    pub fn load_for_viewport(html: &[u8], viewport: Viewport) -> StyledDocument {
+        if viewport.width >= 768.0 {
+            StyledDocument::load_document(html, viewport)
+        } else {
+            StyledDocument::load(html, viewport)
+        }
+    }
+
     /// Semantic 文档入口：先补全 `html>head>body`，再按同一口径计算样式（D-21）。
     ///
     /// 与 [`StyledDocument::load`] 并列；`load()` 的片段解析行为与字节产物保持不变。
