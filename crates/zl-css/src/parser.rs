@@ -167,23 +167,52 @@ impl fmt::Display for Declaration {
 }
 
 /// 解析一张样式表。无法解析的规则被丢弃，其余照常生效（CSS 的错误恢复）。
+///
+/// 既有行为零改：`@media` 等 at-rule 一律跳过，视口感知入口见
+/// [`parse_stylesheet_for_viewport`]（D-219）。
 pub fn parse_stylesheet(src: &str) -> Stylesheet {
     let mut parser = Parser::new(src.as_bytes());
     let mut rules = Vec::new();
-    loop {
-        parser.skip_trivia();
-        match parser.peek() {
-            None => break,
-            Some(b'}') | Some(b';') => parser.pos += 1,
-            Some(b'{') => {
-                parser.pos += 1;
-                parser.skip_block();
-            }
-            Some(b'@') => parser.skip_at_rule(),
-            Some(_) => parser.parse_qualified_rule(&mut rules),
-        }
-    }
+    parser.parse_rules(&mut rules, None);
     Stylesheet { rules }
+}
+
+/// 视口感知解析：只纳入条件匹配的简单 `min-width` / `max-width` 媒体块。
+///
+/// 复杂条件（`orientation`、`screen`、非宽度特性等）仍按既有口径跳过，列 P1；
+/// 不传视口时与 [`parse_stylesheet`] 完全同形。外链样式表才走本入口（D-219）。
+pub fn parse_stylesheet_for_viewport(src: &str, viewport_w: f32) -> Stylesheet {
+    let mut parser = Parser::new(src.as_bytes());
+    let mut rules = Vec::new();
+    parser.parse_rules(&mut rules, Some(viewport_w));
+    Stylesheet { rules }
+}
+
+/// 判断媒体条件是否是「仅由简单宽度比较组成」且匹配当前视口。
+///
+/// 返回 `None` 表示条件含有本内核不支持的特性，按复杂 `@media` 跳过。
+fn media_width_matches(condition: &str, viewport_w: f32) -> Option<bool> {
+    let lower = condition.to_ascii_lowercase();
+    let mut matched = true;
+    for part in lower.split("and") {
+        let part = part.trim().trim_matches(['(', ')', ' ']).trim();
+        if part.is_empty() {
+            return None;
+        }
+        let (feature, value) = part.split_once(':')?;
+        let raw = value.trim();
+        let number = if let Some(digits) = raw.strip_suffix("px") {
+            digits.trim().parse::<f32>().ok()?
+        } else {
+            raw.parse::<f32>().ok()?
+        };
+        matched &= match feature.trim() {
+            "min-width" => viewport_w >= number,
+            "max-width" => viewport_w <= number,
+            _ => return None,
+        };
+    }
+    Some(matched)
 }
 
 /// 解析 `style` 属性里的声明列表。
@@ -463,6 +492,100 @@ impl<'a> Parser<'a> {
                 Some(_) => self.pos += 1,
             }
         }
+    }
+
+    /// 统一样式表主循环；`viewport_w` 为 `None` 时保持原解析行为。
+    pub fn parse_rules(&mut self, rules: &mut Vec<Rule>, viewport_w: Option<f32>) {
+        loop {
+            self.skip_trivia();
+            match self.peek() {
+                None => break,
+                Some(b'}') | Some(b';') => self.pos += 1,
+                Some(b'{') => {
+                    self.pos += 1;
+                    self.skip_block();
+                }
+                Some(b'@') => {
+                    let is_media = self.at_media();
+                    if is_media && viewport_w.is_some() {
+                        self.parse_media_rule(rules, viewport_w.unwrap_or_default());
+                    } else {
+                        self.skip_at_rule();
+                    }
+                }
+                Some(_) => self.parse_qualified_rule(rules),
+            }
+        }
+    }
+
+    /// 游标在 `@` 处：仅认 `@media` 加空白或 `(`，避免误吃 `@mediaquery`。
+    fn at_media(&self) -> bool {
+        let rest = &self.s[self.pos..];
+        if rest.len() < 6 {
+            return false;
+        }
+        let head = &rest[..6];
+        if !head.eq_ignore_ascii_case(b"@media") {
+            return false;
+        }
+        matches!(rest.get(6), Some(b' ' | b'\t' | b'\r' | b'\n' | b'('))
+    }
+
+    /// 解析 `@media`：简单宽度条件命中时把块内规则并入当前层叠顺序。
+    fn parse_media_rule(&mut self, rules: &mut Vec<Rule>, viewport_w: f32) {
+        self.pos += 6;
+        let condition_start = self.pos;
+        loop {
+            match self.peek() {
+                None | Some(b'{') => break,
+                _ if self.at_comment() => self.skip_comment(),
+                _ if self.at_quote() => {
+                    self.consume_string();
+                }
+                Some(_) => self.pos += 1,
+            }
+        }
+        if self.peek() != Some(b'{') {
+            return;
+        }
+        let condition = String::from_utf8_lossy(&self.s[condition_start..self.pos]).into_owned();
+        let Some(inner) = self.capture_block() else { return };
+        if media_width_matches(&condition, viewport_w) == Some(true) {
+            Parser::new(inner).parse_rules(rules, None);
+        }
+    }
+
+    /// 消费一个 `{}` 块，返回不含两端大括号的原文；复杂嵌套整块跳过。
+    fn capture_block(&mut self) -> Option<&'a [u8]> {
+        if self.peek() != Some(b'{') {
+            return None;
+        }
+        let start = self.pos + 1;
+        let mut depth = 1usize;
+        self.pos += 1;
+        while let Some(byte) = self.peek() {
+            match byte {
+                b'{' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let end = self.pos;
+                        self.pos += 1;
+                        return Some(&self.s[start..end]);
+                    }
+                    self.pos += 1;
+                }
+                _ if self.at_comment() => self.skip_comment(),
+                _ if self.at_quote() => {
+                    self.consume_string();
+                }
+                _ => self.pos += 1,
+            }
+        }
+        None
     }
 
     fn skip_at_rule(&mut self) {

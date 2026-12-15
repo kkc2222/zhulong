@@ -210,7 +210,7 @@ fn stylesheet_text(href: &str, location: &Location, session: Option<&Session>) -
     }
     if lower.starts_with("http://") || lower.starts_with("https://") {
         let session = session?;
-        return session.load(href).ok().map(|document| decode_css(&document.bytes));
+        return session.load(href).ok().map(|document| decode_css_with_content_type(&document.content_type, &document.bytes));
     }
     if lower.starts_with("file://") {
         let path = zl_platform::path::file_url_to_path(href).ok()?;
@@ -221,7 +221,7 @@ fn stylesheet_text(href: &str, location: &Location, session: Option<&Session>) -
         Location::Url(base) => {
             let absolute = resolve_url(base, href)?;
             let session = session?;
-            session.load(&absolute).ok().map(|document| decode_css(&document.bytes))
+            session.load(&absolute).ok().map(|document| decode_css_with_content_type(&document.content_type, &document.bytes))
         }
         Location::File(path) => {
             let parent = path.parent().unwrap_or_else(|| Path::new("."));
@@ -232,9 +232,52 @@ fn stylesheet_text(href: &str, location: &Location, session: Option<&Session>) -
     }
 }
 
-/// CSS 文本按 UTF-8 解码；非法字节替换而不丢整份样式（中文注释/内容不会导致外链失效）。
+/// CSS 文本解码：UTF-8 路径与改前逐字节一致；非 UTF-8 走 zl-net 既有入口（D-221）。
 fn decode_css(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
+    decode_css_with_content_type("text/css", bytes)
+}
+
+/// 按响应 `Content-Type` 与 CSS 开头 `@charset` 规则解码外链样式表。
+///
+/// 没有 `@charset` 且响应未声明 charset 时，`decode_content_type` 走 UTF-8
+/// 容错解码，与改前的 `String::from_utf8_lossy` 逐字节一致。
+fn decode_css_with_content_type(content_type: &str, bytes: &[u8]) -> String {
+    if let Some(name) = css_charset_rule(bytes) {
+        return zl_kernel::decode(bytes, &zl_kernel::parse_charset(&name));
+    }
+    zl_kernel::decode_content_type(content_type, bytes)
+}
+
+/// 只认样式表最前面的 `@charset "名字";`，避免把正文里的同名字符串当编码声明。
+fn css_charset_rule(bytes: &[u8]) -> Option<String> {
+    let mut index = 0usize;
+    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+        index += 1;
+    }
+    if !bytes[index..].starts_with(b"@charset") {
+        return None;
+    }
+    index += 8;
+    while bytes.get(index).is_some_and(u8::is_ascii_whitespace) {
+        index += 1;
+    }
+    let quote = *bytes.get(index)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    index += 1;
+    let start = index;
+    while index < bytes.len() && bytes[index] != quote {
+        index += 1;
+    }
+    if index >= bytes.len() {
+        return None;
+    }
+    let name = std::str::from_utf8(&bytes[start..index]).ok()?.trim();
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.to_string())
 }
 
 /// 当前目录下的视口。
@@ -3466,5 +3509,54 @@ mod qa_yan_g7_drag_runtime {
             assert!(shell.scroll_hover.is_some(), "{percent}% 档灰条命中应优先于链接");
             shell.mouse_up(screen_x, screen_y);
         }
+    }
+}
+
+/// 一期 W6 外链 CSS 解码夹具（T04-B4 / D-221）。
+///
+/// 覆盖 UTF-8 逐字节兼容、`Content-Type` charset 与 CSS `@charset` 三条路径；
+/// 全部是内存字节夹具，不联网、不产生 PNG。
+#[cfg(test)]
+mod qa_phase1_charset_tests {
+    use super::{decode_css, decode_css_with_content_type};
+
+    #[test]
+    fn UTF8路径与改前逐字节一致() {
+        let cases: [&[u8]; 3] = [
+            b"nav a { display: inline }",
+            b"/* \xe4\xb8\xad\xe6\x96\x87 */ #a { color: red }",
+            b"a::after { content: \"\xff\" }",
+        ];
+        for bytes in cases {
+            assert_eq!(decode_css(bytes), String::from_utf8_lossy(bytes).into_owned());
+            assert_eq!(
+                decode_css_with_content_type("text/css; charset=UTF-8", bytes),
+                String::from_utf8_lossy(bytes).into_owned()
+            );
+        }
+    }
+
+    #[test]
+    fn 响应声明_gb18030_时按既有入口解码() {
+        // GB18030/GBK 的「中文」四字节。
+        let bytes: [u8; 8] = [0x2f, 0x2a, 0xd6, 0xd0, 0xce, 0xc4, 0x2a, 0x2f];
+        let decoded = decode_css_with_content_type("text/css; charset=gb18030", &bytes);
+        assert_eq!(decoded, "/*中文*/", "响应 charset 应走 zl-net 解码器");
+    }
+
+    #[test]
+    fn CSS开头_charset_规则可解码本地文件() {
+        let mut bytes = b"@charset \"gbk\"; /* ".to_vec();
+        bytes.extend_from_slice(&[0xd6, 0xd0, 0xce, 0xc4]);
+        bytes.extend_from_slice(b" */ a { color: red }");
+        let decoded = decode_css(&bytes);
+        assert!(decoded.starts_with("@charset \"gbk\";"), "声明本身保留");
+        assert!(decoded.contains("/* 中文 */"), "本地 GBK CSS 应正确解码，实际：{decoded:?}");
+    }
+
+    #[test]
+    fn 非开头的_charset_字符串不触发编码切换() {
+        let bytes = b"a { content: '@charset \"gbk\"' } /* \xe4\xb8\xad\xe6\x96\x87 */";
+        assert_eq!(decode_css(bytes), String::from_utf8_lossy(bytes).into_owned());
     }
 }

@@ -13,7 +13,7 @@ mod ua;
 
 pub use color::{color_from_value, named_color, parse_hex};
 pub use flex::{AlignItems, AlignSelf, FlexDirection, FlexWrap, JustifyContent};
-pub use parser::{parse_inline_declarations, parse_stylesheet, parse_value, Declaration, Rule, Stylesheet, Unit, Value};
+pub use parser::{parse_inline_declarations, parse_stylesheet, parse_stylesheet_for_viewport, parse_value, Declaration, Rule, Stylesheet, Unit, Value};
 pub use position::{Clear, Float, Overflow, Position, VerticalAlign, Visibility};
 pub use selector::{parse_selector, AttrOp, Combinator, Selector, Simple, Specificity};
 pub use style::{

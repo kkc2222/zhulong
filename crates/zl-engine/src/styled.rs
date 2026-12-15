@@ -5,7 +5,7 @@
 //! 布局与绘制由 [`Page`](crate::Page) 在需要时消费这一层再补上，
 //! M4 的增量字段也留在这里，保证两条路径共用同一份脏判定。
 
-use zl_css::{compute_styles, compute_styles_dirty, parse_stylesheet, StyleTree, Stylesheet};
+use zl_css::{compute_styles, compute_styles_dirty, parse_stylesheet, parse_stylesheet_for_viewport, StyleTree, Stylesheet};
 use zl_dom::{DirtySet, Dom};
 use zl_html::{element_text, parse, parse_document};
 use zl_paint::Canvas;
@@ -90,7 +90,8 @@ impl StyledDocument {
         viewport: Viewport,
         resolve: StylesheetResolver<'_>,
     ) -> StyledDocument {
-        let (stylesheets, external_css) = author_stylesheets_with_cache(&dom, resolve);
+        let (stylesheets, external_css) =
+            author_stylesheets_with_cache(&dom, resolve, viewport.width);
         let mut document = StyledDocument {
             dom,
             stylesheets,
@@ -179,7 +180,8 @@ impl StyledDocument {
                 .find(|(known, _)| known == href)
                 .map(|(_, css)| css.clone())
         };
-        let (stylesheets, external_css) = author_stylesheets_with_cache(&self.dom, &resolve);
+        let (stylesheets, external_css) =
+            author_stylesheets_with_cache(&self.dom, &resolve, self.viewport.width);
         self.stylesheets = stylesheets;
         self.external_css = external_css;
         self.styles_dirty = true;
@@ -284,6 +286,7 @@ pub type StylesheetResolver<'a> = &'a dyn Fn(&str) -> Option<String>;
 fn author_stylesheets_with_cache(
     dom: &Dom,
     resolve: StylesheetResolver<'_>,
+    viewport_w: f32,
 ) -> (Vec<Stylesheet>, Vec<(String, String)>) {
     let mut sheets = Vec::new();
     let mut cache: Vec<(String, String)> = Vec::new();
@@ -321,7 +324,12 @@ fn author_stylesheets_with_cache(
             _ => None,
         };
         if let Some(css) = css {
-            sheets.push(parse_stylesheet(&css));
+            // 外链样式才走视口感知入口；内联 <style> 保持既有解析行为（D-219）。
+            sheets.push(if dom.tag(node) == Some("link") {
+                parse_stylesheet_for_viewport(&css, viewport_w)
+            } else {
+                parse_stylesheet(&css)
+            });
         }
     }
     (sheets, cache)

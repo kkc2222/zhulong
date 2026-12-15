@@ -63,3 +63,5 @@ pub use zl_task::{
 // 时钟只有一个定义（在存储层 `zl-netctx`），内核层**原样转出**，
 // 这样 `zl_kernel::Clock` 仍然可用，但全仓只有一份 trait 与实现。
 pub use zl_netctx::{Clock, FixedClock, NetworkContextId, SystemClock};
+// 字符集入口原样转出：上层复用 zl-net 解码器而不新增直接依赖（D-221）。
+pub use zl_net::{decode, decode_content_type, parse_charset};
