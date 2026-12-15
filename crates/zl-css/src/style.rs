@@ -139,6 +139,16 @@ pub enum BorderStyle {
     Dotted,
 }
 
+/// `box-sizing`：宽度是否把内边距与边框算进去（T04-B3 / D-220）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoxSizing {
+    /// 默认：显式宽度只作用于内容区。
+    #[default]
+    ContentBox,
+    /// 显式宽度包含内边距与边框，内容区相应缩小。
+    BorderBox,
+}
+
 /// `white-space`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WhiteSpace {
@@ -192,6 +202,8 @@ pub struct Style {
     pub border_style: Edges<BorderStyle>,
     /// 边框颜色。
     pub border_color: Edges<Color>,
+    /// 宽度计算口径；默认 `content-box`，不进 `to_json` 冻结键集。
+    pub box_sizing: BoxSizing,
     /// 文本对齐。
     pub text_align: TextAlign,
     /// 空白处理。
@@ -264,6 +276,7 @@ impl Style {
         border_width: Edges::all(0.0),
         border_style: Edges::all(BorderStyle::None),
         border_color: Edges::all(Color::BLACK),
+        box_sizing: BoxSizing::ContentBox,
         text_align: TextAlign::Start,
         white_space: WhiteSpace::Normal,
         position: Position::Static,
@@ -805,6 +818,18 @@ fn p_border_collapse(v: &[Value], _ctx: &Ctx) -> Option<BorderCollapse> {
     }
 }
 
+/// 解析 `box-sizing`：只认 `border-box`，其它值沿用默认 `content-box`。
+fn p_box_sizing(v: &[Value], _ctx: &Ctx) -> Option<BoxSizing> {
+    let x = single(v)?;
+    if is_keyword(x, "border-box") {
+        Some(BoxSizing::BorderBox)
+    } else if is_keyword(x, "content-box") {
+        Some(BoxSizing::ContentBox)
+    } else {
+        None
+    }
+}
+
 fn p_text_align(v: &[Value], _ctx: &Ctx) -> Option<TextAlign> {
     let x = single(v)?;
     Some(match x {
@@ -984,6 +1009,7 @@ longhands! {
     ("border-width", false, border_width, p_border_width);
     ("border-style", false, border_style, p_border_style);
     ("border-color", false, border_color, p_border_color);
+    ("box-sizing", false, box_sizing, p_box_sizing);
     ("text-align", true, text_align, p_text_align);
     ("white-space", true, white_space, p_white_space);
     ("position", false, position, p_position);

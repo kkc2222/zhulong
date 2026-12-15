@@ -470,6 +470,10 @@ impl<'a> Layouter<'a> {
             Length::Px(v) => v,
             Length::Percent(p) => cb.width * p / 100.0,
         };
+        // `border-box` 的显式宽度包含内边距与边框；`auto` 的既有口径不变。
+        if style.box_sizing == zl_css::BoxSizing::BorderBox && style.width != Length::Auto {
+            content_w -= extras_w;
+        }
         content_w = self.clamp_dim(content_w, style.min_width, style.max_width, cb.width).max(0.0);
         let box_w = content_w + extras_w;
 

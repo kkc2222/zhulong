@@ -17,6 +17,6 @@ pub use parser::{parse_inline_declarations, parse_stylesheet, parse_value, Decla
 pub use position::{Clear, Float, Overflow, Position, VerticalAlign, Visibility};
 pub use selector::{parse_selector, AttrOp, Combinator, Selector, Simple, Specificity};
 pub use style::{
-    compute_styles, compute_styles_dirty, BorderCollapse, BorderStyle, Display, GridPlacement, Length, LineHeight, Style, StyleTree, TableLayout, TextAlign,
+    compute_styles, compute_styles_dirty, BorderCollapse, BorderStyle, BoxSizing, Display, GridPlacement, Length, LineHeight, Style, StyleTree, TableLayout, TextAlign,
     TrackList, TrackSize, WhiteSpace,
 };
