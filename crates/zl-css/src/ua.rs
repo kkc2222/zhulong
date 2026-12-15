@@ -35,6 +35,34 @@ button, input[type=button], input[type=submit] {
 }
 "#;
 
+/// 表单控件默认样式表：与 `UA_STYLESHEET` 分开保存（D-218）。
+///
+/// 固定 PNG 夹具不含表单控件；这里给文本输入框等控件一个可见的边框、
+/// 背景与最小尺寸，真实站点的静态 `input` 不再是一片空白。
+/// 独立成表是为了不改动 `UA_STYLESHEET` 的 18 条规则断言。
+const FORM_STYLESHEET: &str = r#"
+input, textarea, select {
+    display: inline-block;
+    min-width: 140px;
+    min-height: 24px;
+    padding: 4px 6px;
+    border: 1px solid #767676;
+    background: #ffffff;
+    color: #000000;
+}
+input[type=checkbox], input[type=radio] {
+    min-width: 0;
+    min-height: 0;
+    padding: 0;
+}
+"#;
+
+/// 表单默认样式表（只解析一次，与 UA 主表分离）。
+pub fn form_stylesheet() -> &'static Stylesheet {
+    static FORM: OnceLock<Stylesheet> = OnceLock::new();
+    FORM.get_or_init(|| parse_stylesheet(FORM_STYLESHEET))
+}
+
 /// UA 样式表（只解析一次）。
 pub fn ua_stylesheet() -> &'static Stylesheet {
     static UA: OnceLock<Stylesheet> = OnceLock::new();
@@ -44,6 +72,20 @@ pub fn ua_stylesheet() -> &'static Stylesheet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn 表单默认样式表可独立解析且不影响_ua_十八条() {
+        let ua = ua_stylesheet();
+        assert_eq!(ua.rules.len(), 18, "独立表单表不得改变 UA 主表 18 条");
+        let form = form_stylesheet();
+        assert_eq!(form.rules.len(), 2, "表单默认表应解析出两条规则");
+        let input = form.rules[0]
+            .selectors
+            .iter()
+            .find(|sel| sel.to_string() == "input")
+            .expect("应有 input 默认规则");
+        assert_eq!(input.to_string(), "input");
+    }
 
     #[test]
     fn parses_cleanly() {

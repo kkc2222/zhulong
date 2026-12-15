@@ -1352,7 +1352,9 @@ fn compute_one(
 pub fn compute_styles(dom: &Dom, author: &[Stylesheet], viewport_w: f32, viewport_h: f32) -> StyleTree {
     // UA 样式表排在所有作者样式之前；`ua` 必须留在作用域内，`rules` 借它。
     let ua = crate::ua::ua_stylesheet();
+    let form = crate::ua::form_stylesheet();
     let mut rules: Vec<&Rule> = ua.rules.iter().collect();
+    rules.extend(form.rules.iter());
     for sheet in author {
         rules.extend(sheet.rules.iter());
     }
@@ -1390,7 +1392,9 @@ pub fn compute_styles_dirty(
         return compute_styles(dom, author, viewport_w, viewport_h);
     }
     let ua = crate::ua::ua_stylesheet();
+    let form = crate::ua::form_stylesheet();
     let mut rules: Vec<&Rule> = ua.rules.iter().collect();
+    rules.extend(form.rules.iter());
     for sheet in author {
         rules.extend(sheet.rules.iter());
     }
